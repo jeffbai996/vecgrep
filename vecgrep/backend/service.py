@@ -2149,7 +2149,7 @@ class VecgrepService:
                 "explorer catalog read failed for %s: %s", corpus.name, exc
             )
             records = None
-        if not records:
+        if records is None:
             # One-time path for existing installations (and self-healing after
             # catalog loss): collapse the canonical chunk sidecar, then persist
             # the compact source rows so future process starts stay cheap.
@@ -2173,6 +2173,10 @@ class VecgrepService:
                 )
         return records
 
+    def _discovery_records(self, corpus_name: str) -> list[dict]:
+        return [record for record in self._explorer_records_for(corpus_name)
+                if not is_opt_in_only(record.get("metadata"))]
+
     def _explorer_catalog_for(self, corpus_name: str) -> ExplorerCatalog:
         corpus = self.registry.get(corpus_name, include_sources=False)
         generation = self._explorer_generation(corpus)
@@ -2180,7 +2184,7 @@ class VecgrepService:
         if cached is not None and cached[0] == generation:
             return cached[1]
 
-        records = self._explorer_records_for(corpus.name)
+        records = self._discovery_records(corpus.name)
         catalog = build_catalog(records)
         self._explorer_cache[corpus.name] = (generation, catalog)
         return catalog
@@ -2234,7 +2238,12 @@ class VecgrepService:
             catalog = self._explorer_catalog_for(corpus_name)
             entry = catalog.find(source_id)
             if entry is None:
-                return None
+                # A direct source ID is an intentional read, including opt-in docs.
+                named = [r for r in self._explorer_records_for(corpus_name)
+                         if r["source_id"] == source_id]
+                if not named:
+                    return None
+                entry = build_catalog(named).entries[0]
             source = self.get_source(corpus_name, source_id)
             if source is None:
                 return None
@@ -2329,7 +2338,7 @@ class VecgrepService:
         growing gap), and per-source chunk sizes."""
         with self.locks.read(corpus_name, timeout=self._search_admission_timeout()):
             corpus = self.registry.get(corpus_name, include_sources=False)
-            records = self._explorer_records_for(corpus.name)
+            records = self._discovery_records(corpus.name)
             by_source: dict[str, int] = {}
             total_chunks = 0
             ts: list[float] = []
@@ -3450,8 +3459,20 @@ class VecgrepService:
             self.mutations.write(record)
             self.mutations.finish(corpus_name)
 
+    def discovery_corpus(self, name: str) -> Corpus:
+        with self.locks.read(name, timeout=self._search_admission_timeout()):
+            corpus = self.registry.get(name)
+            visible = {entry.source_id for entry in self._explorer_catalog_for(name).entries}
+            corpus.sources = [sid for sid in corpus.sources if sid in visible]
+            corpus.source_hashes = {sid: h for sid, h in corpus.source_hashes.items()
+                                    if sid in visible}
+            return corpus
+
     def list_corpora(self) -> list[Corpus]:
-        return self.registry.list()
+        return [self.discovery_corpus(c.name) for c in self.registry.list(include_sources=False)]
+
+    def corpus_summaries(self) -> list[Corpus]:
+        return self.registry.list(include_sources=False)
 
     def _record_recovery_progress(
         self,
@@ -3790,7 +3811,7 @@ class VecgrepService:
             corpus = self.registry.get(corpus_name, include_sources=False)  # raises CorpusError if absent
             meta_values: dict[str, set] = {}
             has_timestamp = False
-            for rec in self._explorer_records_for(corpus.name):
+            for rec in self._discovery_records(corpus.name):
                 if rec.get("doc_timestamp") is not None:
                     has_timestamp = True
                 meta = rec.get("metadata") or {}

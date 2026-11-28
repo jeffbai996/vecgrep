@@ -128,3 +128,15 @@ def test_corpus_summary_leaves_it_out(seeded):
     summary = seeded.summarize_corpus("ext", sample=50)
     assert all("private-doc" not in s["source_id"] for s in summary["sample_chunks"])
     assert all("private-doc" not in sid for sid, _ in summary["top_sources"])
+
+
+def test_discovery_metadata_and_named_read(seeded):
+    catalog = seeded.list_corpora()[0]
+    public = next(sid for sid in catalog.sources if sid.endswith("public-doc.md"))
+    private = str(Path(public).with_name("private-doc.md"))
+    for inventory in (catalog, seeded.filterable_fields("ext"), seeded.corpus_stats("ext"),
+                      seeded.explore("ext", query="private-doc")):
+        assert "private-doc" not in repr(inventory)
+        assert "private-walrus-plan" not in repr(inventory)
+    assert seeded.explorer_source("ext", private)["metadata"]["title"] == "private-walrus-plan"
+    assert seeded.explorer_source("ext", public)["source_id"] == public

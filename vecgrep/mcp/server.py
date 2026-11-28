@@ -669,7 +669,7 @@ def _run_list_corpora(include_hidden: bool = False) -> str:
             # False means a search that omits `corpus` skips it: name it.
             "in_default_search": _in_default_search(svc, c.name),
         }
-        for c in svc.list_corpora()
+        for c in getattr(svc, "corpus_summaries", svc.list_corpora)()
         if include_hidden or not svc.is_hidden_corpus(c.name)
     ]
     return json.dumps(corpora, indent=2)
@@ -684,7 +684,15 @@ def _in_default_search(svc, name: str) -> bool:
 
 def _run_get_corpus(name: str) -> str:
     svc = _svc()
-    for c in svc.list_corpora():
+    if hasattr(svc, "discovery_corpus"):
+        from ..backend.store.corpora import CorpusError
+        try:
+            corpora = [svc.discovery_corpus(name)]
+        except CorpusError:
+            corpora = []
+    else:
+        corpora = svc.list_corpora()
+    for c in corpora:
         if c.name == name:
             detail = {
                 "name": c.name,

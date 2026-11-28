@@ -320,3 +320,11 @@ def test_an_index_pass_commits_the_explorer_catalog_once(svc, tmp_path, monkeypa
     assert store.generation("library") is not None
     svc._explorer_cache.clear()
     assert len(svc.explore("library")["documents"]) == 3
+
+
+def test_partial_catalog_cannot_advance_generation(tmp_path):
+    store = ExplorerStore(tmp_path / "explorer.db")
+    store.upsert("notes", {"source_id": "one", "chunk_count": 4})
+    store.set_generation("notes", (101.0, 2, 9))
+    assert store.generation("notes") is None
+    store.close()

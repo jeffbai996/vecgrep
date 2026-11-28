@@ -168,7 +168,7 @@ def set_decay(name: str, req: DecayRequest) -> CorpusOut:
         corpus = svc.set_decay(name, req.half_life_days)
     except CorpusError as e:
         raise HTTPException(status_code=404, detail=str(e))
-    return CorpusOut(**asdict(corpus))
+    return CorpusOut(**asdict(svc.discovery_corpus(corpus.name)))
 
 
 @router.post("/corpora/{name}/weight", response_model=CorpusOut)
@@ -178,7 +178,7 @@ def set_rank_weight(name: str, req: WeightRequest) -> CorpusOut:
         corpus = svc.set_rank_weight(name, req.weight)
     except CorpusError as e:
         raise HTTPException(status_code=404, detail=str(e))
-    return CorpusOut(**asdict(corpus))
+    return CorpusOut(**asdict(svc.discovery_corpus(corpus.name)))
 
 
 @router.post("/corpora/{name}/bm25-weight", response_model=CorpusOut)
@@ -188,7 +188,7 @@ def set_bm25_weight(name: str, req: WeightRequest) -> CorpusOut:
         corpus = svc.set_bm25_weight(name, req.weight)
     except CorpusError as e:
         raise HTTPException(status_code=404, detail=str(e))
-    return CorpusOut(**asdict(corpus))
+    return CorpusOut(**asdict(svc.discovery_corpus(corpus.name)))
 
 
 @router.post("/corpora/{name}/context", response_model=CorpusOut)
@@ -200,7 +200,7 @@ def set_corpus_context(name: str, req: CorpusContextRequest) -> CorpusOut:
         )
     except CorpusError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return CorpusOut(**asdict(corpus))
+    return CorpusOut(**asdict(svc.discovery_corpus(corpus.name)))
 
 
 @router.delete("/corpora/{name}/source/{id:path}")
@@ -585,7 +585,7 @@ def instance_health() -> dict:
     corpora = []
     models: set[str] = set()
     chunks = 0
-    for c in svc.list_corpora():
+    for c in getattr(svc, "corpus_summaries", svc.list_corpora)():
         row = {"name": c.name, "documents": getattr(c, "doc_count", None),
                "chunks": getattr(c, "chunk_count", None),
                "embed_model": getattr(c, "embed_model", None),
