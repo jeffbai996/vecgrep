@@ -148,3 +148,18 @@ def test_empty_is_noop() -> None:
     s, fake = _store_with_fake()
     assert s.upsert("c", [], [], []) == 0
     assert fake.batch_sizes == []
+
+
+def test_search_projects_modern_payload_and_preserves_legacy_text():
+    from uuid import uuid4
+
+    store = QdrantStore(None)
+    store.ensure_collection("test", 2)
+    ids = [str(uuid4()), str(uuid4())]
+    store.upsert("test", ids, [[1., 0.], [0., 1.]], [
+        {"source_id": "modern", "source_text": "full modern", "text": "modern",
+         "context_before": "", "context_after": "", "line_start": 1, "line_end": 1},
+        {"source_id": "legacy", "source_text": "full legacy", "text": "legacy"},
+    ])
+    hits = store.search("test", [1., 0.], 2)
+    assert [(h.source_id, h.source_text) for h in hits] == [("modern", ""), ("legacy", "full legacy")]

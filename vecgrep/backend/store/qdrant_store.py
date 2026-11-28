@@ -449,11 +449,21 @@ class QdrantStore:
                 "collection_name": collection,
                 "query": query_vector,
                 "limit": top_k,
-                "with_payload": True,
+                "with_payload": qm.PayloadSelectorExclude(exclude=["source_text", "search_text"]),
             }
             if query_filter is not None:
                 kwargs["query_filter"] = query_filter
             response = self.client.query_points(**kwargs)
+            # Modern chunks carry their own anchors. Only legacy chunks need the
+            # full document to derive missing context and line numbers.
+            legacy_ids = [point.id for point in response.points
+                          if any((point.payload or {}).get(k) is None
+                                 for k in ("context_before", "context_after", "line_start"))]
+            legacy_text = {}
+            if legacy_ids:
+                records = self.client.retrieve(collection_name=collection, ids=legacy_ids,
+                                               with_payload=["source_text"], with_vectors=False)
+                legacy_text = {p.id: (p.payload or {}).get("source_text", "") for p in records}
         except Exception as exc:
             raise SearchBackendError("Search storage is unavailable; retry the query.") from exc
         results = response.points
@@ -465,7 +475,7 @@ class QdrantStore:
                     score=float(r.score),
                     chunk_text=p.get("text", ""),
                     source_id=p.get("source_id", ""),
-                    source_text=p.get("source_text", ""),
+                    source_text=legacy_text.get(r.id, ""),
                     chunk_start=int(p.get("chunk_start", 0)),
                     chunk_end=int(p.get("chunk_end", 0)),
                     chunk_index=int(p.get("chunk_index", 0)),
