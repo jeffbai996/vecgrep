@@ -141,7 +141,9 @@ def test_foreign_browser_origin_is_rejected_on_an_allowed_host(
         json=INITIALIZE,
         headers=MCP_HEADERS | {"Origin": "https://attacker.example"},
     )
-    assert response.status_code == 403
+    # Foreign origins go through the secured OAuth handler, even on loopback.
+    assert response.status_code == 401
+    assert "bearer" in response.headers["www-authenticate"].lower()
 
 
 @pytest.mark.parametrize(

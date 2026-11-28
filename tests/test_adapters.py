@@ -285,7 +285,9 @@ def test_a_chunker_failure_skips_that_source_and_reports_it(svc, tmp_path, monke
     monkeypatch.setattr(svc, "chunker", lambda name: _RaisesOn(real, "b.py"))
     monkeypatch.setattr(routes, "_service", lambda: svc)
 
-    out = routes.index(IndexRequest(source=str(d), corpus="code", chunker="code_symbol"))
+    from starlette.requests import Request
+    request = Request({"type": "http", "client": ("127.0.0.1", 12345), "headers": []})
+    out = routes.index(IndexRequest(source=str(d), corpus="code", chunker="code_symbol"), request)
 
     assert out.docs == 2
     assert len(out.failed) == 1
