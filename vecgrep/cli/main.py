@@ -1042,6 +1042,25 @@ def corpora_bm25_weight(name: str, factor: float | None) -> None:
     click.echo(f"{name}: bm25 weight = {'default' if w is None else format(w, 'g')}")
 
 
+@cli.command("rerank-serve")
+@click.option("--host", default="127.0.0.1", show_default=True, help="Bind address.")
+@click.option("--port", default=8790, type=int, show_default=True, help="Bind port.")
+@click.option("--model", default=None, help="Cross-encoder to serve (default: VECGREP_RERANKER).")
+def rerank_serve(host: str, port: int, model: str | None) -> None:
+    """Serve the cross-encoder reranker over HTTP for other vecgrep servers.
+
+    Point a vecgrep server at it with VECGREP_RERANK_URL. Set
+    VECGREP_RERANK_TOKEN on both sides to require a bearer token.
+    """
+    import uvicorn
+
+    from ..backend import rerank
+    from ..backend.rerank_server import create_app
+
+    uvicorn.run(create_app(model or rerank.DEFAULT_RERANKER), host=host, port=port,
+                log_level="info")
+
+
 @cli.command()
 @click.option("--host", default=None, help="Override host.")
 @click.option("--port", default=None, type=int, help="Override port.")

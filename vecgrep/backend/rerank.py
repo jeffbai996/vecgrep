@@ -24,6 +24,8 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, TypeVar
 
+import httpx
+
 logger = logging.getLogger(__name__)
 
 # Round 3 (2026-08-18, 119 gold cases / 26 negatives, docs/STORAGE_RETRIEVAL):
@@ -163,6 +165,64 @@ RERANK_WORKER_PRESSURE_LEVELS = frozenset(
     ).split(",")
     if level.strip()
 )
+
+
+# Rerankers on other machines (`vecgrep rerank-serve` there), for a host whose
+# own memory cannot keep a cross-encoder resident. VECGREP_RERANK_URL is a
+# comma-separated list tried in order. When every remote fails, this process's
+# own reranker answers if it is already loaded, and otherwise the search keeps
+# fusion order. A failed remote is skipped for a cooldown, so a sleeping host
+# costs one short timeout, not one per search.
+RERANK_REMOTE_URLS = [
+    url.strip().rstrip("/")
+    for url in os.environ.get("VECGREP_RERANK_URL", "").split(",")
+    if url.strip()
+]
+RERANK_REMOTE_TOKEN = os.environ.get("VECGREP_RERANK_TOKEN", "")
+RERANK_REMOTE_CONNECT_S = float(os.environ.get("VECGREP_RERANK_CONNECT_S", "0.5"))
+RERANK_REMOTE_TIMEOUT_S = float(os.environ.get("VECGREP_RERANK_REMOTE_TIMEOUT_S", "10"))
+RERANK_REMOTE_COOLDOWN_S = float(os.environ.get("VECGREP_RERANK_REMOTE_COOLDOWN_S", "120"))
+_remote_down_until: dict[str, float] = {}
+_remote_lock = threading.Lock()
+
+
+def _live_remotes() -> list[str]:
+    now = time.monotonic()
+    with _remote_lock:
+        return [url for url in RERANK_REMOTE_URLS if now >= _remote_down_until.get(url, 0.0)]
+
+
+def remote_available() -> bool:
+    """At least one configured remote is outside its post-failure cooldown."""
+    return bool(_live_remotes())
+
+
+def _remote_predict(query: str, texts: list[str], model_name: str) -> list[float] | None:
+    """Raw scores from the first remote that answers, or None to go local."""
+    headers = {"Authorization": f"Bearer {RERANK_REMOTE_TOKEN}"} if RERANK_REMOTE_TOKEN else {}
+    for url in _live_remotes():
+        try:
+            response = httpx.post(
+                f"{url}/rerank",
+                json={"model": model_name, "query": query, "texts": texts},
+                headers=headers,
+                timeout=httpx.Timeout(RERANK_REMOTE_TIMEOUT_S, connect=RERANK_REMOTE_CONNECT_S),
+            )
+            if response.status_code == 409:
+                # This remote serves a different model. The host is fine, so
+                # it stays live for requests that name its model.
+                continue
+            response.raise_for_status()
+            scores = response.json()["scores"]
+            if len(scores) != len(texts):
+                raise RerankerError("remote reranker returned an incomplete score list")
+            return [float(score) for score in scores]
+        except Exception as exc:  # noqa: BLE001 -- any remote failure moves on to the next one
+            with _remote_lock:
+                _remote_down_until[url] = time.monotonic() + RERANK_REMOTE_COOLDOWN_S
+            logger.warning("remote reranker %s unavailable for %.0fs: %s",
+                           url, RERANK_REMOTE_COOLDOWN_S, exc)
+    return None
 
 
 def _worker_pressure_active(
@@ -706,7 +766,16 @@ atexit.register(shutdown_workers)
 def ensure_warm(model_name: str = DEFAULT_RERANKER) -> threading.Event:
     """Load `model_name` in the background if it is neither loaded nor already
     loading. Returns an Event set once the attempt finishes, successfully or
-    not. Idempotent, so calling it per request is free after the first."""
+    not. Idempotent, so calling it per request is free after the first.
+    A reachable remote reranker needs no local model."""
+    if remote_available():
+        done = threading.Event()
+        done.set()
+        return done
+    return _ensure_local_warm(model_name)
+
+
+def _ensure_local_warm(model_name: str) -> threading.Event:
     if RERANK_WORKER_ENABLED:
         return _worker_for(model_name).ensure_started()
     with _lock:
@@ -742,7 +811,12 @@ def ensure_warm(model_name: str = DEFAULT_RERANKER) -> threading.Event:
 
 
 def is_ready(model_name: str = DEFAULT_RERANKER) -> bool:
-    """True when the model is loaded and predict() will not block on I/O."""
+    """True when the model is loaded and predict() will not block on I/O,
+    or a remote reranker is configured and not cooling down."""
+    return remote_available() or _local_ready(model_name)
+
+
+def _local_ready(model_name: str) -> bool:
     if RERANK_WORKER_ENABLED:
         return _worker_for(model_name).is_ready()
     with _lock:
@@ -843,7 +917,16 @@ def rerank(
     todo = [i for i, value in enumerate(raw) if value is None]
     if todo:
         pending = [texts[i] for i in todo]
-        if RERANK_WORKER_ENABLED:
+        fresh = _remote_predict(query, pending, model_name)
+        if fresh is None and RERANK_REMOTE_URLS and not _local_ready(model_name):
+            # Loading the local model here would hold the search for minutes.
+            # Start it in the background for later searches; this one keeps
+            # fusion order.
+            ensure_warm(model_name)
+            raise RerankerError("remote reranker unavailable and no local model loaded")
+        if fresh is not None:
+            pass
+        elif RERANK_WORKER_ENABLED:
             fresh = _worker_predict(query, pending, model_name)
         else:
             model = _load(model_name)

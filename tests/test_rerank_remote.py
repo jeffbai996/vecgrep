@@ -1,0 +1,149 @@
+"""Rerankers on other machines, with this process as the last fallback.
+
+VECGREP_RERANK_URL lists `vecgrep rerank-serve` hosts in order. Scores come
+from the first that answers. When all fail, this process's own reranker
+answers if it is already loaded; otherwise the search keeps fusion order. A
+failed remote is skipped for a cooldown so a sleeping host costs one short
+timeout, not one per search.
+"""
+from __future__ import annotations
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from vecgrep.backend import rerank as R
+from vecgrep.backend import rerank_server
+
+MODEL = "BAAI/bge-reranker-v2-m3"
+
+
+class _FakeModel:
+    """Scores by how many query words a text contains."""
+
+    def predict(self, pairs, batch_size=8):
+        return [float(sum(w in text for w in query.split())) for query, text in pairs]
+
+
+@pytest.fixture(autouse=True)
+def _isolated(monkeypatch):
+    monkeypatch.setattr(R, "RERANK_REMOTE_URLS", ["http://reranker.test:9000"])
+    monkeypatch.setattr(R, "RERANK_REMOTE_TOKEN", "")
+    monkeypatch.setattr(R, "RERANK_WORKER_ENABLED", False)
+    monkeypatch.setattr(R, "_remote_down_until", {})
+    monkeypatch.setattr(R, "_cache", {})
+    R.clear_score_cache()
+    yield
+    R.clear_score_cache()
+
+
+def _answer(scores, status=200):
+    def post(url, json=None, headers=None, timeout=None):
+        assert url == "http://reranker.test:9000/rerank"
+        return httpx.Response(status, json={"scores": scores} if status == 200 else {},
+                              request=httpx.Request("POST", url))
+    return post
+
+
+def _unreachable(calls):
+    def post(*a, **kw):
+        calls.append(1)
+        raise httpx.ConnectError("no route to host")
+    return post
+
+
+def test_scores_come_from_the_remote_reranker(monkeypatch):
+    monkeypatch.setattr(R.httpx, "post", _answer([0.0, 3.0]))
+    ranked = R.rerank("q", [("low", "a"), ("high", "b")], MODEL)
+    assert [payload for _, payload in ranked] == ["b", "a"]
+
+
+def test_a_down_remote_falls_back_to_a_loaded_local_reranker(monkeypatch):
+    calls: list[int] = []
+    monkeypatch.setattr(R.httpx, "post", _unreachable(calls))
+    R._cache[MODEL] = _FakeModel()
+    ranked = R.rerank("alpha", [("beta", "a"), ("alpha", "b")], MODEL)
+    assert [payload for _, payload in ranked] == ["b", "a"]
+    assert calls == [1]
+
+
+def test_a_down_remote_is_skipped_for_the_cooldown(monkeypatch):
+    calls: list[int] = []
+    monkeypatch.setattr(R.httpx, "post", _unreachable(calls))
+    R._cache[MODEL] = _FakeModel()
+    R.rerank("alpha", [("x", "a")], MODEL)
+    R.rerank("beta", [("y", "b")], MODEL)
+    assert calls == [1]
+    assert not R.remote_available()
+
+
+def test_a_down_remote_without_a_local_model_raises_so_search_keeps_fusion_order(monkeypatch):
+    monkeypatch.setattr(R.httpx, "post", _unreachable([]))
+    monkeypatch.setattr(R, "ensure_warm", lambda *a, **kw: None)
+    with pytest.raises(R.RerankerError):
+        R.rerank("q", [("t", "a")], MODEL)
+
+
+def test_a_model_the_remote_does_not_serve_falls_back_without_a_cooldown(monkeypatch):
+    monkeypatch.setattr(R.httpx, "post", _answer([], status=409))
+    R._cache[MODEL] = _FakeModel()
+    R.rerank("alpha", [("alpha", "a")], MODEL)
+    assert R.remote_available()
+
+
+def test_remotes_are_tried_in_order_and_a_down_one_is_skipped_next_time(monkeypatch):
+    first, second = "http://first.test:9000", "http://second.test:9000"
+    monkeypatch.setattr(R, "RERANK_REMOTE_URLS", [first, second])
+    seen: list[str] = []
+
+    def post(url, json=None, headers=None, timeout=None):
+        seen.append(url)
+        if url.startswith(first):
+            raise httpx.ConnectError("asleep")
+        return httpx.Response(200, json={"scores": [1.0]}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(R.httpx, "post", post)
+    R.rerank("alpha", [("t", "a")], MODEL)
+    R.rerank("beta", [("u", "b")], MODEL)
+    assert seen == [f"{first}/rerank", f"{second}/rerank", f"{second}/rerank"]
+
+
+def test_a_reachable_remote_is_ready_without_loading_a_local_model():
+    assert R.is_ready(MODEL)
+    assert MODEL not in R._cache
+
+
+# ── the server ──
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setattr(R, "_construct_model", lambda name: _FakeModel())
+    monkeypatch.delenv("VECGREP_RERANK_TOKEN", raising=False)
+    with TestClient(rerank_server.create_app(MODEL)) as c:
+        yield c
+
+
+def test_the_server_scores_texts_in_request_order(client):
+    r = client.post("/rerank", json={"model": MODEL, "query": "alpha beta",
+                                     "texts": ["alpha", "gamma", "alpha beta"]})
+    assert r.status_code == 200
+    assert r.json()["scores"] == [1.0, 0.0, 2.0]
+
+
+def test_the_server_refuses_a_model_it_does_not_serve(client):
+    r = client.post("/rerank", json={"model": "other", "query": "q", "texts": ["t"]})
+    assert r.status_code == 409
+
+
+def test_the_server_reports_its_model_when_healthy(client):
+    assert client.get("/health").json() == {"model": MODEL, "ready": True}
+
+
+def test_the_server_requires_its_token_when_one_is_set(monkeypatch):
+    monkeypatch.setattr(R, "_construct_model", lambda name: _FakeModel())
+    monkeypatch.setenv("VECGREP_RERANK_TOKEN", "secret")
+    with TestClient(rerank_server.create_app(MODEL)) as c:
+        body = {"model": MODEL, "query": "q", "texts": ["t"]}
+        assert c.post("/rerank", json=body).status_code == 401
+        ok = c.post("/rerank", json=body, headers={"Authorization": "Bearer secret"})
+        assert ok.status_code == 200
