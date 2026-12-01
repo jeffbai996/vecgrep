@@ -162,20 +162,23 @@ def test_a_contextual_corpus_embeds_the_context_but_stores_the_chunk(svc, make_d
 
 def test_serving_streams_each_endpoint_independently(store, monkeypatch):
     import threading
+    import time
     _queue(store, 3)
     stop = threading.Event()
     monkeypatch.setattr(W, "IDLE_SLEEP_S", 0.05)
-
-    def generate(ep, payload, client):
-        if store.counts().get("pending", 0) == 0:
-            stop.set()
-        return "ctx"
-
-    monkeypatch.setattr(W, "generate", generate)
-    reindexed = []
-    t = threading.Thread(target=W.serve, args=(store, [_endpoint("a", 2), _endpoint("b")],
-                         lambda c, s, ch: reindexed.append(s) or True, stop))
+    used = []
+    monkeypatch.setattr(W, "generate", lambda ep, payload, client: used.append(ep.name) or "ctx")
+    t = threading.Thread(target=W.serve, daemon=True,
+                         args=(store, [_endpoint("a", 2), _endpoint("b")],
+                               lambda c, s, ch: True, stop))
     t.start()
-    t.join(10)
-    assert store.counts().get("done", 0) + len(reindexed) >= 1
+    try:
+        deadline = time.monotonic() + 10
+        while store.counts().get("pending", 0) and time.monotonic() < deadline:
+            time.sleep(0.05)
+    finally:
+        stop.set()
+        t.join(5)
     assert store.counts().get("pending", 0) == 0
+    assert len(used) == 3
+    assert not t.is_alive()
