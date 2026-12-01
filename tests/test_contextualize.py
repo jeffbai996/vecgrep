@@ -75,6 +75,13 @@ def test_a_source_is_ready_for_reindex_only_when_all_its_chunks_are_done(store):
     assert store.ready_sources() == []
 
 
+def test_two_claims_never_take_the_same_job(store):
+    _queue(store, 4)
+    first, second = store.claim(2), store.claim(2)
+    assert not {r["key"] for r in first} & {r["key"] for r in second}
+    assert store.claim(2) == []
+
+
 def test_the_reply_is_one_plain_line_without_thinking():
     assert W.clean('<think>hmm</think>\n "From the Nov 8 thread,\n about Sunshine." ') == \
         "From the Nov 8 thread, about Sunshine."
@@ -151,3 +158,24 @@ def test_a_contextual_corpus_embeds_the_context_but_stores_the_chunk(svc, make_d
     assert payloads and all(p["search_text"].startswith("Streaming on the media PC.\n\n")
                             for p in payloads)
     assert all(not p["text"].startswith("Sunshine") for p in payloads)
+
+
+def test_serving_streams_each_endpoint_independently(store, monkeypatch):
+    import threading
+    _queue(store, 3)
+    stop = threading.Event()
+    monkeypatch.setattr(W, "IDLE_SLEEP_S", 0.05)
+
+    def generate(ep, payload, client):
+        if store.counts().get("pending", 0) == 0:
+            stop.set()
+        return "ctx"
+
+    monkeypatch.setattr(W, "generate", generate)
+    reindexed = []
+    t = threading.Thread(target=W.serve, args=(store, [_endpoint("a", 2), _endpoint("b")],
+                         lambda c, s, ch: reindexed.append(s) or True, stop))
+    t.start()
+    t.join(10)
+    assert store.counts().get("done", 0) + len(reindexed) >= 1
+    assert store.counts().get("pending", 0) == 0

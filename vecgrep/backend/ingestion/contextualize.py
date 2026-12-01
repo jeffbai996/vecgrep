@@ -121,14 +121,14 @@ class ContextStore:
     def claim(self, limit: int, lease_s: float = 900.0) -> list[sqlite3.Row]:
         """Pending jobs, oldest source first, leased so a crashed worker's return."""
         now = time.time()
+        # One statement, so concurrent claimers never take the same job.
         with self.connect() as db:
-            rows = db.execute(
-                "SELECT key, corpus, source, chunker, payload FROM jobs "
-                "WHERE state = 'pending' AND lease < ? ORDER BY created, source LIMIT ?",
-                (now, limit)).fetchall()
-            db.executemany("UPDATE jobs SET lease = ?, attempts = attempts + 1 WHERE key = ?",
-                           [(now + lease_s, r["key"]) for r in rows])
-        return rows
+            return db.execute(
+                "UPDATE jobs SET lease = ?, attempts = attempts + 1 WHERE key IN ("
+                "SELECT key FROM jobs WHERE state = 'pending' AND lease < ? "
+                "ORDER BY created, source LIMIT ?) "
+                "RETURNING key, corpus, source, chunker, payload",
+                (now + lease_s, now, limit)).fetchall()
 
     def release(self, key: str) -> None:
         """Hand a job back unharmed, for a busy or unreachable endpoint."""

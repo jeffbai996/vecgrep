@@ -122,48 +122,86 @@ def reindex_via_api(api: str, token: str):
     return reindex
 
 
+def process(store: ContextStore, job, ep: Endpoint, client: httpx.Client) -> str:
+    """Write one chunk's context. Returns 'done', 'busy' or 'failed'."""
+    if not ep.live(time.monotonic()):
+        store.release(job["key"])
+        return "busy"
+    try:
+        context = generate(ep, json.loads(job["payload"]), client)
+    except EndpointBusy as exc:
+        ep.cool(str(exc))
+        store.release(job["key"])
+        return "busy"
+    except Exception as exc:  # noqa: BLE001 -- one bad reply fails one chunk, not the run
+        store.fail(job["key"], f"{ep.name}: {type(exc).__name__}: {exc}")
+        return "failed"
+    store.finish(job["key"], context, f"{ep.name}:{ep.model}")
+    return "done"
+
+
+def reindex_ready(store: ContextStore, reindex) -> int:
+    count = 0
+    for row in store.ready_sources():
+        if reindex(row["corpus"], row["source"], row["chunker"]):
+            store.forget_source(row["corpus"], row["source"])
+            count += 1
+    return count
+
+
 def run_once(store: ContextStore, endpoints: list[Endpoint], reindex,
              client: httpx.Client | None = None) -> dict:
-    """One pass: fill every free slot, then reindex finished sources."""
+    """One pass: fill every free slot once, then reindex finished sources."""
     now = time.monotonic()
     slots = [ep for ep in endpoints if ep.live(now) for _ in range(ep.concurrency)]
     jobs = store.claim(len(slots)) if slots else []
     stats = {"claimed": len(jobs), "done": 0, "busy": 0, "failed": 0, "reindexed": 0}
-    lock = threading.Lock()
     client = client or httpx.Client()
-
-    def work(job, ep: Endpoint) -> None:
-        if not ep.live(time.monotonic()):
-            store.release(job["key"])
-            with lock:
-                stats["busy"] += 1
-            return
-        try:
-            context = generate(ep, json.loads(job["payload"]), client)
-        except EndpointBusy as exc:
-            ep.cool(str(exc))
-            store.release(job["key"])
-            with lock:
-                stats["busy"] += 1
-            return
-        except Exception as exc:  # noqa: BLE001 -- one bad reply fails one chunk, not the pass
-            store.fail(job["key"], f"{ep.name}: {type(exc).__name__}: {exc}")
-            with lock:
-                stats["failed"] += 1
-            return
-        store.finish(job["key"], context, f"{ep.name}:{ep.model}")
-        with lock:
-            stats["done"] += 1
-
     if jobs:
         with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
-            for job, ep in zip(jobs, slots):
-                pool.submit(work, job, ep)
-    for row in store.ready_sources():
-        if reindex(row["corpus"], row["source"], row["chunker"]):
-            store.forget_source(row["corpus"], row["source"])
-            stats["reindexed"] += 1
+            for outcome in pool.map(lambda pair: process(store, pair[0], pair[1], client),
+                                    zip(jobs, slots)):
+                stats[outcome] += 1
+    stats["reindexed"] = reindex_ready(store, reindex)
     return stats
+
+
+def _slot(store: ContextStore, ep: Endpoint, client: httpx.Client, stop: threading.Event,
+          tally: dict, lock: threading.Lock) -> None:
+    """One concurrent request's worth of an endpoint, pulling jobs as it frees up,
+    so a slow box never holds back a fast one."""
+    while not stop.is_set():
+        wait = ep.down_until - time.monotonic()
+        if wait > 0:
+            stop.wait(wait)
+            continue
+        jobs = store.claim(1)
+        if not jobs:
+            stop.wait(IDLE_SLEEP_S)
+            continue
+        outcome = process(store, jobs[0], ep, client)
+        with lock:
+            tally[outcome] += 1
+
+
+def serve(store: ContextStore, endpoints: list[Endpoint], reindex,
+          stop: threading.Event | None = None) -> None:
+    stop = stop or threading.Event()
+    tally = {"done": 0, "busy": 0, "failed": 0}
+    lock = threading.Lock()
+    with httpx.Client() as client:
+        threads = [threading.Thread(target=_slot, args=(store, ep, client, stop, tally, lock),
+                                    name=f"context-{ep.name}-{i}", daemon=True)
+                   for ep in endpoints for i in range(ep.concurrency)]
+        for t in threads:
+            t.start()
+        while not stop.wait(IDLE_SLEEP_S):
+            reindexed = reindex_ready(store, reindex)
+            with lock:
+                snapshot = dict(tally, reindexed=reindexed)
+                tally.update(done=0, busy=0, failed=0)
+            if any(snapshot.values()):
+                logger.info("context worker %s; queue %s", snapshot, store.counts())
 
 
 def main() -> None:
@@ -174,13 +212,7 @@ def main() -> None:
     store = ContextStore.default()
     reindex = reindex_via_api(os.environ.get("VECGREP_CONTEXT_API", "http://127.0.0.1:8765"),
                               os.environ.get("VECGREP_API_TOKEN", ""))
-    with httpx.Client() as client:
-        while True:
-            stats = run_once(store, endpoints, reindex, client)
-            if stats["done"] or stats["failed"] or stats["reindexed"]:
-                logger.info("context pass %s; queue %s", stats, store.counts())
-            if not stats["claimed"] or stats["busy"] == stats["claimed"]:
-                time.sleep(IDLE_SLEEP_S)
+    serve(store, endpoints, reindex)
 
 
 if __name__ == "__main__":
