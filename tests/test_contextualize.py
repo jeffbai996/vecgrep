@@ -1,0 +1,153 @@
+"""Contextual retrieval: cached chunk contexts ride in search_text.
+
+A corpus listed in VECGREP_CONTEXT_CORPORA embeds and BM25-indexes
+`context + chunk` for every chunk that has a stored context, and queues the
+rest for context_worker. The stored `text` is always the chunk itself. The
+worker spreads queued chunks over its endpoints, hands a busy endpoint's work
+back, and reindexes a source once all of its chunks have contexts.
+"""
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from vecgrep.backend.ingestion import context_worker as W
+from vecgrep.backend.ingestion import contextualize as C
+from vecgrep.backend.ingestion.adapters.base import Document
+from vecgrep.backend.ingestion.chunkers.base import Chunk
+from vecgrep.backend.service import _collection_for
+
+
+@pytest.fixture
+def store(tmp_path):
+    return C.ContextStore(tmp_path / "contexts.db")
+
+
+def _doc(text="intro. The encoder stalled on the box. outro."):
+    return Document(source_id="/t/day.md", text=text, metadata={"title": "day"})
+
+
+def _chunk(doc, phrase):
+    start = doc.text.index(phrase)
+    return Chunk(text=phrase, start=start, end=start + len(phrase))
+
+
+def test_a_stored_context_goes_in_front_of_the_chunk_in_search_text(store):
+    doc = _doc()
+    chunk = _chunk(doc, "The encoder stalled on the box.")
+    store.finish(C.context_key("chats", doc.source_id, chunk.text), "Streaming on the media PC.", "m")
+    assert C.apply(store, "chats", "sentence_window", doc, [chunk]) == 1
+    assert chunk.search_text == "Streaming on the media PC.\n\nThe encoder stalled on the box."
+    assert chunk.text == "The encoder stalled on the box."
+
+
+def test_a_chunk_without_a_context_is_queued_with_its_surrounding_text(store):
+    doc = _doc()
+    chunk = _chunk(doc, "The encoder stalled on the box.")
+    assert C.apply(store, "chats", "sentence_window", doc, [chunk]) == 0
+    assert chunk.search_text is None
+    [job] = store.claim(10)
+    assert job["source"] == "/t/day.md" and job["chunker"] == "sentence_window"
+    assert '"before": "intro. "' in job["payload"]
+
+
+def test_the_prewarm_lookup_queues_nothing(store):
+    doc = _doc()
+    C.apply(store, "chats", "sentence_window", doc, [_chunk(doc, "intro.")], enqueue=False)
+    assert store.claim(10) == []
+
+
+def test_the_same_text_in_another_document_needs_its_own_context():
+    assert C.context_key("chats", "/a.md", "ok") != C.context_key("chats", "/b.md", "ok")
+
+
+def test_a_source_is_ready_for_reindex_only_when_all_its_chunks_are_done(store):
+    doc = _doc()
+    chunks = [_chunk(doc, "intro."), _chunk(doc, "outro.")]
+    C.apply(store, "chats", "sentence_window", doc, chunks)
+    first, second = store.claim(10)
+    store.finish(first["key"], "ctx", "m")
+    assert store.ready_sources() == []
+    store.finish(second["key"], "ctx", "m")
+    [ready] = store.ready_sources()
+    assert (ready["corpus"], ready["source"]) == ("chats", "/t/day.md")
+    store.forget_source("chats", "/t/day.md")
+    assert store.ready_sources() == []
+
+
+def test_the_reply_is_one_plain_line_without_thinking():
+    assert W.clean('<think>hmm</think>\n "From the Nov 8 thread,\n about Sunshine." ') == \
+        "From the Nov 8 thread, about Sunshine."
+
+
+# ── the worker ──
+
+def _endpoint(name, concurrency=1):
+    return W.Endpoint(name=name, url=f"http://{name}.test/v1", model="m", concurrency=concurrency)
+
+
+def _queue(store, n):
+    doc = _doc(" ".join(f"s{i}." for i in range(n)))
+    C.apply(store, "chats", "sentence_window", doc, [_chunk(doc, f"s{i}.") for i in range(n)])
+
+
+def test_work_spreads_over_endpoints_and_a_busy_one_hands_its_chunks_back(store, monkeypatch):
+    _queue(store, 3)
+    used = []
+
+    def generate(ep, payload, client):
+        used.append(ep.name)
+        if ep.name == "busy":
+            raise W.EndpointBusy("HTTP 409")
+        return f"context for {payload['chunk']}"
+
+    monkeypatch.setattr(W, "generate", generate)
+    reindexed = []
+    stats = W.run_once(store, [_endpoint("free", 2), _endpoint("busy")],
+                       lambda corpus, source, chunker: reindexed.append(source) or True)
+    assert stats["done"] == 2 and stats["busy"] == 1
+    assert sorted(used) == ["busy", "free", "free"]
+    assert store.counts()["pending"] == 1
+    assert reindexed == []
+
+
+def test_a_cooling_endpoint_gets_no_work_and_the_source_reindexes_when_done(store, monkeypatch):
+    _queue(store, 2)
+    busy = _endpoint("busy")
+    busy.cool("HTTP 503")
+    monkeypatch.setattr(W, "generate", lambda ep, payload, client: "ctx")
+    reindexed = []
+    W.run_once(store, [busy, _endpoint("free", 2)],
+               lambda corpus, source, chunker: reindexed.append((corpus, source, chunker)) or True)
+    assert reindexed == [("chats", "/t/day.md", "sentence_window")]
+
+
+def test_an_unreachable_endpoint_counts_as_busy(monkeypatch):
+    def refuse(*a, **kw):
+        raise httpx.ConnectError("asleep")
+
+    client = httpx.Client(transport=httpx.MockTransport(refuse))
+    with pytest.raises(W.EndpointBusy):
+        W.generate(_endpoint("x"), {"title": "t", "before": "", "chunk": "c", "after": ""}, client)
+
+
+def test_endpoints_come_from_json():
+    [ep] = W.load_endpoints('[{"name": "box", "url": "http://b/v1/", "model": "q", '
+                            '"concurrency": 4, "headers": {"X-Gate-Client": "vecgrep-context"}}]')
+    assert (ep.url, ep.concurrency, ep.headers) == ("http://b/v1", 4, {"X-Gate-Client": "vecgrep-context"})
+
+
+# ── end to end through the index ──
+
+def test_a_contextual_corpus_embeds_the_context_but_stores_the_chunk(svc, make_doc, monkeypatch):
+    monkeypatch.setenv("VECGREP_CONTEXT_CORPORA", "c")
+    path = make_doc("d.md", "The encoder stalled on the box.")
+    svc.index(str(path), "c")
+    contexts = C.ContextStore.default()
+    for job in contexts.claim(100):
+        contexts.finish(job["key"], "Streaming on the media PC.", "m")
+    svc.index(str(path), "c", force=True)
+    payloads = [p for _, p in svc.store.iter_payloads(_collection_for("c"))]
+    assert payloads and all(p["search_text"].startswith("Streaming on the media PC.\n\n")
+                            for p in payloads)
+    assert all(not p["text"].startswith("Sunshine") for p in payloads)

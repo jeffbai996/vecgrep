@@ -1,0 +1,190 @@
+"""Contextual retrieval: a sentence or two situating each chunk in its document.
+
+An LLM writes the context once per chunk; indexing then embeds and BM25-indexes
+`context + chunk` through the chunk's `search_text`, while the stored and
+displayed `text` stays the chunk itself. Contexts are produced off the index
+path by `context_worker` and cached here by (corpus, source, chunk text,
+prompt version), so a reindex reuses them and an LLM never runs inside a
+search or an index call. A chunk without a context yet is indexed plain and
+queued; the worker reindexes its source once every queued chunk of it is done.
+
+Opt-in per corpus with VECGREP_CONTEXT_CORPORA (comma-separated names).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import time
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+
+PROMPT_VERSION = "ctx-v1"
+# How much of the document the prompt shows around a chunk. Day-long chat
+# transcripts run to hundreds of thousands of characters, so the whole
+# document cannot ride along; the window before carries the thread the chunk
+# belongs to, the window after the immediate follow-up.
+WINDOW_BEFORE = int(os.environ.get("VECGREP_CONTEXT_WINDOW_BEFORE", "4000"))
+WINDOW_AFTER = int(os.environ.get("VECGREP_CONTEXT_WINDOW_AFTER", "1000"))
+MAX_CONTEXT_CHARS = 600
+
+
+def enabled_corpora() -> set[str]:
+    return {name.strip() for name in os.environ.get("VECGREP_CONTEXT_CORPORA", "").split(",")
+            if name.strip()}
+
+
+def context_key(corpus: str, source_id: str, chunk_text: str) -> str:
+    digest = hashlib.sha256()
+    for part in (PROMPT_VERSION, corpus, source_id, chunk_text):
+        digest.update(part.encode("utf-8", "replace"))
+        digest.update(b"\x00")
+    return digest.hexdigest()
+
+
+def job_payload(doc, chunk) -> dict:
+    """What the worker needs to write one chunk's context, with no store access."""
+    text = doc.text or ""
+    start, end = max(0, int(chunk.start)), max(0, int(chunk.end))
+    title = str((doc.metadata or {}).get("title") or Path(str(doc.source_id)).name)
+    return {
+        "title": title,
+        "before": text[max(0, start - WINDOW_BEFORE):start],
+        "chunk": chunk.text,
+        "after": text[end:end + WINDOW_AFTER],
+    }
+
+
+def with_context(context: str, chunk) -> str:
+    return f"{context}\n\n{chunk.search_text or chunk.text}"
+
+
+class ContextStore:
+    """Generated contexts, and the queue of chunks still waiting for one."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with self.connect() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS contexts (
+                    key TEXT PRIMARY KEY, context TEXT NOT NULL, model TEXT NOT NULL,
+                    created REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS jobs (
+                    key TEXT PRIMARY KEY, corpus TEXT NOT NULL, source TEXT NOT NULL,
+                    chunker TEXT NOT NULL, payload TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'pending', lease REAL NOT NULL DEFAULT 0,
+                    attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '',
+                    created REAL NOT NULL);
+                CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state, created);
+                CREATE INDEX IF NOT EXISTS jobs_source ON jobs(corpus, source);
+            """)
+
+    @classmethod
+    def default(cls) -> ContextStore:
+        from ..config import get_settings
+        return cls(get_settings().home / "context" / "contexts.db")
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        db = sqlite3.connect(self.path, timeout=30)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def get_many(self, keys: Sequence[str]) -> dict[str, str]:
+        found: dict[str, str] = {}
+        with self.connect() as db:
+            for i in range(0, len(keys), 500):
+                batch = list(keys[i:i + 500])
+                marks = ",".join("?" * len(batch))
+                for row in db.execute(f"SELECT key, context FROM contexts WHERE key IN ({marks})", batch):
+                    found[row["key"]] = row["context"]
+        return found
+
+    def enqueue(self, rows: Sequence[tuple[str, str, str, str, dict]]) -> int:
+        """Queue (key, corpus, source, chunker, payload) rows; known keys are kept."""
+        now = time.time()
+        with self.connect() as db:
+            before = db.total_changes
+            db.executemany(
+                "INSERT OR IGNORE INTO jobs(key, corpus, source, chunker, payload, created) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                [(k, c, s, ch, json.dumps(p), now) for k, c, s, ch, p in rows])
+            return db.total_changes - before
+
+    def claim(self, limit: int, lease_s: float = 900.0) -> list[sqlite3.Row]:
+        """Pending jobs, oldest source first, leased so a crashed worker's return."""
+        now = time.time()
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT key, corpus, source, chunker, payload FROM jobs "
+                "WHERE state = 'pending' AND lease < ? ORDER BY created, source LIMIT ?",
+                (now, limit)).fetchall()
+            db.executemany("UPDATE jobs SET lease = ?, attempts = attempts + 1 WHERE key = ?",
+                           [(now + lease_s, r["key"]) for r in rows])
+        return rows
+
+    def release(self, key: str) -> None:
+        """Hand a job back unharmed, for a busy or unreachable endpoint."""
+        with self.connect() as db:
+            db.execute("UPDATE jobs SET lease = 0, attempts = MAX(attempts - 1, 0) WHERE key = ?", (key,))
+
+    def finish(self, key: str, context: str, model: str) -> None:
+        with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO contexts(key, context, model, created) VALUES (?, ?, ?, ?)",
+                       (key, context[:MAX_CONTEXT_CHARS], model, time.time()))
+            db.execute("UPDATE jobs SET state = 'done', error = '' WHERE key = ?", (key,))
+
+    def fail(self, key: str, error: str, max_attempts: int = 3) -> None:
+        with self.connect() as db:
+            db.execute(
+                "UPDATE jobs SET lease = 0, error = ?, "
+                "state = CASE WHEN attempts >= ? THEN 'failed' ELSE 'pending' END WHERE key = ?",
+                (error[:500], max_attempts, key))
+
+    def ready_sources(self) -> list[sqlite3.Row]:
+        """Sources whose queued chunks all have a context, ready for one reindex."""
+        with self.connect() as db:
+            return db.execute(
+                "SELECT corpus, source, MIN(chunker) AS chunker FROM jobs GROUP BY corpus, source "
+                "HAVING SUM(state = 'pending') = 0 AND SUM(state = 'done') > 0").fetchall()
+
+    def forget_source(self, corpus: str, source: str) -> None:
+        """Drop a reindexed source's finished jobs; failures stay for inspection."""
+        with self.connect() as db:
+            db.execute("DELETE FROM jobs WHERE corpus = ? AND source = ? AND state = 'done'",
+                       (corpus, source))
+
+    def counts(self) -> dict[str, int]:
+        with self.connect() as db:
+            out = {r["state"]: r["n"] for r in db.execute(
+                "SELECT state, COUNT(*) AS n FROM jobs GROUP BY state")}
+            out["contexts"] = db.execute("SELECT COUNT(*) FROM contexts").fetchone()[0]
+        return out
+
+
+def apply(store: ContextStore, corpus: str, chunker: str, doc, chunks: list,
+          *, enqueue: bool = True) -> int:
+    """Put stored contexts into `chunks[i].search_text`; queue the chunks without one.
+
+    Returns how many chunks got a context. Never calls a model. The embed-cache
+    prewarm passes enqueue=False: only the index itself queues work.
+    """
+    keys = [context_key(corpus, doc.source_id, c.text) for c in chunks]
+    found = store.get_many(keys)
+    missing = []
+    for key, chunk in zip(keys, chunks):
+        context = found.get(key)
+        if context:
+            chunk.search_text = with_context(context, chunk)
+        else:
+            missing.append((key, corpus, doc.source_id, chunker, job_payload(doc, chunk)))
+    if missing and enqueue:
+        store.enqueue(missing)
+    return len(chunks) - len(missing)

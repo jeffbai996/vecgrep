@@ -56,6 +56,7 @@ from .ingestion.chunkers import (
     SentenceWindowChunker,
     TurnWindowChunker,
 )
+from .ingestion import contextualize
 from .ingestion.enrich import chunk_enrichment
 from .mutation import CorpusLocks
 from .mutation_journal import MutationJournal
@@ -902,6 +903,8 @@ class VecgrepService:
             )
             adapter = None if is_dir else detect_adapter(source)()
             chunker = self.chunker(chunker_name)
+            context_store = (contextualize.ContextStore.default()
+                             if corpus_name in contextualize.enabled_corpora() else None)
             docs = _expand(source, adapter, include=include)
             recorded_hashes = corpus.source_hashes if corpus is not None else {}
             max_rows = getattr(self._embed_cache, "_max_rows", 0)
@@ -927,6 +930,9 @@ class VecgrepService:
                 )
                 if not chunks:
                     continue
+                if context_store is not None:
+                    contextualize.apply(context_store, corpus_name, chunker_name, doc, chunks,
+                                        enqueue=False)
                 texts = [c.search_text or c.text for c in chunks if (c.search_text or c.text)]
                 if texts and (max_rows <= 0 or len(texts) <= max_rows):
                     if max_rows > 0 and len(pending) + len(texts) > max_rows:
@@ -1132,6 +1138,8 @@ class VecgrepService:
 
         backend = self._backend_for(corpus)
         chunker = self.chunker(chunker_name)
+        context_store = (contextualize.ContextStore.default()
+                         if corpus_name in contextualize.enabled_corpora() else None)
         collection = _collection_for(corpus_name)
 
         # --force should also bust the embedding cache for these texts;
@@ -1195,6 +1203,10 @@ class VecgrepService:
                         continue
                     if not chunks:
                         continue
+                    if context_store is not None:
+                        # Stored contexts ride in search_text; chunks without one
+                        # are queued for context_worker and indexed plain for now.
+                        contextualize.apply(context_store, corpus_name, chunker_name, doc, chunks)
 
                     if (
                         resume_source_counts is not None
