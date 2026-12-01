@@ -10,7 +10,11 @@ non-fallback endpoint is cooling, and "slots_url" (a llama.cpp-style /slots
 listing) makes it stand aside whenever any of its slots is already processing,
 so a shared coding server is borrowed only when nobody is using it.
 
-Each endpoint takes up to `concurrency` chunks at once. A busy or unreachable
+"batch": N writes contexts for up to N neighbouring chunks of one document in
+a single request, so the surrounding text is read once instead of once per
+chunk; a reply that does not parse falls back to one request per chunk.
+
+Each endpoint takes up to `concurrency` requests at once. A busy or unreachable
 endpoint (409, 429, 503, connection failure) gets its chunks back in the queue
 and a cooldown, so the work flows to whichever endpoints are free and nothing
 waits on a box that is gaming or serving someone else.
@@ -44,6 +48,15 @@ Write one or two sentences that situate the text inside <chunk> within this docu
 for a search index: who or what it concerns, the topic, and any names, dates or systems \
 it refers to that the chunk itself leaves implicit. Reply with only those sentences."""
 
+BATCH_PROMPT = """<document title="{title}">
+{body}
+</document>
+
+For each numbered <chunk> above, write one or two sentences that situate it within this \
+document, for a search index: who or what it concerns, the topic, and any names, dates or \
+systems it refers to that the chunk itself leaves implicit. Reply with only a JSON object \
+{{"contexts": [...]}} holding exactly {count} strings, one per chunk, in chunk order."""
+
 BUSY_STATUS = {408, 409, 425, 429, 502, 503, 504}
 COOLDOWN_S = float(os.environ.get("VECGREP_CONTEXT_COOLDOWN_S", "60"))
 IDLE_SLEEP_S = float(os.environ.get("VECGREP_CONTEXT_IDLE_S", "30"))
@@ -63,6 +76,7 @@ class Endpoint:
     headers: dict = field(default_factory=dict)
     fallback: bool = False
     slots_url: str = ""
+    batch: int = 1
     down_until: float = 0.0
 
     def live(self, now: float) -> bool:
@@ -79,7 +93,8 @@ def load_endpoints(raw: str | None = None) -> list[Endpoint]:
                      concurrency=max(1, int(e.get("concurrency", 1))),
                      headers=dict(e.get("headers") or {}),
                      fallback=bool(e.get("fallback", False)),
-                     slots_url=str(e.get("slots_url") or ""))
+                     slots_url=str(e.get("slots_url") or ""),
+                     batch=max(1, int(e.get("batch", 1))))
             for e in json.loads(raw)]
 
 
@@ -105,14 +120,13 @@ def clean(text: str) -> str:
     return text[:MAX_CONTEXT_CHARS]
 
 
-def generate(ep: Endpoint, payload: dict, client: httpx.Client) -> str:
-    prompt = PROMPT.format(**payload)
+def _complete(ep: Endpoint, prompt: str, max_tokens: int, client: httpx.Client) -> str:
     try:
         response = client.post(
             f"{ep.url}/chat/completions",
             headers=ep.headers,
             json={"model": ep.model, "messages": [{"role": "user", "content": prompt}],
-                  "max_tokens": 200, "temperature": 0.2,
+                  "max_tokens": max_tokens, "temperature": 0.2,
                   # Qwen-family servers think before answering unless told not to.
                   "chat_template_kwargs": {"enable_thinking": False}},
             timeout=REQUEST_TIMEOUT_S)
@@ -121,10 +135,32 @@ def generate(ep: Endpoint, payload: dict, client: httpx.Client) -> str:
     if response.status_code in BUSY_STATUS:
         raise EndpointBusy(f"HTTP {response.status_code}")
     response.raise_for_status()
-    context = clean(response.json()["choices"][0]["message"].get("content") or "")
+    return response.json()["choices"][0]["message"].get("content") or ""
+
+
+def generate(ep: Endpoint, payload: dict, client: httpx.Client) -> str:
+    context = clean(_complete(ep, PROMPT.format(**payload), 200, client))
     if not context:
         raise ValueError("empty context")
     return context
+
+
+def generate_batch(ep: Endpoint, payloads: list[dict], client: httpx.Client) -> list[str]:
+    """Contexts for neighbouring chunks of one document, in order, from one request."""
+    chunks = "\n".join(f'<chunk id="{i}">{p["chunk"]}</chunk>' for i, p in enumerate(payloads, 1))
+    body = f"{payloads[0]['before']}{chunks}{payloads[-1]['after']}"
+    reply = _complete(ep, BATCH_PROMPT.format(title=payloads[0]["title"], body=body,
+                                              count=len(payloads)),
+                      120 * len(payloads) + 50, client)
+    reply = _THINK.sub("", reply).split("</think>")[-1]
+    start, end = reply.find("{"), reply.rfind("}")
+    contexts = json.loads(reply[start:end + 1])["contexts"] if start >= 0 < end else None
+    if not isinstance(contexts, list) or len(contexts) != len(payloads):
+        raise ValueError("batch reply did not hold one context per chunk")
+    cleaned = [clean(str(c)) for c in contexts]
+    if not all(cleaned):
+        raise ValueError("batch reply held an empty context")
+    return cleaned
 
 
 def reindex_via_api(api: str, token: str):
@@ -167,6 +203,25 @@ def process(store: ContextStore, job, ep: Endpoint, client: httpx.Client) -> str
         return "failed"
     store.finish(job["key"], context, f"{ep.name}:{ep.model}")
     return "done"
+
+
+def process_group(store: ContextStore, jobs: list, ep: Endpoint, client: httpx.Client) -> list[str]:
+    """Write contexts for neighbouring chunks in one request; outcomes per job."""
+    if len(jobs) == 1:
+        return [process(store, jobs[0], ep, client)]
+    try:
+        contexts = generate_batch(ep, [json.loads(j["payload"]) for j in jobs], client)
+    except EndpointBusy as exc:
+        ep.cool(str(exc))
+        for job in jobs:
+            store.release(job["key"])
+        return ["busy"] * len(jobs)
+    except Exception as exc:  # noqa: BLE001 -- an unusable batch reply retries chunk by chunk
+        logger.info("context batch on %s fell back to single chunks: %s", ep.name, exc)
+        return [process(store, job, ep, client) for job in jobs]
+    for job, context in zip(jobs, contexts):
+        store.finish(job["key"], context, f"{ep.name}:{ep.model}")
+    return ["done"] * len(jobs)
 
 
 def reindex_ready(store: ContextStore, reindex) -> int:
@@ -214,13 +269,14 @@ def _slot(store: ContextStore, ep: Endpoint, client: httpx.Client, stop: threadi
         if slots_busy(ep, client):
             ep.cool("its slots are in use")
             continue
-        jobs = store.claim(1)
+        jobs = store.claim_group(ep.batch) if ep.batch > 1 else store.claim(1)
         if not jobs:
             stop.wait(IDLE_SLEEP_S)
             continue
-        outcome = process(store, jobs[0], ep, client)
+        outcomes = process_group(store, jobs, ep, client)
         with lock:
-            tally[outcome] += 1
+            for outcome in outcomes:
+                tally[outcome] += 1
 
 
 def serve(store: ContextStore, endpoints: list[Endpoint], reindex,

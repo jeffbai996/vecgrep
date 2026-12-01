@@ -130,6 +130,22 @@ class ContextStore:
                 "RETURNING key, corpus, source, chunker, payload",
                 (now + lease_s, now, limit)).fetchall()
 
+    def claim_group(self, limit: int, lease_s: float = 900.0) -> list[sqlite3.Row]:
+        """Up to `limit` pending jobs of the oldest waiting source, in chunk order,
+        so one request can write contexts for neighbouring chunks together."""
+        now = time.time()
+        with self.connect() as db:
+            rows = db.execute(
+                "UPDATE jobs SET lease = ?, attempts = attempts + 1 WHERE key IN ("
+                "SELECT key FROM jobs WHERE state = 'pending' AND lease < ? "
+                "AND corpus || char(0) || source = ("
+                "SELECT corpus || char(0) || source FROM jobs WHERE state = 'pending' AND lease < ? "
+                "ORDER BY created, source LIMIT 1) "
+                "ORDER BY rowid LIMIT ?) "
+                "RETURNING rowid AS seq, key, corpus, source, chunker, payload",
+                (now + lease_s, now, now, limit)).fetchall()
+        return sorted(rows, key=lambda r: r["seq"])
+
     def release(self, key: str) -> None:
         """Hand a job back unharmed, for a busy or unreachable endpoint."""
         with self.connect() as db:

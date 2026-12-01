@@ -8,6 +8,8 @@ back, and reindexes a source once all of its chunks have contexts.
 """
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 
@@ -245,3 +247,54 @@ def test_the_api_reindexer_reports_a_missing_source_as_gone(monkeypatch):
     monkeypatch.setattr(W.httpx, "post", lambda *a, **kw: httpx.Response(
         400, json={"detail": "No adapter matches source"}, request=httpx.Request("POST", "http://api")))
     assert W.reindex_via_api("http://api", "")("chats", "/gone.md", "sentence_window") is None
+
+
+# ── batches: neighbouring chunks in one request ──
+
+def _two_docs(store):
+    for name in ("a", "b"):
+        doc = Document(source_id=f"/t/{name}.md", text="one. two. three.", metadata={})
+        C.apply(store, "chats", "sentence_window", doc,
+                [_chunk(doc, w) for w in ("one.", "two.", "three.")])
+
+
+def test_a_group_claim_takes_one_sources_chunks_in_order(store):
+    _two_docs(store)
+    group = store.claim_group(10)
+    assert {r["source"] for r in group} == {"/t/a.md"}
+    assert [json.loads(r["payload"])["chunk"] for r in group] == ["one.", "two.", "three."]
+    assert {r["source"] for r in store.claim_group(10)} == {"/t/b.md"}
+
+
+def _reply(content):
+    def answer(request):
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+    return httpx.Client(transport=httpx.MockTransport(answer))
+
+
+def test_one_request_writes_contexts_for_a_whole_group(store):
+    _two_docs(store)
+    group = store.claim_group(3)
+    client = _reply('{"contexts": ["c1", "c2", "c3"]}')
+    assert W.process_group(store, group, _endpoint("box"), client) == ["done"] * 3
+    assert sorted(store.get_many([r["key"] for r in group]).values()) == ["c1", "c2", "c3"]
+
+
+def test_a_batch_reply_that_does_not_fit_falls_back_to_single_chunks(store):
+    _two_docs(store)
+    group = store.claim_group(3)
+    client = _reply('{"contexts": ["only one"]}')
+    assert W.process_group(store, group, _endpoint("box"), client) == ["done"] * 3
+    assert set(store.get_many([r["key"] for r in group]).values()) == {'{"contexts": ["only one"]}'}
+
+
+def test_a_busy_endpoint_hands_the_whole_group_back(store):
+    _two_docs(store)
+    group = store.claim_group(3)
+
+    def busy(request):
+        return httpx.Response(409)
+    ep = _endpoint("box")
+    assert W.process_group(store, group, ep, httpx.Client(transport=httpx.MockTransport(busy))) == ["busy"] * 3
+    assert not ep.live(__import__("time").monotonic())
+    assert store.counts()["pending"] == 6
