@@ -182,3 +182,50 @@ def test_serving_streams_each_endpoint_independently(store, monkeypatch):
     assert store.counts().get("pending", 0) == 0
     assert len(used) == 3
     assert not t.is_alive()
+
+
+def _serve_until_done(store, endpoints, monkeypatch, used):
+    import threading
+    import time
+    stop = threading.Event()
+    monkeypatch.setattr(W, "IDLE_SLEEP_S", 0.05)
+    monkeypatch.setattr(W, "generate", lambda ep, payload, client: used.append(ep.name) or "ctx")
+    t = threading.Thread(target=W.serve, daemon=True,
+                         args=(store, endpoints, lambda c, s, ch: True, stop))
+    t.start()
+    try:
+        deadline = time.monotonic() + 5
+        while store.counts().get("pending", 0) and time.monotonic() < deadline:
+            time.sleep(0.05)
+    finally:
+        stop.set()
+        t.join(5)
+
+
+def test_a_fallback_lane_waits_while_a_primary_endpoint_is_live(store, monkeypatch):
+    _queue(store, 3)
+    lane = _endpoint("lane")
+    lane.fallback = True
+    used: list[str] = []
+    _serve_until_done(store, [_endpoint("box"), lane], monkeypatch, used)
+    assert set(used) == {"box"}
+
+
+def test_a_fallback_lane_takes_over_when_every_primary_is_cooling(store, monkeypatch):
+    _queue(store, 2)
+    box = _endpoint("box")
+    box.cool("gaming")
+    lane = _endpoint("lane")
+    lane.fallback = True
+    used: list[str] = []
+    _serve_until_done(store, [box, lane], monkeypatch, used)
+    assert used == ["lane", "lane"]
+
+
+def test_a_lane_whose_slots_are_processing_counts_as_busy():
+    def slots(request):
+        return httpx.Response(200, json=[{"id": 0, "is_processing": True}])
+
+    lane = _endpoint("lane")
+    lane.slots_url = "http://lane.test/slots"
+    assert W.slots_busy(lane, httpx.Client(transport=httpx.MockTransport(slots)))

@@ -5,6 +5,11 @@
 VECGREP_CONTEXT_ENDPOINTS is a JSON list of OpenAI-compatible chat endpoints:
     [{"name": "box", "url": "http://host:11434/v1", "model": "m", "concurrency": 4,
       "headers": {"X-Gate-Client": "vecgrep-context"}}]
+Optional per endpoint: "fallback": true makes it take work only while every
+non-fallback endpoint is cooling, and "slots_url" (a llama.cpp-style /slots
+listing) makes it stand aside whenever any of its slots is already processing,
+so a shared coding server is borrowed only when nobody is using it.
+
 Each endpoint takes up to `concurrency` chunks at once. A busy or unreachable
 endpoint (409, 429, 503, connection failure) gets its chunks back in the queue
 and a cooldown, so the work flows to whichever endpoints are free and nothing
@@ -56,6 +61,8 @@ class Endpoint:
     model: str
     concurrency: int = 1
     headers: dict = field(default_factory=dict)
+    fallback: bool = False
+    slots_url: str = ""
     down_until: float = 0.0
 
     def live(self, now: float) -> bool:
@@ -70,8 +77,21 @@ def load_endpoints(raw: str | None = None) -> list[Endpoint]:
     raw = os.environ.get("VECGREP_CONTEXT_ENDPOINTS", "[]") if raw is None else raw
     return [Endpoint(name=e["name"], url=e["url"].rstrip("/"), model=e["model"],
                      concurrency=max(1, int(e.get("concurrency", 1))),
-                     headers=dict(e.get("headers") or {}))
+                     headers=dict(e.get("headers") or {}),
+                     fallback=bool(e.get("fallback", False)),
+                     slots_url=str(e.get("slots_url") or ""))
             for e in json.loads(raw)]
+
+
+def slots_busy(ep: Endpoint, client: httpx.Client) -> bool:
+    """Is someone else already generating on this server? Unknown counts as busy."""
+    if not ep.slots_url:
+        return False
+    try:
+        slots = client.get(ep.slots_url, timeout=5).json()
+        return any(slot.get("is_processing") for slot in slots)
+    except Exception:  # noqa: BLE001 -- an unreadable server is not borrowed
+        return True
 
 
 _THINK = re.compile(r"<think>.*?</think>", re.S)
@@ -167,13 +187,20 @@ def run_once(store: ContextStore, endpoints: list[Endpoint], reindex,
 
 
 def _slot(store: ContextStore, ep: Endpoint, client: httpx.Client, stop: threading.Event,
-          tally: dict, lock: threading.Lock) -> None:
+          tally: dict, lock: threading.Lock, primaries: list[Endpoint]) -> None:
     """One concurrent request's worth of an endpoint, pulling jobs as it frees up,
     so a slow box never holds back a fast one."""
     while not stop.is_set():
-        wait = ep.down_until - time.monotonic()
+        now = time.monotonic()
+        wait = ep.down_until - now
         if wait > 0:
             stop.wait(wait)
+            continue
+        if ep.fallback and any(p.live(now) for p in primaries):
+            stop.wait(IDLE_SLEEP_S)
+            continue
+        if slots_busy(ep, client):
+            ep.cool("its slots are in use")
             continue
         jobs = store.claim(1)
         if not jobs:
@@ -190,7 +217,9 @@ def serve(store: ContextStore, endpoints: list[Endpoint], reindex,
     tally = {"done": 0, "busy": 0, "failed": 0}
     lock = threading.Lock()
     with httpx.Client() as client:
-        threads = [threading.Thread(target=_slot, args=(store, ep, client, stop, tally, lock),
+        primaries = [ep for ep in endpoints if not ep.fallback]
+        threads = [threading.Thread(target=_slot,
+                                    args=(store, ep, client, stop, tally, lock, primaries),
                                     name=f"context-{ep.name}-{i}", daemon=True)
                    for ep in endpoints for i in range(ep.concurrency)]
         for t in threads:
