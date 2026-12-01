@@ -229,3 +229,19 @@ def test_a_lane_whose_slots_are_processing_counts_as_busy():
     lane = _endpoint("lane")
     lane.slots_url = "http://lane.test/slots"
     assert W.slots_busy(lane, httpx.Client(transport=httpx.MockTransport(slots)))
+
+
+def test_a_source_that_is_gone_is_dropped_not_retried(store, monkeypatch):
+    _queue(store, 2)
+    monkeypatch.setattr(W, "generate", lambda ep, payload, client: "ctx")
+    calls = []
+    W.run_once(store, [_endpoint("box", 2)], lambda c, s, ch: calls.append(s) or None)
+    W.run_once(store, [_endpoint("box", 2)], lambda c, s, ch: calls.append(s) or None)
+    assert calls == ["/t/day.md"]
+    assert store.counts().get("done", 0) == 0
+
+
+def test_the_api_reindexer_reports_a_missing_source_as_gone(monkeypatch):
+    monkeypatch.setattr(W.httpx, "post", lambda *a, **kw: httpx.Response(
+        400, json={"detail": "No adapter matches source"}, request=httpx.Request("POST", "http://api")))
+    assert W.reindex_via_api("http://api", "")("chats", "/gone.md", "sentence_window") is None

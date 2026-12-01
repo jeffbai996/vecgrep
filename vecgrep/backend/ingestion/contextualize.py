@@ -161,6 +161,11 @@ class ContextStore:
             db.execute("DELETE FROM jobs WHERE corpus = ? AND source = ? AND state = 'done'",
                        (corpus, source))
 
+    def drop_source(self, corpus: str, source: str) -> None:
+        """Drop every job of a source that no longer exists."""
+        with self.connect() as db:
+            db.execute("DELETE FROM jobs WHERE corpus = ? AND source = ?", (corpus, source))
+
     def counts(self) -> dict[str, int]:
         with self.connect() as db:
             out = {r["state"]: r["n"] for r in db.execute(

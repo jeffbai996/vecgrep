@@ -128,17 +128,26 @@ def generate(ep: Endpoint, payload: dict, client: httpx.Client) -> str:
 
 
 def reindex_via_api(api: str, token: str):
-    def reindex(corpus: str, source: str, chunker: str) -> bool:
+    """True when reindexed, False to retry later, None when the source is gone."""
+    def reindex(corpus: str, source: str, chunker: str) -> bool | None:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         try:
             r = httpx.post(f"{api}/api/index", headers=headers, timeout=1800,
                            json={"source": source, "corpus": corpus, "chunker": chunker,
                                  "force": True})
-            r.raise_for_status()
-            return True
         except httpx.HTTPError as exc:
             logger.warning("reindex of %s in %s failed: %s", source, corpus, exc)
             return False
+        if 400 <= r.status_code < 500 and r.status_code not in BUSY_STATUS:
+            # A deleted or renamed source answers 4xx forever; retrying it
+            # every pass only fills the log.
+            logger.info("reindex of %s in %s refused (%s); dropping its queued chunks",
+                        source, corpus, r.status_code)
+            return None
+        if r.status_code >= 400:
+            logger.warning("reindex of %s in %s failed: HTTP %s", source, corpus, r.status_code)
+            return False
+        return True
     return reindex
 
 
@@ -163,7 +172,10 @@ def process(store: ContextStore, job, ep: Endpoint, client: httpx.Client) -> str
 def reindex_ready(store: ContextStore, reindex) -> int:
     count = 0
     for row in store.ready_sources():
-        if reindex(row["corpus"], row["source"], row["chunker"]):
+        outcome = reindex(row["corpus"], row["source"], row["chunker"])
+        if outcome is None:
+            store.drop_source(row["corpus"], row["source"])
+        elif outcome:
             store.forget_source(row["corpus"], row["source"])
             count += 1
     return count
