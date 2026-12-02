@@ -232,10 +232,16 @@ def index(req: IndexRequest, request: Request) -> IndexResponse:
     svc = _service()
     failed: list[str] = []
     try:
-        docs, chunks, skipped = svc.index(
-            req.source, req.corpus, req.chunker, force=req.force, include=req.include,
-            failed=failed, visual_key=req.visual_key,
-        )
+        if req.sources:
+            docs, chunks, skipped = svc.index_many(
+                req.sources, req.corpus, req.chunker, force=req.force,
+                include=req.include, failed=failed,
+            )
+        else:
+            docs, chunks, skipped = svc.index(
+                req.source or "", req.corpus, req.chunker, force=req.force, include=req.include,
+                failed=failed, visual_key=req.visual_key,
+            )
     except AdapterError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except _SEARCH_UNAVAILABLE_ERRORS as exc:

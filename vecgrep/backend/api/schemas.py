@@ -5,11 +5,20 @@ from pydantic import BaseModel, Field, model_validator
 
 class IndexRequest(BaseModel):
     visual_key: str | None = None
-    source: str = Field(..., description="File path, directory, or URL")
+    source: str | None = Field(default=None, description="File path, directory, or URL")
+    sources: list[str] | None = Field(default=None, description="Batch of local file paths for one corpus")
     corpus: str
     chunker: str = "sentence_window"
     force: bool = False
     include: str | None = None  # filename glob for directory indexing, e.g. "*.md"
+
+    @model_validator(mode="after")
+    def _require_source_or_sources(self) -> IndexRequest:
+        has_single = bool(self.source and self.source.strip())
+        has_batch = bool(self.sources and any(s and s.strip() for s in self.sources))
+        if not has_single and not has_batch:
+            raise ValueError("Provide either 'source' or a non-empty 'sources' list")
+        return self
 
 
 class IndexResponse(BaseModel):

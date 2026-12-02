@@ -342,3 +342,64 @@ def test_a_busy_reply_beside_the_endpoints_other_requests_keeps_it_live(store):
 def test_the_queue_lets_readers_in_while_a_worker_writes(store):
     with store.connect() as db:
         assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+def test_context_store_uses_normal_sync_and_batched_finish_release(store):
+    with store.connect() as db:
+        assert db.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL
+    _two_docs(store)
+    group = store.claim_group(3)
+    assert len(group) == 3
+    store.release_many([r["key"] for r in group])
+    assert store.counts()["pending"] == 6
+    group = store.claim_group(3)
+    store.finish_many([(r["key"], f"ctx-{i}", "box:m") for i, r in enumerate(group)])
+    got = store.get_many([r["key"] for r in group])
+    assert len(got) == 3
+    assert store.counts()["done"] == 3
+
+
+def test_reindex_ready_batches_sources_by_corpus_and_chunker(store):
+    _two_docs(store)
+    for job in store.claim(6):
+        store.finish(job["key"], "ctx", "box:m")
+    batches = []
+
+    def single(corpus, source, chunker):
+        raise AssertionError("batch handler should be preferred for multi-source groups")
+
+    def batch(corpus, sources, chunker):
+        batches.append((corpus, list(sources), chunker))
+        return {s: True for s in sources}
+
+    single.batch = batch
+    assert W.reindex_ready(store, single) == 2
+    assert len(batches) == 1
+    assert batches[0][0] == "chats"
+    assert sorted(batches[0][1]) == ["/t/a.md", "/t/b.md"]
+    assert store.counts() == {"contexts": 6}
+
+
+def test_index_many_writes_corpora_json_once_per_batch(svc, make_doc, monkeypatch):
+    from vecgrep.backend.store.corpora import CorpusRegistry
+
+    files = [
+        str(make_doc(f"d{i}.md", f"# Doc {i}\n\nSome content for document {i}.\n"))
+        for i in range(3)
+    ]
+
+    saves = 0
+    orig_save = CorpusRegistry._save
+
+    def counting_save(self):
+        nonlocal saves
+        saves += 1
+        return orig_save(self)
+
+    monkeypatch.setattr(CorpusRegistry, "_save", counting_save)
+    docs, chunks, skipped = svc.index_many(files, "notes", force=True)
+    assert docs == 3
+    assert chunks >= 3
+    assert skipped == 0
+    assert saves == 1, f"expected 1 corpora.json write for 3-source batch, got {saves}"
+

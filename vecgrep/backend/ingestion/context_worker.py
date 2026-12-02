@@ -60,6 +60,8 @@ systems it refers to that the chunk itself leaves implicit. Reply with only a JS
 BUSY_STATUS = {408, 409, 425, 429, 502, 503, 504}
 COOLDOWN_S = float(os.environ.get("VECGREP_CONTEXT_COOLDOWN_S", "60"))
 IDLE_SLEEP_S = float(os.environ.get("VECGREP_CONTEXT_IDLE_S", "30"))
+REINDEX_INTERVAL_S = float(os.environ.get("VECGREP_CONTEXT_REINDEX_INTERVAL_S", "0"))
+REINDEX_BATCH_SIZE = max(1, int(os.environ.get("VECGREP_CONTEXT_REINDEX_BATCH_SIZE", "50")))
 # A slot refused while its endpoint's other slots are mid-request waits this
 # long on its own, instead of cooling the whole endpoint: a server that runs a
 # few requests beside someone else's (a batching server behind a sharing gate)
@@ -207,6 +209,38 @@ def reindex_via_api(api: str, token: str):
             logger.warning("reindex of %s in %s failed: HTTP %s", source, corpus, r.status_code)
             return False
         return True
+
+    def reindex_batch(corpus: str, sources: list[str], chunker: str) -> dict[str, bool | None]:
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        try:
+            r = httpx.post(
+                f"{api}/api/index",
+                headers=headers,
+                timeout=1800,
+                json={"sources": sources, "corpus": corpus, "chunker": chunker, "force": True},
+            )
+        except httpx.HTTPError as exc:
+            logger.warning("batch reindex (%d sources) in %s failed: %s", len(sources), corpus, exc)
+            return {s: False for s in sources}
+        if r.status_code == 422:
+            return {s: reindex(corpus, s, chunker) for s in sources}
+        if 400 <= r.status_code < 500 and r.status_code not in BUSY_STATUS:
+            logger.info("batch reindex (%d sources) in %s refused (%s); falling back per-source",
+                        len(sources), corpus, r.status_code)
+            return {s: reindex(corpus, s, chunker) for s in sources}
+        if r.status_code >= 400:
+            logger.warning("batch reindex (%d sources) in %s failed: HTTP %s",
+                           len(sources), corpus, r.status_code)
+            return {s: False for s in sources}
+        payload = r.json() if r.content else {}
+        failed_entries = payload.get("failed") or []
+        failed_sources: set[str] = set()
+        for entry in failed_entries:
+            if isinstance(entry, str):
+                failed_sources.add(entry.split(": ", 1)[0])
+        return {s: (None if s in failed_sources else True) for s in sources}
+
+    reindex.batch = reindex_batch  # type: ignore[attr-defined]
     return reindex
 
 
@@ -236,26 +270,44 @@ def process_group(store: ContextStore, jobs: list, ep: Endpoint, client: httpx.C
         contexts = generate_batch(ep, [json.loads(j["payload"]) for j in jobs], client)
     except EndpointBusy as exc:
         ep.refused(str(exc))
-        for job in jobs:
-            store.release(job["key"])
+        store.release_many([job["key"] for job in jobs])
         return ["busy"] * len(jobs)
     except Exception as exc:  # noqa: BLE001 -- an unusable batch reply retries chunk by chunk
         logger.info("context batch on %s fell back to single chunks: %s", ep.name, exc)
         return [process(store, job, ep, client) for job in jobs]
-    for job, context in zip(jobs, contexts):
-        store.finish(job["key"], context, f"{ep.name}:{ep.model}")
+    store.finish_many([(job["key"], context, f"{ep.name}:{ep.model}") for job, context in zip(jobs, contexts)])
     return ["done"] * len(jobs)
 
 
 def reindex_ready(store: ContextStore, reindex) -> int:
+    rows = store.ready_sources()
+    if not rows:
+        return 0
+    batch_fn = getattr(reindex, "batch", None)
+    groups: dict[tuple[str, str], list[str]] = {}
+    for row in rows:
+        groups.setdefault((row["corpus"], row["chunker"]), []).append(row["source"])
     count = 0
-    for row in store.ready_sources():
-        outcome = reindex(row["corpus"], row["source"], row["chunker"])
-        if outcome is None:
-            store.drop_source(row["corpus"], row["source"])
-        elif outcome:
-            store.forget_source(row["corpus"], row["source"])
-            count += 1
+    for (corpus, chunker), sources in groups.items():
+        if callable(batch_fn) and len(sources) > 1:
+            for i in range(0, len(sources), REINDEX_BATCH_SIZE):
+                chunk = sources[i:i + REINDEX_BATCH_SIZE]
+                outcomes = batch_fn(corpus, chunk, chunker)
+                to_drop = [s for s in chunk if outcomes.get(s) is None]
+                to_forget = [s for s in chunk if outcomes.get(s) is True]
+                if to_drop:
+                    store.drop_sources(corpus, to_drop)
+                if to_forget:
+                    store.forget_sources(corpus, to_forget)
+                    count += len(to_forget)
+        else:
+            for source in sources:
+                outcome = reindex(corpus, source, chunker)
+                if outcome is None:
+                    store.drop_source(corpus, source)
+                elif outcome:
+                    store.forget_source(corpus, source)
+                    count += 1
     return count
 
 
@@ -326,8 +378,14 @@ def serve(store: ContextStore, endpoints: list[Endpoint], reindex,
                    for ep in endpoints for i in range(ep.concurrency)]
         for t in threads:
             t.start()
+        last_reindex = 0.0
         while not stop.wait(IDLE_SLEEP_S):
-            reindexed = reindex_ready(store, reindex)
+            now = time.monotonic()
+            if REINDEX_INTERVAL_S <= 0 or (now - last_reindex) >= REINDEX_INTERVAL_S:
+                reindexed = reindex_ready(store, reindex)
+                last_reindex = now
+            else:
+                reindexed = 0
             with lock:
                 snapshot = dict(tally, reindexed=reindexed)
                 tally.update(done=0, busy=0, failed=0)

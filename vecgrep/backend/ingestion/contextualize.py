@@ -99,6 +99,10 @@ class ContextStore:
     def connect(self) -> Iterator[sqlite3.Connection]:
         db = sqlite3.connect(self.path, timeout=30)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.execute("PRAGMA wal_autocheckpoint=4000")
+        db.execute("PRAGMA journal_size_limit=67108864")
         try:
             with db:
                 yield db
@@ -159,11 +163,36 @@ class ContextStore:
         with self.connect() as db:
             db.execute("UPDATE jobs SET lease = 0, attempts = MAX(attempts - 1, 0) WHERE key = ?", (key,))
 
+    def release_many(self, keys: Sequence[str]) -> None:
+        """Hand a group of jobs back in one transaction."""
+        if not keys:
+            return
+        with self.connect() as db:
+            db.executemany(
+                "UPDATE jobs SET lease = 0, attempts = MAX(attempts - 1, 0) WHERE key = ?",
+                [(k,) for k in keys],
+            )
+
     def finish(self, key: str, context: str, model: str) -> None:
         with self.connect() as db:
             db.execute("INSERT OR REPLACE INTO contexts(key, context, model, created) VALUES (?, ?, ?, ?)",
                        (key, context[:MAX_CONTEXT_CHARS], model, time.time()))
             db.execute("UPDATE jobs SET state = 'done', error = '' WHERE key = ?", (key,))
+
+    def finish_many(self, items: Sequence[tuple[str, str, str]]) -> None:
+        """Write a batch of contexts and mark their jobs done in one transaction."""
+        if not items:
+            return
+        now = time.time()
+        with self.connect() as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO contexts(key, context, model, created) VALUES (?, ?, ?, ?)",
+                [(k, ctx[:MAX_CONTEXT_CHARS], model, now) for k, ctx, model in items],
+            )
+            db.executemany(
+                "UPDATE jobs SET state = 'done', error = '' WHERE key = ?",
+                [(k,) for k, _, _ in items],
+            )
 
     def fail(self, key: str, error: str, max_attempts: int = 3) -> None:
         with self.connect() as db:
@@ -185,10 +214,30 @@ class ContextStore:
             db.execute("DELETE FROM jobs WHERE corpus = ? AND source = ? AND state = 'done'",
                        (corpus, source))
 
+    def forget_sources(self, corpus: str, sources: Sequence[str]) -> None:
+        """Drop finished jobs for a batch of reindexed sources in one transaction."""
+        if not sources:
+            return
+        with self.connect() as db:
+            db.executemany(
+                "DELETE FROM jobs WHERE corpus = ? AND source = ? AND state = 'done'",
+                [(corpus, s) for s in sources],
+            )
+
     def drop_source(self, corpus: str, source: str) -> None:
         """Drop every job of a source that no longer exists."""
         with self.connect() as db:
             db.execute("DELETE FROM jobs WHERE corpus = ? AND source = ?", (corpus, source))
+
+    def drop_sources(self, corpus: str, sources: Sequence[str]) -> None:
+        """Drop every job for a batch of missing/refused sources in one transaction."""
+        if not sources:
+            return
+        with self.connect() as db:
+            db.executemany(
+                "DELETE FROM jobs WHERE corpus = ? AND source = ?",
+                [(corpus, s) for s in sources],
+            )
 
     def counts(self) -> dict[str, int]:
         with self.connect() as db:

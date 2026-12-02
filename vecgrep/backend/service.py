@@ -990,6 +990,49 @@ class VecgrepService:
                         self.delete_source(corpus_name, sid)
             return result
 
+    def index_many(
+        self,
+        sources: list[str],
+        corpus_name: str,
+        chunker_name: str = "sentence_window",
+        force: bool = False,
+        include: str | None = None,
+        failed: list[str] | None = None,
+    ) -> tuple[int, int, int]:
+        """Index multiple local sources in one corpus under a single deferred
+        corpora.json flush, avoiding O(N) full-registry rewrites during backfill."""
+        cleaned = [s for s in sources if s and s.strip()]
+        if not cleaned:
+            return 0, 0, 0
+        total_docs = 0
+        total_chunks = 0
+        total_skipped = 0
+        with self.locks.write(corpus_name):
+            self._recover_corpus_locked(corpus_name)
+            with self.registry.deferred_saves(corpus_name):
+                for src in cleaned:
+                    src_failed: list[str] = []
+                    try:
+                        docs, chunks, skipped = self._index_locked(
+                            src,
+                            corpus_name,
+                            chunker_name,
+                            force,
+                            include,
+                            failed=src_failed,
+                        )
+                        self._retire_other_spellings(src, corpus_name)
+                    except (AdapterError, CorpusError) as exc:
+                        if failed is not None:
+                            failed.append(f"{src}: {exc}")
+                        continue
+                    total_docs += docs
+                    total_chunks += chunks
+                    total_skipped += skipped
+                    if failed is not None and src_failed:
+                        failed.extend(src_failed)
+        return total_docs, total_chunks, total_skipped
+
     def _other_spellings(self, corpus: Corpus, path: str) -> list[str]:
         """Registered sources, other than `path` itself, naming the file at `path`.
 
