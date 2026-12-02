@@ -426,10 +426,34 @@ def test_the_reranker_scores_a_chunk_with_its_context(svc, monkeypatch):
     monkeypatch.setattr(rerank_mod, "rerank", fake_rerank)
     monkeypatch.setenv("VECGREP_CONTEXT_CORPORA", "chats")
     stored = {"c1": {"search_text": "The tray app on the media PC.\n\nyeah restart it"}}
-    monkeypatch.setattr(svc.store, "get_many_by_id",
-                        lambda collection, ids: {i: stored[i] for i in ids if i in stored})
+    fetches = []
+
+    def get_many(collection, ids, fields=None):
+        fetches.append((collection, list(ids), fields))
+        return {i: stored[i] for i in ids if i in stored}
+
+    monkeypatch.setattr(svc.store, "get_many_by_id", get_many)
     hits = [_hit("c1", "chats", "yeah restart it"), _hit("c2", "chats", "no context yet"),
             _hit("c3", "notes", "a corpus without contexts")]
-    svc._apply_rerank("tray app restart", hits, top_k=3, model_name=None)
+    ranked = svc._apply_rerank("tray app restart", hits, top_k=3, model_name=None)
+    # contextual where stored, bare where not, and no fetch for a corpus without contexts
     assert seen == ["The tray app on the media PC.\n\nyeah restart it", "no context yet",
                     "a corpus without contexts"]
+    assert fetches == [(_collection_for("chats"), ["c1", "c2"], ("search_text",))]
+    # the hits handed back still carry their own chunk text, not the context
+    assert sorted((r.chunk_id, r.chunk) for r in ranked) == [
+        ("c1", "yeah restart it"), ("c2", "no context yet"), ("c3", "a corpus without contexts")]
+
+
+def test_the_rerank_fetch_leaves_a_carrier_chunks_document_behind(svc):
+    import uuid
+    collection = _collection_for("chats")
+    svc.store.ensure_collection(collection, 4)
+    pid = str(uuid.uuid4())
+    svc.store.upsert(collection, [pid], [[0.1, 0.2, 0.3, 0.4]],
+                     [{"corpus": "chats", "source_id": "/t/big.md", "text": "chunk",
+                       "search_text": "ctx\n\nchunk", "source_text": "x" * 2_000_000}])
+    assert svc.store.get_many_by_id(collection, [pid], fields=("search_text",)) == {
+        pid: {"search_text": "ctx\n\nchunk"}}
+    # every other caller still gets the whole payload
+    assert len(svc.store.get_many_by_id(collection, [pid])[pid]["source_text"]) == 2_000_000

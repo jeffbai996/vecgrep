@@ -2727,8 +2727,10 @@ class VecgrepService:
     def _rerank_texts(self, candidates: list[SearchResult]) -> dict[str, str]:
         """Context + chunk for candidates in contextualized corpora, keyed by chunk id.
 
-        One payload fetch per corpus. Anything missing (no context yet, a fetch
-        failure) is simply absent, and the caller falls back to the bare chunk.
+        One payload fetch per corpus, projected to search_text: a carrier chunk
+        also holds its whole document (source_text), which the reranker does not
+        need. Anything missing (no context yet, a fetch failure) is simply
+        absent, and the caller falls back to the bare chunk.
         """
         enabled = contextualize.enabled_corpora()
         by_corpus: dict[str, list[str]] = {}
@@ -2737,7 +2739,8 @@ class VecgrepService:
                 by_corpus.setdefault(c.corpus, []).append(c.chunk_id)
         texts: dict[str, str] = {}
         for corpus_name, ids in by_corpus.items():
-            payloads = self.store.get_many_by_id(_collection_for(corpus_name), ids)
+            payloads = self.store.get_many_by_id(_collection_for(corpus_name), ids,
+                                                 fields=("search_text",))
             for point_id, payload in payloads.items():
                 if payload.get("search_text"):
                     texts[point_id] = payload["search_text"]

@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import threading
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -531,12 +531,14 @@ class QdrantStore:
         return points[0].payload or {}
 
     def get_many_by_id(
-        self, collection: str, point_ids: list[str]
+        self, collection: str, point_ids: list[str], fields: Sequence[str] | None = None
     ) -> dict[str, dict]:
         """Fetch several payloads in one round trip, keyed by point id.
 
         Missing ids are simply absent from the result — callers treat that
-        the same as get_by_id returning None.
+        the same as get_by_id returning None. `fields` limits each payload to
+        those keys, so a caller that needs one small field does not pull a
+        carrier chunk's whole source_text; None keeps the full payload.
         """
         if not point_ids:
             return {}
@@ -544,7 +546,7 @@ class QdrantStore:
             points = self.client.retrieve(
                 collection_name=collection,
                 ids=point_ids,
-                with_payload=True,
+                with_payload=list(fields) if fields else True,
                 with_vectors=False,
             )
         except Exception:  # noqa: BLE001 -- The storage adapter retains its existing missing-item and optional-index error contract.
