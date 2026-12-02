@@ -81,6 +81,14 @@ class ContextStore:
                 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state, created);
                 CREATE INDEX IF NOT EXISTS jobs_source ON jobs(corpus, source);
             """)
+        # WAL lets the API, the worker's slots and readers share the queue without
+        # one long write locking the rest out. It persists in the file, so a busy
+        # database that refuses the switch now simply gets it on a later start.
+        try:
+            with self.connect() as db:
+                db.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError:
+            pass
 
     @classmethod
     def default(cls) -> ContextStore:
@@ -138,8 +146,8 @@ class ContextStore:
             rows = db.execute(
                 "UPDATE jobs SET lease = ?, attempts = attempts + 1 WHERE key IN ("
                 "SELECT key FROM jobs WHERE state = 'pending' AND lease < ? "
-                "AND corpus || char(0) || source = ("
-                "SELECT corpus || char(0) || source FROM jobs WHERE state = 'pending' AND lease < ? "
+                "AND (corpus, source) = ("
+                "SELECT corpus, source FROM jobs WHERE state = 'pending' AND lease < ? "
                 "ORDER BY created, source LIMIT 1) "
                 "ORDER BY rowid LIMIT ?) "
                 "RETURNING rowid AS seq, key, corpus, source, chunker, payload",

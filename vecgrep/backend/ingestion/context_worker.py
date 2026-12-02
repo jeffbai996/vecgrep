@@ -60,6 +60,11 @@ systems it refers to that the chunk itself leaves implicit. Reply with only a JS
 BUSY_STATUS = {408, 409, 425, 429, 502, 503, 504}
 COOLDOWN_S = float(os.environ.get("VECGREP_CONTEXT_COOLDOWN_S", "60"))
 IDLE_SLEEP_S = float(os.environ.get("VECGREP_CONTEXT_IDLE_S", "30"))
+# A slot refused while its endpoint's other slots are mid-request waits this
+# long on its own, instead of cooling the whole endpoint: a server that runs a
+# few requests beside someone else's (a batching server behind a sharing gate)
+# keeps those going.
+SHARE_BACKOFF_S = float(os.environ.get("VECGREP_CONTEXT_SHARE_BACKOFF_S", "15"))
 REQUEST_TIMEOUT_S = float(os.environ.get("VECGREP_CONTEXT_TIMEOUT_S", "180"))
 
 
@@ -78,9 +83,27 @@ class Endpoint:
     slots_url: str = ""
     batch: int = 1
     down_until: float = 0.0
+    active: int = 0
+    _active_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def live(self, now: float) -> bool:
         return now >= self.down_until
+
+    def enter(self) -> None:
+        with self._active_lock:
+            self.active += 1
+
+    def leave(self) -> None:
+        with self._active_lock:
+            self.active -= 1
+
+    def refused(self, reason: str) -> None:
+        """A busy reply: cool the endpoint, unless its other slots are still being served."""
+        if self.active > 1:
+            logger.debug("context endpoint %s refused one of %d requests: %s",
+                         self.name, self.active, reason)
+            return
+        self.cool(reason)
 
     def cool(self, reason: str) -> None:
         self.down_until = time.monotonic() + COOLDOWN_S
@@ -195,7 +218,7 @@ def process(store: ContextStore, job, ep: Endpoint, client: httpx.Client) -> str
     try:
         context = generate(ep, json.loads(job["payload"]), client)
     except EndpointBusy as exc:
-        ep.cool(str(exc))
+        ep.refused(str(exc))
         store.release(job["key"])
         return "busy"
     except Exception as exc:  # noqa: BLE001 -- one bad reply fails one chunk, not the run
@@ -212,7 +235,7 @@ def process_group(store: ContextStore, jobs: list, ep: Endpoint, client: httpx.C
     try:
         contexts = generate_batch(ep, [json.loads(j["payload"]) for j in jobs], client)
     except EndpointBusy as exc:
-        ep.cool(str(exc))
+        ep.refused(str(exc))
         for job in jobs:
             store.release(job["key"])
         return ["busy"] * len(jobs)
@@ -269,14 +292,25 @@ def _slot(store: ContextStore, ep: Endpoint, client: httpx.Client, stop: threadi
         if slots_busy(ep, client):
             ep.cool("its slots are in use")
             continue
-        jobs = store.claim_group(ep.batch) if ep.batch > 1 else store.claim(1)
-        if not jobs:
+        try:
+            jobs = store.claim_group(ep.batch) if ep.batch > 1 else store.claim(1)
+            if not jobs:
+                stop.wait(IDLE_SLEEP_S)
+                continue
+            ep.enter()
+            try:
+                outcomes = process_group(store, jobs, ep, client)
+            finally:
+                ep.leave()
+        except Exception as exc:  # noqa: BLE001 -- a locked queue or a bad row must not end the slot
+            logger.warning("context slot on %s: %s: %s", ep.name, type(exc).__name__, exc)
             stop.wait(IDLE_SLEEP_S)
             continue
-        outcomes = process_group(store, jobs, ep, client)
         with lock:
             for outcome in outcomes:
                 tally[outcome] += 1
+        if outcomes and all(o == "busy" for o in outcomes) and ep.live(time.monotonic()):
+            stop.wait(SHARE_BACKOFF_S)
 
 
 def serve(store: ContextStore, endpoints: list[Endpoint], reindex,

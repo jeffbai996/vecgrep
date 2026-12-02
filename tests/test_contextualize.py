@@ -9,6 +9,9 @@ back, and reindexes a source once all of its chunks have contexts.
 from __future__ import annotations
 
 import json
+import sqlite3
+import threading
+import time
 
 import httpx
 import pytest
@@ -298,3 +301,44 @@ def test_a_busy_endpoint_hands_the_whole_group_back(store):
     assert W.process_group(store, group, ep, httpx.Client(transport=httpx.MockTransport(busy))) == ["busy"] * 3
     assert not ep.live(__import__("time").monotonic())
     assert store.counts()["pending"] == 6
+
+
+# ── resilience: a slot survives a locked queue, and shares an endpoint politely ──
+
+def test_a_slot_keeps_running_after_the_queue_is_locked(store, monkeypatch):
+    monkeypatch.setattr(W, "IDLE_SLEEP_S", 0.01)
+    stop = threading.Event()
+    calls = []
+
+    def flaky_claim(limit, lease_s=900.0):
+        calls.append(limit)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        stop.set()
+        return []
+
+    monkeypatch.setattr(store, "claim_group", flaky_claim)
+    ep = _endpoint("box")
+    ep.batch = 8
+    W._slot(store, ep, httpx.Client(), stop, {"done": 0, "busy": 0, "failed": 0},
+            threading.Lock(), [ep])
+    assert len(calls) == 2
+
+
+def test_a_busy_reply_beside_the_endpoints_other_requests_keeps_it_live(store):
+    _two_docs(store)
+    group = store.claim_group(3)
+    ep = _endpoint("box", concurrency=6)
+    ep.active = 2  # this request and one more of the same endpoint are running
+
+    def busy(request):
+        return httpx.Response(409)
+    client = httpx.Client(transport=httpx.MockTransport(busy))
+    assert W.process_group(store, group, ep, client) == ["busy"] * 3
+    assert ep.live(time.monotonic())
+    assert store.counts()["pending"] == 6
+
+
+def test_the_queue_lets_readers_in_while_a_worker_writes(store):
+    with store.connect() as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
