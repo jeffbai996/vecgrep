@@ -403,3 +403,33 @@ def test_index_many_writes_corpora_json_once_per_batch(svc, make_doc, monkeypatc
     assert skipped == 0
     assert saves == 1, f"expected 1 corpora.json write for 3-source batch, got {saves}"
 
+
+
+# ── the reranker reads each chunk with its context ──
+
+def _hit(cid, corpus, text):
+    from vecgrep.backend.service import SearchResult
+    return SearchResult(score=0.5, similarity_pct=50.0, chunk=text, chunk_start=0,
+                        chunk_end=len(text), context_before="", context_after="",
+                        source_id=f"/{cid}.md", corpus=corpus, metadata={}, chunk_id=cid,
+                        matched_by=["vector"])
+
+
+def test_the_reranker_scores_a_chunk_with_its_context(svc, monkeypatch):
+    import vecgrep.backend.rerank as rerank_mod
+    seen: list[str] = []
+
+    def fake_rerank(query, pairs, model_name):
+        seen.extend(text for text, _ in pairs)
+        return [(0.5, payload) for _, payload in pairs]
+
+    monkeypatch.setattr(rerank_mod, "rerank", fake_rerank)
+    monkeypatch.setenv("VECGREP_CONTEXT_CORPORA", "chats")
+    stored = {"c1": {"search_text": "The tray app on the media PC.\n\nyeah restart it"}}
+    monkeypatch.setattr(svc.store, "get_many_by_id",
+                        lambda collection, ids: {i: stored[i] for i in ids if i in stored})
+    hits = [_hit("c1", "chats", "yeah restart it"), _hit("c2", "chats", "no context yet"),
+            _hit("c3", "notes", "a corpus without contexts")]
+    svc._apply_rerank("tray app restart", hits, top_k=3, model_name=None)
+    assert seen == ["The tray app on the media PC.\n\nyeah restart it", "no context yet",
+                    "a corpus without contexts"]

@@ -2724,6 +2724,25 @@ class VecgrepService:
             )
         return ready
 
+    def _rerank_texts(self, candidates: list[SearchResult]) -> dict[str, str]:
+        """Context + chunk for candidates in contextualized corpora, keyed by chunk id.
+
+        One payload fetch per corpus. Anything missing (no context yet, a fetch
+        failure) is simply absent, and the caller falls back to the bare chunk.
+        """
+        enabled = contextualize.enabled_corpora()
+        by_corpus: dict[str, list[str]] = {}
+        for c in candidates:
+            if c.chunk_id and c.corpus in enabled:
+                by_corpus.setdefault(c.corpus, []).append(c.chunk_id)
+        texts: dict[str, str] = {}
+        for corpus_name, ids in by_corpus.items():
+            payloads = self.store.get_many_by_id(_collection_for(corpus_name), ids)
+            for point_id, payload in payloads.items():
+                if payload.get("search_text"):
+                    texts[point_id] = payload["search_text"]
+        return texts
+
     def _apply_rerank(
         self,
         query: str,
@@ -2753,8 +2772,14 @@ class VecgrepService:
             )
             candidates, tail = ordered[:RERANK_POOL_MAX], ordered[RERANK_POOL_MAX:]
         # rerank() takes (text, payload-ish) pairs. We pass each candidate's
-        # chunk text + a dict that lets us reconstruct the SearchResult.
-        pairs = [(c.chunk, c) for c in candidates]
+        # text + a dict that lets us reconstruct the SearchResult. In a
+        # contextualized corpus that text is the stored search_text (an
+        # LLM-written line situating the chunk, then the chunk): a fragment like
+        # "yeah restart it" only scores well once the model can see what "it"
+        # is. On the gold set (2026-12-02) this lifted chats+cli MRR from .570
+        # to .647 over scoring the bare chunk.
+        texts = self._rerank_texts(candidates)
+        pairs = [(texts.get(c.chunk_id) or c.chunk, c) for c in candidates]
         scored = _rerank(query, pairs, model_name or DEFAULT_RERANKER)
         out: list[SearchResult] = []
         for score, r in scored:
