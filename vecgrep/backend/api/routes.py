@@ -133,7 +133,11 @@ def list_corpora(include_hidden: bool = False) -> list[CorpusOut]:
     # shadows every real corpus with a near-identical name. Hidden by default,
     # available on request for the harness that built it.
     svc = _service()
-    return [CorpusOut(**asdict(c)) for c in svc.list_corpora()
+    try:
+        corpora = svc.list_corpora()
+    except _SEARCH_UNAVAILABLE_ERRORS as exc:
+        raise HTTPException(status_code=503, detail={"error": "search_unavailable", "reason": str(exc)})
+    return [CorpusOut(**asdict(c)) for c in corpora
             if include_hidden or not svc.is_hidden_corpus(c.name)]
 
 

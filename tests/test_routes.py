@@ -494,3 +494,17 @@ def test_every_icon_a_browser_asks_for_is_served() -> None:
         assert res.status_code == 200
         assert expected_type in res.headers["content-type"]
     assert "text/html" in client.get("/not-an-icon.png").headers["content-type"]
+
+
+def test_listing_corpora_while_one_is_busy_answers_unavailable(monkeypatch):
+    from vecgrep.backend.mutation import LockTimeout
+
+    class Svc:
+        def list_corpora(self):
+            raise LockTimeout("timed out waiting to read")
+
+    monkeypatch.setattr(routes, "_service", lambda: Svc())
+    with pytest.raises(HTTPException) as caught:
+        routes.list_corpora()
+    assert caught.value.status_code == 503
+    assert caught.value.detail["error"] == "search_unavailable"
