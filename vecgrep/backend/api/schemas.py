@@ -10,6 +10,8 @@ class IndexRequest(BaseModel):
     corpus: str
     chunker: str = "sentence_window"
     force: bool = False
+    # Reprocess unchanged sources, embedding only chunks whose embedded text changed.
+    refresh: bool = False
     include: str | None = None  # filename glob for directory indexing, e.g. "*.md"
 
     @model_validator(mode="after")

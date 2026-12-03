@@ -195,7 +195,7 @@ def reindex_via_api(api: str, token: str):
         try:
             r = httpx.post(f"{api}/api/index", headers=headers, timeout=1800,
                            json={"source": source, "corpus": corpus, "chunker": chunker,
-                                 "force": True})
+                                 "refresh": True})
         except httpx.HTTPError as exc:
             logger.warning("reindex of %s in %s failed: %s", source, corpus, exc)
             return False
@@ -217,7 +217,7 @@ def reindex_via_api(api: str, token: str):
                 f"{api}/api/index",
                 headers=headers,
                 timeout=1800,
-                json={"sources": sources, "corpus": corpus, "chunker": chunker, "force": True},
+                json={"sources": sources, "corpus": corpus, "chunker": chunker, "refresh": True},
             )
         except httpx.HTTPError as exc:
             logger.warning("batch reindex (%d sources) in %s failed: %s", len(sources), corpus, exc)

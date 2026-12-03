@@ -457,3 +457,119 @@ def test_the_rerank_fetch_leaves_a_carrier_chunks_document_behind(svc):
         pid: {"search_text": "ctx\n\nchunk"}}
     # every other caller still gets the whole payload
     assert len(svc.store.get_many_by_id(collection, [pid])[pid]["source_text"]) == 2_000_000
+
+
+# ── a context refresh keeps the corpus searchable ──
+
+def _embeds_with_lock_state(svc, stub_backend):
+    """Record (texts, corpus write lock held) for each call to the model."""
+    from vecgrep.backend import mutation
+
+    calls = []
+    original = stub_backend.embed
+
+    def recording(texts):
+        writing = any(mode == "write" for mode, _, _ in mutation._held().values())
+        calls.append((list(texts), writing))
+        return original(texts)
+
+    stub_backend.embed = recording
+    return calls
+
+
+def _finish_contexts(text="Streaming on the media PC."):
+    contexts = C.ContextStore.default()
+    for job in contexts.claim(100):
+        contexts.finish(job["key"], text, "m")
+
+
+def test_a_context_refresh_embeds_before_it_takes_the_write_lock(
+        svc, stub_backend, make_doc, monkeypatch):
+    monkeypatch.setenv("VECGREP_CONTEXT_CORPORA", "c")
+    path = make_doc("d.md", "The encoder stalled on the box.")
+    svc.index(str(path), "c")
+    _finish_contexts()
+    calls = _embeds_with_lock_state(svc, stub_backend)
+    assert svc.index(str(path), "c", refresh=True)[2] == 0
+    assert calls and not any(writing for _, writing in calls)
+    payloads = [p for _, p in svc.store.iter_payloads(_collection_for("c"))]
+    assert payloads and all(p["search_text"].startswith("Streaming on the media PC.\n\n")
+                            for p in payloads)
+
+
+def test_a_batch_refresh_embeds_before_it_takes_the_write_lock(
+        svc, stub_backend, make_doc, monkeypatch):
+    monkeypatch.setenv("VECGREP_CONTEXT_CORPORA", "c")
+    paths = [str(make_doc(f"d{i}.md", f"The encoder stalled on box {i}.")) for i in range(3)]
+    svc.index_many(paths, "c")
+    _finish_contexts()
+    calls = _embeds_with_lock_state(svc, stub_backend)
+    docs, _chunks, skipped = svc.index_many(paths, "c", refresh=True)
+    assert (docs, skipped) == (3, 0)
+    assert calls and not any(writing for _, writing in calls)
+    payloads = [p for _, p in svc.store.iter_payloads(_collection_for("c"))]
+    assert len(payloads) >= 3 and all(
+        p["search_text"].startswith("Streaming on the media PC.\n\n") for p in payloads)
+
+
+def test_a_refresh_with_nothing_new_embeds_nothing(svc, stub_backend, make_doc, monkeypatch):
+    monkeypatch.setenv("VECGREP_CONTEXT_CORPORA", "c")
+    path = make_doc("d.md", "The encoder stalled on the box.")
+    svc.index(str(path), "c")
+    _finish_contexts()
+    svc.index(str(path), "c", refresh=True)
+    calls = _embeds_with_lock_state(svc, stub_backend)
+    svc.index(str(path), "c", refresh=True)
+    assert calls == []
+
+
+def test_the_api_reindexer_asks_for_a_refresh_not_a_forced_reembed(monkeypatch):
+    sent = []
+
+    def post(url, **kw):
+        sent.append(kw["json"])
+        return httpx.Response(200, json={"docs": 1, "chunks": 1, "skipped": 0, "failed": []},
+                              request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(W.httpx, "post", post)
+    reindex = W.reindex_via_api("http://api", "")
+    assert reindex("chats", "/a.md", "sentence_window") is True
+    assert reindex.batch("chats", ["/a.md", "/b.md"], "sentence_window") == {
+        "/a.md": True, "/b.md": True}
+    assert [body.get("refresh") for body in sent] == [True, True]
+    assert not any(body.get("force") for body in sent)
+
+
+def test_the_index_route_passes_a_refresh_through(monkeypatch):
+    from vecgrep.backend.api import routes
+    from vecgrep.backend.api.schemas import IndexRequest
+
+    seen = {}
+
+    class Svc:
+        def index(self, source, corpus, chunker, **kw):
+            seen["one"] = kw
+            return 1, 1, 0
+
+        def index_many(self, sources, corpus, chunker, **kw):
+            seen["many"] = kw
+            return 2, 2, 0
+
+    class Peer:
+        client = type("C", (), {"host": "127.0.0.1"})()
+        headers: dict = {}
+
+    monkeypatch.setattr(routes, "_service", lambda: Svc())
+    routes.index(IndexRequest(source="/a.md", corpus="c", refresh=True), Peer())
+    routes.index(IndexRequest(sources=["/a.md", "/b.md"], corpus="c", refresh=True), Peer())
+    assert seen["one"]["refresh"] is True and seen["many"]["refresh"] is True
+
+
+def test_an_index_that_keeps_searches_waiting_says_so(svc, make_doc, monkeypatch, caplog):
+    from vecgrep.backend import service
+
+    monkeypatch.setattr(service, "SLOW_WRITE_HOLD_S", 0.0)
+    path = make_doc("d.md", "The encoder stalled on the box.")
+    with caplog.at_level("WARNING", logger=service.logger.name):
+        svc.index(str(path), "c")
+    assert any("held the c write lock" in r.getMessage() for r in caplog.records)

@@ -18,6 +18,7 @@ import time
 import uuid
 import weakref
 from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
@@ -384,6 +385,9 @@ CANDIDATE_POOL = 50
 # Admission this slow is worth a line in the journal: the silent version
 # of this wait is what made a wedged corpus invisible until a restart.
 SLOW_ADMISSION_S = 1.0
+# An index that holds a corpus write lock this long is logged: searches on
+# that corpus wait for it.
+SLOW_WRITE_HOLD_S = 1.0
 
 # How many candidates the cross-encoder is allowed to score in one search.
 #
@@ -881,9 +885,13 @@ class VecgrepService:
         chunker_name: str,
         *,
         include: str | None = None,
+        refresh: bool = False,
     ) -> None:
         """Warm EmbedCache for dirty chunks outside the corpus write lock so slow
-        network/GPU embedding never blocks concurrent search readers."""
+        network/GPU embedding never blocks concurrent search readers.
+
+        `refresh` also warms documents whose content hash is unchanged: their
+        chunk contexts may have changed, and that changes the embedded text."""
         if self.ephemeral or self._embed_cache is None:
             return
         try:
@@ -920,7 +928,7 @@ class VecgrepService:
 
             for doc in docs:
                 doc_hash = hashlib.sha256(doc.text.encode("utf-8")).hexdigest()
-                if recorded_hashes.get(doc.source_id) == doc_hash:
+                if not refresh and recorded_hashes.get(doc.source_id) == doc_hash:
                     continue
                 chunk_doc = getattr(chunker, "chunk_doc", None)
                 chunks: list[Chunk] = (
@@ -944,6 +952,21 @@ class VecgrepService:
         except Exception:  # noqa: BLE001 -- Prewarm is best-effort; canonical errors surface inside _index_locked.
             return
 
+    @contextlib.contextmanager
+    def _index_admission(self, corpus_name: str, what: str) -> Iterator[None]:
+        """The corpus write lock for an index call, with a log line when the
+        call keeps searches waiting."""
+        with self.locks.write(corpus_name):
+            admitted = time.monotonic()
+            try:
+                yield
+            finally:
+                held = time.monotonic() - admitted
+                if held >= SLOW_WRITE_HOLD_S:
+                    logger.warning(
+                        "%s held the %s write lock for %.1fs", what, corpus_name, held
+                    )
+
     def index(
         self,
         source: str,
@@ -951,18 +974,25 @@ class VecgrepService:
         chunker_name: str = "sentence_window",
         force: bool = False,
         include: str | None = None,
+        refresh: bool = False,
         **kwargs,
     ) -> tuple[int, int, int]:
-        """Serialize one corpus mutation across every process and surface."""
+        """Serialize one corpus mutation across every process and surface.
+
+        `refresh` reprocesses a source whose content is unchanged, as `force`
+        does, but embeds only the chunks whose embedded text changed and does
+        that before taking the write lock. It is what a context reindex needs:
+        searches on the corpus keep answering while the model runs.
+        """
         if (
             not force
             and not kwargs.get("bypass_embed_cache")
             and kwargs.get("resume_source_counts") is None
         ):
             self._prewarm_index_embeddings(
-                source, corpus_name, chunker_name, include=include
+                source, corpus_name, chunker_name, include=include, refresh=refresh
             )
-        with self.locks.write(corpus_name):
+        with self._index_admission(corpus_name, "index"):
             self._recover_corpus_locked(corpus_name)
             visual_key = kwargs.pop("visual_key", None)
             if visual_key is not None:
@@ -976,6 +1006,7 @@ class VecgrepService:
                 chunker_name,
                 force,
                 include,
+                refresh=refresh,
                 **kwargs,
             )
             self._retire_other_spellings(source, corpus_name)
@@ -998,16 +1029,25 @@ class VecgrepService:
         force: bool = False,
         include: str | None = None,
         failed: list[str] | None = None,
+        refresh: bool = False,
     ) -> tuple[int, int, int]:
         """Index multiple local sources in one corpus under a single deferred
-        corpora.json flush, avoiding O(N) full-registry rewrites during backfill."""
+        corpora.json flush, avoiding O(N) full-registry rewrites during backfill.
+
+        The write lock is held for the whole batch, so everything that can be
+        embedded ahead of it is: see `index` for `refresh`."""
         cleaned = [s for s in sources if s and s.strip()]
         if not cleaned:
             return 0, 0, 0
+        if not force:
+            for src in cleaned:
+                self._prewarm_index_embeddings(
+                    src, corpus_name, chunker_name, include=include, refresh=refresh
+                )
         total_docs = 0
         total_chunks = 0
         total_skipped = 0
-        with self.locks.write(corpus_name):
+        with self._index_admission(corpus_name, f"index of {len(cleaned)} sources"):
             self._recover_corpus_locked(corpus_name)
             with self.registry.deferred_saves(corpus_name):
                 for src in cleaned:
@@ -1020,6 +1060,7 @@ class VecgrepService:
                             force,
                             include,
                             failed=src_failed,
+                            refresh=refresh,
                         )
                         self._retire_other_spellings(src, corpus_name)
                     except (AdapterError, CorpusError) as exc:
@@ -1104,6 +1145,7 @@ class VecgrepService:
         replace_existing: bool = True,
         resume_source_counts: dict[str, int] | None = None,
         failed: list[str] | None = None,
+        refresh: bool = False,
     ) -> tuple[int, int, int]:
         """Index a source into a corpus. Returns (docs, chunks, skipped).
 
@@ -1111,7 +1153,8 @@ class VecgrepService:
         metadata. A second index() call against the same source skips
         embedding when the content hash hasn't changed. Pass force=True to
         re-embed unconditionally (e.g. after a chunker change you want to
-        replay).
+        replay). Pass refresh=True to reprocess unchanged content while keeping
+        the stored vector of every chunk whose embedded text is the same.
 
         `include` is an optional filename glob applied when `source` is a
         directory — e.g. `*.md` to index only markdown and skip sibling raws.
@@ -1223,7 +1266,12 @@ class VecgrepService:
                     # Recovery still needs the chunk count below to verify that a
                     # partially restored source is complete. Ordinary unchanged
                     # sources do not need chunk construction a second time.
-                    if not force and resume_source_counts is None and matches_recorded_source:
+                    if (
+                        not force
+                        and not refresh
+                        and resume_source_counts is None
+                        and matches_recorded_source
+                    ):
                         skipped += 1
                         continue
                     # doc-aware chunkers (code_symbol) see the source path for

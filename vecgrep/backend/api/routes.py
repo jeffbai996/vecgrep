@@ -235,12 +235,12 @@ def index(req: IndexRequest, request: Request) -> IndexResponse:
         if req.sources:
             docs, chunks, skipped = svc.index_many(
                 req.sources, req.corpus, req.chunker, force=req.force,
-                include=req.include, failed=failed,
+                include=req.include, failed=failed, refresh=req.refresh,
             )
         else:
             docs, chunks, skipped = svc.index(
                 req.source or "", req.corpus, req.chunker, force=req.force, include=req.include,
-                failed=failed, visual_key=req.visual_key,
+                failed=failed, visual_key=req.visual_key, refresh=req.refresh,
             )
     except AdapterError as e:
         raise HTTPException(status_code=400, detail=str(e))
