@@ -573,3 +573,33 @@ def test_an_index_that_keeps_searches_waiting_says_so(svc, make_doc, monkeypatch
     with caplog.at_level("WARNING", logger=service.logger.name):
         svc.index(str(path), "c")
     assert any("held the c write lock" in r.getMessage() for r in caplog.records)
+
+
+def test_a_batch_gives_way_to_a_waiting_search_between_sources(svc, make_doc, monkeypatch):
+    """A batch held the write lock across every source: 16 day files kept a
+    corpus unsearchable for 3.6 s with nothing to embed."""
+    paths = [str(make_doc(f"d{i}.md", f"The encoder stalled on box {i}.")) for i in range(3)]
+    svc.index_many(paths, "c")
+    events: list[str] = []
+    searching: list[threading.Thread] = []
+    original = svc._index_locked
+
+    def search():
+        with svc.locks.read("c", timeout=5):
+            events.append("search")
+
+    def indexing(source, *args, **kwargs):
+        events.append("index")
+        if not searching:
+            searching.append(threading.Thread(target=search, daemon=True))
+            searching[0].start()
+            deadline = time.monotonic() + 2
+            while not svc.locks.readers_waiting("c") and time.monotonic() < deadline:
+                time.sleep(0.005)
+        return original(source, *args, **kwargs)
+
+    monkeypatch.setattr(svc, "_index_locked", indexing)
+    docs, _chunks, _skipped = svc.index_many(paths, "c", refresh=True)
+    searching[0].join(5)
+    assert docs == 3
+    assert events == ["index", "search", "index", "index"]

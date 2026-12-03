@@ -133,6 +133,115 @@ def test_read_admission_gives_up_while_a_writer_holds_the_lock(tmp_path):
     t.join(5)
 
 
+def _until(condition, seconds=2.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.005)
+    return False
+
+
+def test_a_reader_queued_behind_a_writer_goes_before_the_next_writer(tmp_path):
+    """Back-to-back writers used to keep a search out for every one of them."""
+    locks = CorpusLocks(tmp_path)
+    holding, release, second_queued = threading.Event(), threading.Event(), threading.Event()
+    order: list[str] = []
+
+    def first_writer():
+        with locks.write("notes"):
+            holding.set()
+            release.wait(5)
+
+    def reader():
+        with locks.read("notes", timeout=5):
+            order.append("reader")
+            time.sleep(0.05)
+
+    def second_writer():
+        second_queued.set()
+        with locks.write("notes"):
+            order.append("writer")
+
+    threads = [threading.Thread(target=first_writer, daemon=True)]
+    threads[0].start()
+    assert holding.wait(2)
+    threads.append(threading.Thread(target=reader, daemon=True))
+    threads[1].start()
+    assert _until(lambda: locks.readers_waiting("notes"))
+    threads.append(threading.Thread(target=second_writer, daemon=True))
+    threads[2].start()
+    assert second_queued.wait(2)
+    time.sleep(0.05)
+    release.set()
+    for t in threads:
+        t.join(5)
+    assert order == ["reader", "writer"]
+    assert not locks.readers_waiting("notes")
+
+
+def test_a_new_reader_still_waits_behind_a_queued_writer(tmp_path):
+    """A stream of searches must not keep an index out."""
+    locks = CorpusLocks(tmp_path)
+    reading, release, writer_queued = threading.Event(), threading.Event(), threading.Event()
+    order: list[str] = []
+
+    def first_reader():
+        with locks.read("notes"):
+            reading.set()
+            release.wait(5)
+
+    def writer():
+        writer_queued.set()
+        with locks.write("notes"):
+            order.append("writer")
+            time.sleep(0.05)
+
+    def late_reader():
+        with locks.read("notes", timeout=5):
+            order.append("reader")
+
+    threads = [threading.Thread(target=first_reader, daemon=True)]
+    threads[0].start()
+    assert reading.wait(2)
+    threads.append(threading.Thread(target=writer, daemon=True))
+    threads[1].start()
+    assert writer_queued.wait(2)
+    time.sleep(0.05)
+    threads.append(threading.Thread(target=late_reader, daemon=True))
+    threads[2].start()
+    assert _until(lambda: locks.readers_waiting("notes"))
+    release.set()
+    for t in threads:
+        t.join(5)
+    assert order == ["writer", "reader"]
+
+
+def test_a_queued_reader_that_gives_up_does_not_hold_the_next_writer(tmp_path):
+    locks = CorpusLocks(tmp_path)
+    holding, release = threading.Event(), threading.Event()
+
+    def writer():
+        with locks.write("notes"):
+            holding.set()
+            release.wait(5)
+
+    def impatient_reader():
+        with pytest.raises(LockTimeout), locks.read("notes", timeout=0.1):
+            pass
+
+    t = threading.Thread(target=writer, daemon=True)
+    t.start()
+    assert holding.wait(2)
+    r = threading.Thread(target=impatient_reader, daemon=True)
+    r.start()
+    r.join(2)
+    release.set()
+    t.join(5)
+    with locks.write("notes", timeout=1):
+        pass
+
+
 def test_write_admission_gives_up_while_a_reader_holds_the_lock(tmp_path):
     locks = CorpusLocks(tmp_path)
     holding, release = threading.Event(), threading.Event()

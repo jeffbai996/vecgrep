@@ -42,6 +42,11 @@ class _ThreadRWLock:
         self._writer: int | None = None
         self._writer_depth = 0
         self._waiting_writers = 0
+        self._waiting_readers: set[int] = set()
+        # Readers that were already queued when a writer released. They are
+        # admitted before the next writer, so writers that follow each other
+        # keep a search waiting for one write, not for all of them.
+        self._granted_readers: set[int] = set()
 
     def _wait(self, deadline: float | None) -> bool:
         """Wait to be notified. False once the deadline has passed."""
@@ -71,10 +76,22 @@ class _ThreadRWLock:
                     self._readers[ident] += 1
                     return
                 # Prefer queued writers so a steady search stream cannot starve
-                # an index/delete indefinitely.
-                while self._writer is not None or self._waiting_writers:
-                    if not self._wait(deadline):
-                        raise LockTimeout("timed out waiting to read")
+                # an index/delete indefinitely. A reader granted a turn by the
+                # last writer's release goes ahead of them.
+                self._waiting_readers.add(ident)
+                try:
+                    while self._writer is not None or (
+                        self._waiting_writers and ident not in self._granted_readers
+                    ):
+                        if not self._wait(deadline):
+                            raise LockTimeout("timed out waiting to read")
+                finally:
+                    self._waiting_readers.discard(ident)
+                    if ident in self._granted_readers:
+                        self._granted_readers.discard(ident)
+                        if not self._granted_readers:
+                            # The writers were waiting for the last of them.
+                            self._condition.notify_all()
                 self._readers[ident] = 1
                 return
             if self._readers.get(ident):
@@ -83,7 +100,7 @@ class _ThreadRWLock:
                 )
             self._waiting_writers += 1
             try:
-                while self._writer is not None or self._readers:
+                while self._writer is not None or self._readers or self._granted_readers:
                     if not self._wait(deadline):
                         raise LockTimeout("timed out waiting to write")
                 self._writer = ident
@@ -101,6 +118,7 @@ class _ThreadRWLock:
                 self._writer_depth -= 1
                 if self._writer_depth == 0:
                     self._writer = None
+                    self._granted_readers = set(self._waiting_readers)
                     self._condition.notify_all()
                 return
             if mode != "read" or not self._readers.get(ident):
@@ -112,6 +130,10 @@ class _ThreadRWLock:
                 del self._readers[ident]
                 if not self._readers:
                     self._condition.notify_all()
+
+    def readers_waiting(self) -> bool:
+        with self._condition:
+            return bool(self._waiting_readers)
 
 
 _LOCKS_GUARD = threading.Lock()
@@ -164,15 +186,23 @@ class CorpusLocks:
         digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
         return self.root / f"{digest}.lock"
 
+    def _thread_key(self, key: str) -> Path:
+        # Ephemeral services have no shared disk state, but still need thread
+        # admission because one service instance may be called concurrently.
+        return self._path(key) or Path(f"/__vecgrep_ephemeral__/{id(self)}/{key}")
+
+    def readers_waiting(self, corpus: str) -> bool:
+        """A reader in this process is queued for the corpus. A writer that
+        holds the lock for a batch uses this to give way between items."""
+        return _thread_lock(self._thread_key(f"corpus:{corpus}")).readers_waiting()
+
     @contextmanager
     def hold(
         self, key: str, mode: LockMode, timeout: float | None = None
     ) -> Iterator[None]:
         path = self._path(key)
         deadline = None if timeout is None else time.monotonic() + timeout
-        # Ephemeral services have no shared disk state, but still need thread
-        # admission because one service instance may be called concurrently.
-        thread_key = path or Path(f"/__vecgrep_ephemeral__/{id(self)}/{key}")
+        thread_key = self._thread_key(key)
         lock = _thread_lock(thread_key)
         state_key = str(thread_key)
         held = _held()

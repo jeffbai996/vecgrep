@@ -1034,8 +1034,9 @@ class VecgrepService:
         """Index multiple local sources in one corpus under a single deferred
         corpora.json flush, avoiding O(N) full-registry rewrites during backfill.
 
-        The write lock is held for the whole batch, so everything that can be
-        embedded ahead of it is: see `index` for `refresh`."""
+        Everything that can be embedded ahead of the write lock is: see `index`
+        for `refresh`. The lock is held across sources, and given up between
+        two of them when a search is waiting for the corpus."""
         cleaned = [s for s in sources if s and s.strip()]
         if not cleaned:
             return 0, 0, 0
@@ -1047,31 +1048,41 @@ class VecgrepService:
         total_docs = 0
         total_chunks = 0
         total_skipped = 0
-        with self._index_admission(corpus_name, f"index of {len(cleaned)} sources"):
-            self._recover_corpus_locked(corpus_name)
-            with self.registry.deferred_saves(corpus_name):
-                for src in cleaned:
-                    src_failed: list[str] = []
-                    try:
-                        docs, chunks, skipped = self._index_locked(
-                            src,
-                            corpus_name,
-                            chunker_name,
-                            force,
-                            include,
-                            failed=src_failed,
-                            refresh=refresh,
-                        )
-                        self._retire_other_spellings(src, corpus_name)
-                    except (AdapterError, CorpusError) as exc:
-                        if failed is not None:
-                            failed.append(f"{src}: {exc}")
-                        continue
-                    total_docs += docs
-                    total_chunks += chunks
-                    total_skipped += skipped
-                    if failed is not None and src_failed:
-                        failed.extend(src_failed)
+        remaining = list(cleaned)
+        while remaining:
+            with self._index_admission(corpus_name, f"index of {len(remaining)} sources"):
+                self._recover_corpus_locked(corpus_name)
+                with self.registry.deferred_saves(corpus_name):
+                    indexed_here = 0
+                    while remaining:
+                        # A queued search gets the corpus between sources: the
+                        # registry is saved, the lock released, and the batch
+                        # takes it again for what is left.
+                        if indexed_here and self.locks.readers_waiting(corpus_name):
+                            break
+                        indexed_here += 1
+                        src = remaining.pop(0)
+                        src_failed: list[str] = []
+                        try:
+                            docs, chunks, skipped = self._index_locked(
+                                src,
+                                corpus_name,
+                                chunker_name,
+                                force,
+                                include,
+                                failed=src_failed,
+                                refresh=refresh,
+                            )
+                            self._retire_other_spellings(src, corpus_name)
+                        except (AdapterError, CorpusError) as exc:
+                            if failed is not None:
+                                failed.append(f"{src}: {exc}")
+                            continue
+                        total_docs += docs
+                        total_chunks += chunks
+                        total_skipped += skipped
+                        if failed is not None and src_failed:
+                            failed.extend(src_failed)
         return total_docs, total_chunks, total_skipped
 
     def _other_spellings(self, corpus: Corpus, path: str) -> list[str]:
