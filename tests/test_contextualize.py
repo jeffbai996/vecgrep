@@ -283,6 +283,40 @@ def test_one_request_writes_contexts_for_a_whole_group(store):
     assert sorted(store.get_many([r["key"] for r in group]).values()) == ["c1", "c2", "c3"]
 
 
+def test_context_worker_uses_invariant_system_prefix_for_kv_caching():
+    seen = []
+
+    def capture(request):
+        body = json.loads(request.content)
+        seen.append(body["messages"])
+        user_msg = body["messages"][-1]["content"]
+        if "Return exactly 2" in user_msg:
+            return httpx.Response(200, json={"choices": [{"message": {"content": '{"contexts": ["a", "b"]}'}}]})
+        if "Return exactly 3" in user_msg:
+            return httpx.Response(200, json={"choices": [{"message": {"content": '{"contexts": ["a", "b", "c"]}'}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "single ctx"}}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(capture))
+    ep = _endpoint("box")
+    p1 = {"title": "doc-a", "before": "lead ", "chunk": "first", "after": " tail"}
+    p2 = {"title": "doc-b", "before": "other ", "chunk": "second", "after": " end"}
+    p3 = {"title": "doc-b", "before": "other ", "chunk": "third", "after": " end"}
+
+    assert W.generate(ep, p1, client) == "single ctx"
+    assert W.generate(ep, p2, client) == "single ctx"
+    assert W.generate_batch(ep, [p1, p2], client) == ["a", "b"]
+    assert W.generate_batch(ep, [p1, p2, p3], client) == ["a", "b", "c"]
+
+    # Single requests share an identical static system prefix before varying user doc
+    assert seen[0][0] == seen[1][0] == {"role": "system", "content": W.SYSTEM_PROMPT}
+    assert seen[0][1]["role"] == "user"
+    assert seen[0][1]["content"].startswith('<document title="doc-a">')
+    # Batch requests share an identical static system prefix across different batch sizes
+    assert seen[2][0] == seen[3][0] == {"role": "system", "content": W.BATCH_SYSTEM_PROMPT}
+    assert seen[2][1]["content"].rstrip().endswith("Return exactly 2 contexts in chunk order.")
+    assert seen[3][1]["content"].rstrip().endswith("Return exactly 3 contexts in chunk order.")
+
+
 def test_a_batch_reply_that_does_not_fit_falls_back_to_single_chunks(store):
     _two_docs(store)
     group = store.claim_group(3)

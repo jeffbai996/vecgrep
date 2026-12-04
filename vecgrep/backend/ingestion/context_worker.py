@@ -40,22 +40,33 @@ from .contextualize import MAX_CONTEXT_CHARS, ContextStore
 
 logger = logging.getLogger(__name__)
 
+# Keep task instructions in an invariant system message so llama.cpp / vLLM /
+# Gufo prefix-cache them across every single and batch request (moving `{count}`
+# to the tail of the user message so batch sizes 2..8 share the exact same prefix).
+SYSTEM_PROMPT = (
+    "Write one or two sentences that situate the text inside <chunk> within the provided "
+    "<document>, for a search index: who or what it concerns, the topic, and any names, "
+    "dates or systems it refers to that the chunk itself leaves implicit. "
+    "Reply with only those sentences."
+)
+
+BATCH_SYSTEM_PROMPT = (
+    "For each numbered <chunk> inside the provided <document>, write one or two sentences "
+    "that situate it within the document, for a search index: who or what it concerns, "
+    "the topic, and any names, dates or systems it refers to that the chunk itself leaves "
+    "implicit. Reply with only a JSON object {\"contexts\": [...]} holding one string per "
+    "chunk, in chunk order."
+)
+
 PROMPT = """<document title="{title}">
 {before}<chunk>{chunk}</chunk>{after}
-</document>
-
-Write one or two sentences that situate the text inside <chunk> within this document, \
-for a search index: who or what it concerns, the topic, and any names, dates or systems \
-it refers to that the chunk itself leaves implicit. Reply with only those sentences."""
+</document>"""
 
 BATCH_PROMPT = """<document title="{title}">
 {body}
 </document>
 
-For each numbered <chunk> above, write one or two sentences that situate it within this \
-document, for a search index: who or what it concerns, the topic, and any names, dates or \
-systems it refers to that the chunk itself leaves implicit. Reply with only a JSON object \
-{{"contexts": [...]}} holding exactly {count} strings, one per chunk, in chunk order."""
+Return exactly {count} contexts in chunk order."""
 
 BUSY_STATUS = {408, 409, 425, 429, 502, 503, 504}
 COOLDOWN_S = float(os.environ.get("VECGREP_CONTEXT_COOLDOWN_S", "60"))
@@ -145,12 +156,15 @@ def clean(text: str) -> str:
     return text[:MAX_CONTEXT_CHARS]
 
 
-def _complete(ep: Endpoint, prompt: str, max_tokens: int, client: httpx.Client) -> str:
+def _complete(ep: Endpoint, prompt: str, max_tokens: int, client: httpx.Client,
+              *, system: str = "") -> str:
+    messages = [{"role": "system", "content": system}] if system else []
+    messages.append({"role": "user", "content": prompt})
     try:
         response = client.post(
             f"{ep.url}/chat/completions",
             headers=ep.headers,
-            json={"model": ep.model, "messages": [{"role": "user", "content": prompt}],
+            json={"model": ep.model, "messages": messages,
                   "max_tokens": max_tokens, "temperature": 0.2,
                   # Qwen-family servers think before answering unless told not to.
                   "chat_template_kwargs": {"enable_thinking": False}},
@@ -164,7 +178,8 @@ def _complete(ep: Endpoint, prompt: str, max_tokens: int, client: httpx.Client) 
 
 
 def generate(ep: Endpoint, payload: dict, client: httpx.Client) -> str:
-    context = clean(_complete(ep, PROMPT.format(**payload), 200, client))
+    context = clean(_complete(ep, PROMPT.format(**payload), 200, client,
+                              system=SYSTEM_PROMPT))
     if not context:
         raise ValueError("empty context")
     return context
@@ -176,7 +191,8 @@ def generate_batch(ep: Endpoint, payloads: list[dict], client: httpx.Client) -> 
     body = f"{payloads[0]['before']}{chunks}{payloads[-1]['after']}"
     reply = _complete(ep, BATCH_PROMPT.format(title=payloads[0]["title"], body=body,
                                               count=len(payloads)),
-                      120 * len(payloads) + 50, client)
+                      120 * len(payloads) + 50, client,
+                      system=BATCH_SYSTEM_PROMPT)
     reply = _THINK.sub("", reply).split("</think>")[-1]
     start, end = reply.find("{"), reply.rfind("}")
     contexts = json.loads(reply[start:end + 1])["contexts"] if start >= 0 < end else None
