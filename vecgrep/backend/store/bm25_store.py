@@ -72,16 +72,25 @@ BM25_COVERAGE_PENALTY_EXPONENT = 2.0
 
 def tokenize(text: str) -> list[str]:
     out: list[str] = []
+    append = out.append
+    extend = out.extend
+    camel_split = _CAMEL_SPLIT.split
     for chunk in _TOKEN.findall(text):
-        if _CJK_RUN.match(chunk):
+        if chunk[0] >= "\u3040" and not chunk[0].isdigit():
             if len(chunk) == 1:
-                out.append(chunk)
+                append(chunk)
             else:
-                out.extend(chunk[i:i + 2] for i in range(len(chunk) - 1))
+                extend(chunk[i:i + 2] for i in range(len(chunk) - 1))
             continue
-        for piece in _CAMEL_SPLIT.split(chunk):
+        if chunk.islower() or chunk.isdigit():
+            append(chunk)
+            continue
+        if chunk.isupper() or (len(chunk) > 1 and chunk[1:].islower()):
+            append(chunk.lower())
+            continue
+        for piece in camel_split(chunk):
             if piece:
-                out.append(piece.lower())
+                append(piece.lower())
     return out
 
 

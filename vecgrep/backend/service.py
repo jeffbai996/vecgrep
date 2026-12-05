@@ -499,6 +499,10 @@ class SearchResult:
     _asm_words: list[str] | None = field(default=None, init=False, repr=False, compare=False)
     _asm_shingles: frozenset[str] | None = field(
         default=None, init=False, repr=False, compare=False)
+    _asm_word_counts: dict[str, int] | None = field(
+        default=None, init=False, repr=False, compare=False)
+    _asm_char_counts: dict[str, int] | None = field(
+        default=None, init=False, repr=False, compare=False)
 
     @property
     def anchor(self) -> str:
@@ -886,14 +890,16 @@ class VecgrepService:
         *,
         include: str | None = None,
         refresh: bool = False,
-    ) -> None:
+    ) -> tuple[dict[tuple[str, str], list[Chunk]], dict[tuple[str, str], list[float]]]:
         """Warm EmbedCache for dirty chunks outside the corpus write lock so slow
         network/GPU embedding never blocks concurrent search readers.
 
         `refresh` also warms documents whose content hash is unchanged: their
         chunk contexts may have changed, and that changes the embedded text."""
+        prewarmed_chunks: dict[tuple[str, str], list[Chunk]] = {}
+        prewarmed_vectors: dict[tuple[str, str], list[float]] = {}
         if self.ephemeral or self._embed_cache is None:
-            return
+            return prewarmed_chunks, prewarmed_vectors
         try:
             corpus = (
                 self.registry.get(corpus_name)
@@ -901,10 +907,10 @@ class VecgrepService:
                 else None
             )
             if corpus is not None and corpus.chunker != chunker_name:
-                return
+                return prewarmed_chunks, prewarmed_vectors
             backend = self._backend_for(corpus)
             if not isinstance(backend, CachedBackend) or getattr(backend, "bypass", False):
-                return
+                return prewarmed_chunks, prewarmed_vectors
             is_dir = (
                 not source.startswith(("http://", "https://"))
                 and Path(source).is_dir()
@@ -923,7 +929,11 @@ class VecgrepService:
 
             def flush() -> None:
                 if pending:
-                    backend.embed(pending)
+                    vecs = backend.embed(pending)
+                    ident = backend.identity
+                    for t, v in zip(pending, vecs):
+                        if v and any(v):
+                            prewarmed_vectors[(ident, EmbedCache._sha(t))] = v
                     pending.clear()
 
             for doc in docs:
@@ -938,7 +948,9 @@ class VecgrepService:
                 )
                 if not chunks:
                     continue
-                if context_store is not None:
+                if context_store is None:
+                    prewarmed_chunks[(doc.source_id, doc_hash)] = chunks
+                else:
                     contextualize.apply(context_store, corpus_name, chunker_name, doc, chunks,
                                         enqueue=False)
                 texts = [c.search_text or c.text for c in chunks if (c.search_text or c.text)]
@@ -950,7 +962,8 @@ class VecgrepService:
                         flush()
             flush()
         except Exception:  # noqa: BLE001 -- Prewarm is best-effort; canonical errors surface inside _index_locked.
-            return
+            return {}, {}
+        return prewarmed_chunks, prewarmed_vectors
 
     @contextlib.contextmanager
     def _index_admission(self, corpus_name: str, what: str) -> Iterator[None]:
@@ -984,12 +997,14 @@ class VecgrepService:
         that before taking the write lock. It is what a context reindex needs:
         searches on the corpus keep answering while the model runs.
         """
+        prewarmed_chunks: dict[tuple[str, str], list[Chunk]] = {}
+        prewarmed_vectors: dict[tuple[str, str], list[float]] = {}
         if (
             not force
             and not kwargs.get("bypass_embed_cache")
             and kwargs.get("resume_source_counts") is None
         ):
-            self._prewarm_index_embeddings(
+            prewarmed_chunks, prewarmed_vectors = self._prewarm_index_embeddings(
                 source, corpus_name, chunker_name, include=include, refresh=refresh
             )
         with self._index_admission(corpus_name, "index"):
@@ -1007,6 +1022,8 @@ class VecgrepService:
                 force,
                 include,
                 refresh=refresh,
+                prewarmed_chunks=prewarmed_chunks,
+                prewarmed_vectors=prewarmed_vectors,
                 **kwargs,
             )
             self._retire_other_spellings(source, corpus_name)
@@ -1040,11 +1057,15 @@ class VecgrepService:
         cleaned = [s for s in sources if s and s.strip()]
         if not cleaned:
             return 0, 0, 0
+        prewarmed_chunks: dict[tuple[str, str], list[Chunk]] = {}
+        prewarmed_vectors: dict[tuple[str, str], list[float]] = {}
         if not force:
             for src in cleaned:
-                self._prewarm_index_embeddings(
+                pc, pv = self._prewarm_index_embeddings(
                     src, corpus_name, chunker_name, include=include, refresh=refresh
                 )
+                prewarmed_chunks.update(pc)
+                prewarmed_vectors.update(pv)
         total_docs = 0
         total_chunks = 0
         total_skipped = 0
@@ -1072,6 +1093,8 @@ class VecgrepService:
                                 include,
                                 failed=src_failed,
                                 refresh=refresh,
+                                prewarmed_chunks=prewarmed_chunks,
+                                prewarmed_vectors=prewarmed_vectors,
                             )
                             self._retire_other_spellings(src, corpus_name)
                         except (AdapterError, CorpusError) as exc:
@@ -1157,6 +1180,8 @@ class VecgrepService:
         resume_source_counts: dict[str, int] | None = None,
         failed: list[str] | None = None,
         refresh: bool = False,
+        prewarmed_chunks: dict[tuple[str, str], list[Chunk]] | None = None,
+        prewarmed_vectors: dict[tuple[str, str], list[float]] | None = None,
     ) -> tuple[int, int, int]:
         """Index a source into a corpus. Returns (docs, chunks, skipped).
 
@@ -1187,6 +1212,7 @@ class VecgrepService:
         adapter = None if is_dir else detect_adapter(source)()
 
         # Resolve corpus or create on the fly using current backend.
+        is_new_corpus = False
         if self.registry.has(corpus_name):
             corpus = self.registry.get(corpus_name)
             if corpus.chunker != chunker_name:
@@ -1195,6 +1221,7 @@ class VecgrepService:
                     f"requested '{chunker_name}'. Stay consistent or recreate the corpus."
                 )
         else:
+            is_new_corpus = True
             backend = self._backend_for(None)
             corpus = Corpus(
                 name=corpus_name,
@@ -1268,6 +1295,19 @@ class VecgrepService:
                 _bulk.enter_context(self.registry.deferred_saves(corpus_name))
             with _bulk:
                 explorer_pending: list[dict] = []
+                corpus_source_set = set(corpus.sources)
+                collection_ensured = is_new_corpus
+                collection_empty_at_start = is_new_corpus and self.store.count(collection) == 0
+                bm25_empty_at_start = (
+                    collection_empty_at_start
+                    and (not self.bm25.exists(corpus_name) or self.bm25.count(corpus_name) == 0)
+                )
+                seen_sources_in_run: set[str] = set()
+                can_reuse_prewarm_vecs = (
+                    bool(prewarmed_vectors)
+                    and not use_bypass
+                    and isinstance(backend, CachedBackend)
+                )
                 for doc in docs:
                     if doc.metadata.get("visual_state") in {"pending", "running", "done"}:
                         from .ingestion.visual_queue import VisualQueue
@@ -1288,12 +1328,20 @@ class VecgrepService:
                     # doc-aware chunkers (code_symbol) see the source path for
                     # language detection; text-only chunkers keep the old contract
                     try:
-                        chunk_doc = getattr(chunker, "chunk_doc", None)
-                        chunks: list[Chunk] = (
-                            cast(list[Chunk], chunk_doc(doc))
-                            if callable(chunk_doc)
-                            else chunker.chunk(doc.text)
+                        cached_chunks = (
+                            prewarmed_chunks.get((doc.source_id, doc_hash))
+                            if prewarmed_chunks and context_store is None
+                            else None
                         )
+                        if cached_chunks is not None:
+                            chunks = cached_chunks
+                        else:
+                            chunk_doc = getattr(chunker, "chunk_doc", None)
+                            chunks = (
+                                cast(list[Chunk], chunk_doc(doc))
+                                if callable(chunk_doc)
+                                else chunker.chunk(doc.text)
+                            )
                     except Exception as exc:  # noqa: BLE001 -- Provider failures are propagated or reported here without stranding concurrent corpus work.
                         # One file the chunker cannot handle must not cost every
                         # file after it. Its previous chunks and recorded hash stay,
@@ -1324,8 +1372,13 @@ class VecgrepService:
                     # recovery can skip that scan: point IDs are deterministic for the
                     # same corpus/source/chunk index, so upsert overwrites completed
                     # sources and fills only the missing points.
-                    if replace_existing and not (
-                        resume_source_counts is not None and matches_recorded_source
+                    is_fresh_in_empty = (
+                        collection_empty_at_start and doc.source_id not in seen_sources_in_run
+                    )
+                    if (
+                        replace_existing
+                        and not is_fresh_in_empty
+                        and not (resume_source_counts is not None and matches_recorded_source)
                     ):
                         old_records = self.store.source_records(collection, doc.source_id)
                     else:
@@ -1339,7 +1392,7 @@ class VecgrepService:
                             else None
                         )
                         target_journal = _journal_corpus(corpus)
-                        if target_journal is not None and doc.source_id not in corpus.sources:
+                        if target_journal is not None and doc.source_id not in corpus_source_set:
                             target_journal["doc_count"] = len(corpus.sources) + 1
                         self.mutations.write({
                             "version": 1,
@@ -1421,13 +1474,26 @@ class VecgrepService:
                         dirty_embed_indices.append(idx)
 
                     if dirty_embed_indices:
-                        dirty_texts = [
-                            chunks[i].search_text or chunks[i].text
-                            for i in dirty_embed_indices
-                        ]
-                        embedded = backend.embed(dirty_texts)
-                        for i, vec in zip(dirty_embed_indices, embedded):
-                            vectors[i] = vec
+                        need_embed_indices: list[int] = []
+                        if can_reuse_prewarm_vecs and prewarmed_vectors is not None:
+                            ident = backend.identity
+                            for i in dirty_embed_indices:
+                                t = chunks[i].search_text or chunks[i].text
+                                pv = prewarmed_vectors.get((ident, EmbedCache._sha(t)))
+                                if pv is not None and len(pv) == corpus.dim:
+                                    vectors[i] = pv
+                                else:
+                                    need_embed_indices.append(i)
+                        else:
+                            need_embed_indices = dirty_embed_indices
+                        if need_embed_indices:
+                            dirty_texts = [
+                                chunks[i].search_text or chunks[i].text
+                                for i in need_embed_indices
+                            ]
+                            embedded = backend.embed(dirty_texts)
+                            for i, vec in zip(need_embed_indices, embedded):
+                                vectors[i] = vec
 
                     reused_chunks = len(chunks) - len(dirty_embed_indices)
                     dirty_embed_set = set(dirty_embed_indices)
@@ -1435,11 +1501,13 @@ class VecgrepService:
                     new_id_set = set(ids)
                     stale_ids = [oid for oid in old_by_id if oid not in new_id_set]
 
-                    self.store.ensure_collection(
-                        collection, corpus.dim,
-                        datatype=corpus.datatype,
-                        quantization=corpus.quantization,
-                    )
+                    if not collection_ensured:
+                        self.store.ensure_collection(
+                            collection, corpus.dim,
+                            datatype=corpus.datatype,
+                            quantization=corpus.quantization,
+                        )
+                        collection_ensured = True
                     if incremental_update:
                         if stale_ids:
                             self.store.delete_points(collection, stale_ids)
@@ -1461,8 +1529,10 @@ class VecgrepService:
                                 [payloads[i] for i in qdrant_indices],
                             )
                     else:
-                        if replace_existing and not (
-                            resume_source_counts is not None and matches_recorded_source
+                        if (
+                            old_records
+                            and replace_existing
+                            and not (resume_source_counts is not None and matches_recorded_source)
                         ):
                             self.store.delete_by_source(collection, doc.source_id)
                         self.store.upsert(collection, ids, vectors, payloads)
@@ -1499,7 +1569,8 @@ class VecgrepService:
                                     [bm25_payloads[i] for i in bm25_indices],
                                 )
                         else:
-                            self.bm25.delete_by_source(corpus_name, doc.source_id)
+                            if not (bm25_empty_at_start and doc.source_id not in seen_sources_in_run):
+                                self.bm25.delete_by_source(corpus_name, doc.source_id)
                             self.bm25.upsert(
                                 corpus_name,
                                 ids,
@@ -1518,9 +1589,11 @@ class VecgrepService:
                         if journaled:
                             self.mutations.advance_phase(corpus_name, "bm25_done")
 
+                    seen_sources_in_run.add(doc.source_id)
                     total_docs += 1
                     total_chunks += len(chunks)
-                    if doc.source_id not in corpus.sources:
+                    if doc.source_id not in corpus_source_set:
+                        corpus_source_set.add(doc.source_id)
                         corpus.sources.append(doc.source_id)
                     corpus.source_hashes[doc.source_id] = doc_hash
 
@@ -1857,20 +1930,11 @@ class VecgrepService:
             # near-clones of already-selected results, so the returned set is
             # distinct evidence, not five slices of one exchange. On corpora
             # with no near-dups this degrades to plain score order.
-            results = mmr_select(results, top_k)
-            # Final order follows `score`: the fused RRF score already
-            # multiplied by recency decay and the corpus rank weight in
-            # _search_one — the one number the pipeline claims ranked a hit.
-            #
-            # This used to sort by similarity_pct * rank_weight so the list
-            # read monotonic in the displayed %. That silently erased decay:
-            # similarity_pct carries no decay term, and since 2026-09-09 it is
-            # not even one scale (calibrated cosine for dense hits, a
-            # rank-relative rescale that always reads ~90 for the top
-            # BM25-only hit), so a 400-day-old lexical-only hit sat above a
-            # fresh dense hit on a corpus with a 30-day half-life. The
-            # lexical-only label and `explain` are how a consumer reconciles
-            # a lower % ranked higher; the ordering itself must be the score.
+            # When len(results) <= top_k, mmr_select returns every element (with
+            # clone backfill), and the sort below determines the exact order
+            # uniquely whenever all scores are distinct.
+            if len(results) > top_k or len({r.score for r in results}) < len(results):
+                results = mmr_select(results, top_k)
             results.sort(key=lambda r: r.score, reverse=True)
         results = pin_definitions(results, definition_pool, symbol, top_k)
         if corpus_name is None or plural_scope:
@@ -3041,23 +3105,34 @@ class VecgrepService:
             allowed_sources = _filter_corpus_sources(corpus, user_filters)
             if allowed_sources is not None and not allowed_sources:
                 return []
+        filter_now = time.time()
         qdrant_filter, has_unpushed = _build_qdrant_filter(
-            effective_filters or [], allowed_sources=allowed_sources
+            effective_filters or [], allowed_sources=allowed_sources, now=filter_now
         )
 
         qdrant_fetch_k = (
             max(fetch_k * 8, 400) if has_unpushed else fetch_k
         )
+        bm25_supports_payload_filter = isinstance(self.bm25, (BM25SqliteStore, BM25Store))
         bm25_fetch_k = (
-            max(fetch_k * 8, 400)
-            if user_filters and _has_non_source_filters(user_filters)
-            else fetch_k
+            fetch_k
+            if bm25_supports_payload_filter
+            else (
+                max(fetch_k * 8, 400)
+                if user_filters and _has_non_source_filters(user_filters)
+                else fetch_k
+            )
+        )
+
+        compiled_filter = _compile_payload_filter(
+            effective_filters or [], default_active=True, now=filter_now
         )
 
         def eligible_payload(payload: dict) -> bool:
-            return (not is_expired(payload.get("metadata") or {})
-                    and _passes_filters(_payload_to_filter_stub(payload),
-                                        effective_filters or [], default_active=True))
+            meta = payload.get("metadata") or {}
+            if "expires_at" in meta and is_expired(meta):
+                return False
+            return compiled_filter(payload)
 
         vector_hits: list[StoredHit] = []
         bm25_hits: list[tuple[str, float, dict]] = []
@@ -3119,7 +3194,19 @@ class VecgrepService:
 
         if mode in ("hybrid", "bm25"):
             with timer.measure("bm25"):
-                if allowed_sources is not None:
+                if isinstance(self.bm25, BM25SqliteStore):
+                    bm25_hits = self.bm25.search(
+                        corpus.name,
+                        query,
+                        top_k=bm25_fetch_k,
+                        source_ids=allowed_sources,
+                        payload_filter=eligible_payload,
+                        filter_clauses=effective_filters,
+                        default_active=True,
+                        now=filter_now,
+                        filter_is_standard_eligible=True,
+                    )
+                elif allowed_sources is not None:
                     bm25_hits = self.bm25.search(
                         corpus.name,
                         query,
@@ -3131,7 +3218,7 @@ class VecgrepService:
                     bm25_hits = self.bm25.search(
                         corpus.name, query, top_k=bm25_fetch_k, payload_filter=eligible_payload
                     )
-            if effective_filters:
+            if effective_filters and not bm25_supports_payload_filter:
                 bm25_hits = [
                     (cid, score, payload)
                     for cid, score, payload in bm25_hits
@@ -3139,11 +3226,7 @@ class VecgrepService:
                         not user_filters
                         and "status" not in (payload.get("metadata") or {})
                     )
-                    or _passes_filters(
-                        _payload_to_filter_stub(payload),
-                        effective_filters,
-                        default_active=True,
-                    )
+                    or compiled_filter(payload)
                 ]
             bm25_hits = bm25_hits[:fetch_k]
 
@@ -5198,6 +5281,134 @@ def _chunk_context_fields(
         "line_start": line_start,
         "line_end": line_end,
     }
+
+
+def _compile_payload_filter(
+    filters: list[str],
+    *,
+    default_active: bool = False,
+    now: float | None = None,
+):
+    """Precompile filter clauses once into a fast predicate over raw payload dicts.
+
+    Exact semantics of `_passes_filters(_payload_to_filter_stub(payload), filters,
+    default_active=default_active, now=now)` without per-row stub allocation or
+    repeated date parsing.
+    """
+    if not filters:
+        return lambda _payload: True
+
+    checks: list[tuple[str, bool, Any]] = []
+    for f in filters:
+        if default_active and f == "meta.status=active":
+            checks.append(("default_active", False, None))
+            continue
+        if ":" not in f and "=" not in f:
+            continue
+        negated = f.startswith("-")
+        form = f[1:] if negated else f
+        if form.startswith(("source:", "source_path:")):
+            checks.append(("source", negated, form.split(":", 1)[1]))
+        elif form.startswith("corpus:"):
+            checks.append(("corpus", negated, form[len("corpus:"):]))
+        elif form.startswith("date:"):
+            day_start = _parse_filter_time(form[len("date:"):], now=now)
+            if day_start is None:
+                return lambda _payload: False
+            checks.append(("date", negated, (day_start, day_start + _SECONDS_IN_DAY)))
+        elif form.startswith("after:"):
+            cut = _parse_filter_time(form[len("after:"):], now=now)
+            if cut is None:
+                return lambda _payload: False
+            checks.append(("after", negated, cut))
+        elif form.startswith("before:"):
+            cut = _parse_filter_time(form[len("before:"):], now=now)
+            if cut is None:
+                return lambda _payload: False
+            checks.append(("before", negated, cut))
+        elif form.startswith("channel:"):
+            checks.append(("channel", negated, form[len("channel:"):].strip()))
+        elif form.startswith(("speaker:", "author:")):
+            want = form.split(":", 1)[1].strip().lower().removesuffix(" [bot]").strip()
+            if not want:
+                return lambda _payload: False
+            checks.append(("speaker", negated, want))
+        elif form.startswith("bot:"):
+            val = form[len("bot:"):].strip().lower()
+            if val not in ("true", "false", "1", "0", "yes", "no"):
+                return lambda _payload: False
+            checks.append(("bot", negated, val in ("true", "1", "yes")))
+        elif form.startswith("has:"):
+            shape = form[len("has:"):].strip().lower()
+            if shape not in ("code", "table", "link"):
+                return lambda _payload: False
+            checks.append(("has", negated, f"has_{shape}"))
+        elif form.startswith("meta."):
+            kv = form[len("meta."):]
+            if "=" not in kv:
+                continue
+            key, value = kv.split("=", 1)
+            checks.append(("meta", negated, (key, value)))
+
+    if not checks:
+        return lambda _payload: True
+
+    def _pred(payload: dict) -> bool:
+        meta = payload.get("metadata") or {}
+        ts_parsed = False
+        ts: float | None = None
+        for kind, negated, arg in checks:
+            if kind == "default_active":
+                if "status" in meta and str(meta["status"]) != "active":
+                    return False
+                continue
+            if kind == "meta":
+                key, value = arg
+                verdict = str(meta.get(key, "")) == value
+            elif kind == "date":
+                if not ts_parsed:
+                    raw_ts = payload.get("doc_timestamp")
+                    ts = float(raw_ts) if raw_ts is not None else None
+                    ts_parsed = True
+                lo, hi = arg
+                verdict = ts is not None and lo <= ts < hi
+            elif kind == "after":
+                if not ts_parsed:
+                    raw_ts = payload.get("doc_timestamp")
+                    ts = float(raw_ts) if raw_ts is not None else None
+                    ts_parsed = True
+                verdict = ts is not None and ts >= arg
+            elif kind == "before":
+                if not ts_parsed:
+                    raw_ts = payload.get("doc_timestamp")
+                    ts = float(raw_ts) if raw_ts is not None else None
+                    ts_parsed = True
+                verdict = ts is not None and ts < arg
+            elif kind == "source":
+                verdict = fnmatch.fnmatch(payload.get("source_id", "") or "", arg)
+            elif kind == "corpus":
+                verdict = (payload.get("corpus", "") or "") == arg
+            elif kind == "channel":
+                verdict = str(meta.get("channel", "")).strip().strip("\"'") == arg
+            elif kind == "speaker":
+                speakers = meta.get("speakers")
+                verdict = isinstance(speakers, list) and any(
+                    str(s).strip().lower().removesuffix(" [bot]").strip() == arg
+                    for s in speakers
+                )
+            elif kind == "bot":
+                verdict = bool(meta.get("has_bot_speaker")) is arg
+            elif kind == "has":
+                verdict = bool(meta.get(arg))
+            else:
+                continue
+            if negated:
+                verdict = not verdict
+            if not verdict:
+                return False
+        return True
+
+    return _pred
 
 
 def _payload_to_filter_stub(payload: dict) -> SearchResult:

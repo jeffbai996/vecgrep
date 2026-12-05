@@ -23,6 +23,7 @@ Two stages, run by service.search():
 from __future__ import annotations
 
 import difflib
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -166,6 +167,40 @@ def _shingles(r: SearchResult) -> frozenset[str]:
     return cached
 
 
+def _word_counts(r: SearchResult) -> dict[str, int]:
+    cached = r._asm_word_counts
+    if cached is None:
+        cached = Counter(_words(r))
+        r._asm_word_counts = cached
+    return cached
+
+
+def _char_counts(r: SearchResult) -> dict[str, int]:
+    cached = r._asm_char_counts
+    if cached is None:
+        cached = Counter(_normalized(r))
+        r._asm_char_counts = cached
+    return cached
+
+
+def _multiset_quick_ratio(
+    ca: dict[str, int], la: int, cb: dict[str, int], lb: int
+) -> float:
+    """Exact equivalent of difflib.SequenceMatcher(None, a, b).quick_ratio()
+    computed from pre-counted multisets without constructing SequenceMatcher."""
+    total = la + lb
+    if total == 0:
+        return 1.0
+    if len(ca) > len(cb):
+        ca, cb = cb, ca
+    matches = 0
+    for k, va in ca.items():
+        vb = cb.get(k)
+        if vb is not None:
+            matches += va if va < vb else vb
+    return 2.0 * matches / total
+
+
 def span_overlap_ratio(a: SearchResult, b: SearchResult) -> float:
     """Char-span overlap as a fraction of the shorter span (same source only)."""
     lo = max(a.chunk_start, b.chunk_start)
@@ -186,6 +221,8 @@ def _text_similarity(
     la, lb = len(na), len(nb)
     if la < MIN_CLONE_CHARS or lb < MIN_CLONE_CHARS:
         return 0.0
+    if na == nb:
+        return 1.0
     if 2.0 * min(la, lb) / (la + lb) < min_ratio:
         return 0.0
     # On long chunks (e.g. 2000-char code/transcript slices), single-character
@@ -197,13 +234,27 @@ def _text_similarity(
         if (
             len(wa) >= 8
             and len(wb) >= 8
-            and difflib.SequenceMatcher(None, wa, wb).quick_ratio() < min_ratio * 0.65
+            and _multiset_quick_ratio(_word_counts(a), len(wa), _word_counts(b), len(wb))
+            < min_ratio * 0.65
         ):
             return 0.0
-    sm = difflib.SequenceMatcher(None, na, nb)
-    if sm.real_quick_ratio() < min_ratio or sm.quick_ratio() < min_ratio:
+    if _multiset_quick_ratio(_char_counts(a), la, _char_counts(b), lb) < min_ratio:
         return 0.0
+    sm = difflib.SequenceMatcher(None, na, nb)
     return sm.ratio()
+
+
+def _pair_similarity_above(a: SearchResult, b: SearchResult, floor: float) -> float:
+    """Same-source similarity, skipping _text_similarity work that cannot exceed `floor`."""
+    sim = span_overlap_ratio(a, b)
+    if sim < SHINGLE_SIM and _shingles(a) & _shingles(b):
+        sim = max(sim, SHINGLE_SIM)
+    best = sim if sim > floor else floor
+    if best < 1.0:
+        text_sim = _text_similarity(a, b, min_ratio=max(0.5, best))
+        if text_sim > sim:
+            sim = text_sim
+    return sim
 
 
 def pair_similarity(a: SearchResult, b: SearchResult) -> float:
@@ -213,12 +264,7 @@ def pair_similarity(a: SearchResult, b: SearchResult) -> float:
     signal (a shared long shingle ~= the same message body re-surfacing)."""
     if a.corpus != b.corpus or a.source_id != b.source_id:
         return 0.0
-    sim = span_overlap_ratio(a, b)
-    if sim < SHINGLE_SIM and _shingles(a) & _shingles(b):
-        sim = max(sim, SHINGLE_SIM)
-    if sim < 1.0:
-        sim = max(sim, _text_similarity(a, b))
-    return sim
+    return _pair_similarity_above(a, b, 0.0)
 
 
 def dedup_near_duplicates(
@@ -234,19 +280,27 @@ def dedup_near_duplicates(
     otherwise — callers sort afterwards.
     """
     kept: list[SearchResult] = []
+    by_source: dict[tuple[str, str], list[int]] = {}
     for r in results:
+        src_key = (r.corpus, r.source_id)
+        same_source = by_source.get(src_key)
         dup_idx = None
-        for i, k in enumerate(kept):
-            if k.corpus != r.corpus or k.source_id != r.source_id:
-                continue
-            if span_overlap_ratio(k, r) >= min_overlap:
-                dup_idx = i
-                break
-            if _text_similarity(k, r, min_ratio=clone_threshold) >= clone_threshold:
-                dup_idx = i
-                break
+        if same_source:
+            for i in same_source:
+                k = kept[i]
+                if span_overlap_ratio(k, r) >= min_overlap:
+                    dup_idx = i
+                    break
+                if _text_similarity(k, r, min_ratio=clone_threshold) >= clone_threshold:
+                    dup_idx = i
+                    break
         if dup_idx is None:
+            idx = len(kept)
             kept.append(r)
+            if same_source is None:
+                by_source[src_key] = [idx]
+            else:
+                same_source.append(idx)
         elif r.score > kept[dup_idx].score:
             kept[dup_idx] = r
     return kept
@@ -270,37 +324,84 @@ def mmr_select(
     """
     if not results or k <= 0:
         return []
-    key = key or (lambda r: r.score)
-    scores = [key(r) for r in results]
+    n = len(results)
+    scores = [r.score for r in results] if key is None else [key(r) for r in results]
     lo, hi = min(scores), max(scores)
     spread = (hi - lo) or 1.0
-    rel = {id(r): (key(r) - lo) / spread for r in results}
+    rel = [(s - lo) / spread for s in scores]
 
     selected: list[SearchResult] = []
-    remaining = list(results)
-    # max similarity of each remaining candidate to the selected set,
-    # updated incrementally as we select (avoids recomputing pairs).
-    max_sim: dict[int, float] = {id(r): 0.0 for r in results}
+    remaining = list(range(n))
+    max_sim = [0.0] * n
+    checked = [0] * n
+    sel_by_source: dict[tuple[str, str], list[SearchResult]] = {}
+    src_keys = [(r.corpus, r.source_id) for r in results]
+
+    one_minus_lambda = 1.0 - lambda_
+    can_bound = 0.0 <= lambda_ <= 1.0
 
     while remaining and len(selected) < k:
-        best: SearchResult | None = None
+        best_pos = -1
         best_mmr: float | None = None
-        best_clone: SearchResult | None = None
+        best_clone_pos = -1
         best_clone_mmr: float | None = None
-        for r in remaining:
-            s = max_sim[id(r)]
-            mmr = lambda_ * rel[id(r)] - (1.0 - lambda_) * s
-            if s >= exclude_sim:
+        for pos, idx in enumerate(remaining):
+            r = results[idx]
+            cur = max_sim[idx]
+            rel_term = lambda_ * rel[idx]
+            if can_bound:
+                ub = rel_term - one_minus_lambda * cur
+                if best_pos != -1 and ub <= best_mmr:  # type: ignore[operator]
+                    continue
+                if cur >= exclude_sim:
+                    if best_pos != -1:
+                        continue
+                    if best_clone_pos != -1 and ub <= best_clone_mmr:  # type: ignore[operator]
+                        continue
+
+            # Lazily evaluate similarity against newly selected same-source items.
+            src_sel = sel_by_source.get(src_keys[idx])
+            if src_sel:
+                c = checked[idx]
+                n_sel = len(src_sel)
+                while c < n_sel:
+                    if cur < 1.0:
+                        sim = _pair_similarity_above(src_sel[c], r, cur)
+                        if sim > cur:
+                            cur = sim
+                    c += 1
+                    if can_bound:
+                        ub = rel_term - one_minus_lambda * cur
+                        if best_pos != -1 and ub <= best_mmr:  # type: ignore[operator]
+                            break
+                        if cur >= exclude_sim and (
+                            best_pos != -1
+                            or (best_clone_pos != -1 and ub <= best_clone_mmr)  # type: ignore[operator]
+                        ):
+                            break
+                max_sim[idx] = cur
+                checked[idx] = c
+                if c < n_sel:
+                    continue
+
+            mmr = rel_term - one_minus_lambda * cur
+            if cur >= exclude_sim:
                 if best_clone_mmr is None or mmr > best_clone_mmr:
-                    best_clone, best_clone_mmr = r, mmr
+                    best_clone_pos, best_clone_mmr = pos, mmr
             elif best_mmr is None or mmr > best_mmr:
-                best, best_mmr = r, mmr
-        pick = best if best is not None else best_clone
-        if pick is None:
+                best_pos, best_mmr = pos, mmr
+
+        pick_pos = best_pos if best_pos != -1 else best_clone_pos
+        if pick_pos == -1:
             break
+        pick_idx = remaining.pop(pick_pos)
+        pick = results[pick_idx]
         selected.append(pick)
-        remaining.remove(pick)
-        for r in remaining:
-            sim = pair_similarity(pick, r)
-            max_sim[id(r)] = max(max_sim[id(r)], sim)
+        if len(selected) < k:
+            src_key = src_keys[pick_idx]
+            bucket = sel_by_source.get(src_key)
+            if bucket is None:
+                sel_by_source[src_key] = [pick]
+            else:
+                bucket.append(pick)
     return selected

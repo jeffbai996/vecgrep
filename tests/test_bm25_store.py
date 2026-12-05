@@ -22,6 +22,9 @@ def test_tokenize_splits_identifiers():
     assert tokenize("HTTPSRequest") == ["https", "request"]
     assert tokenize("plain English") == ["plain", "english"]
     assert tokenize("CPU2024") == ["cpu", "2024"]
+    # Unicode fullwidth digits (>= U+FF10) must stay a single digit run, not CJK bigrams.
+    assert tokenize("１２３４") == ["１２３４"]
+    assert tokenize("价格１２３４元") == ["价格", "１２３４", "元"]
 
 
 def test_upsert_and_search(tmp_path):

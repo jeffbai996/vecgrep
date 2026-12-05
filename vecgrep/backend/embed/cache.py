@@ -140,6 +140,8 @@ class EmbedCache:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA busy_timeout=10000")
             self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA temp_store=MEMORY")
+            self._conn.execute("PRAGMA cache_size=-4000")
             self._conn.executescript(_SCHEMA)
             self._migrate_last_used()
             self._conn.execute(_LRU_INDEX)
@@ -180,11 +182,21 @@ class EmbedCache:
         # counter would not order correctly between runs.
         return time.time_ns()
 
-    def get_many(self, identity: str, texts: list[str]) -> dict[str, list[float]]:
+    def get_many(
+        self,
+        identity: str,
+        texts: list[str],
+        *,
+        hashes: list[str] | None = None,
+    ) -> dict[str, list[float]]:
         """Return {sha: vector} for every cached text. Missing keys are absent."""
         if not texts:
             return {}
-        shas = [self._sha(t) for t in texts]
+        shas = (
+            hashes
+            if hashes is not None and len(hashes) == len(texts)
+            else [self._sha(t) for t in texts]
+        )
         out: dict[str, list[float]] = {}
         # Chunk in groups of 500 to keep the SQL parameter count safe.
         with self._lock:
@@ -281,7 +293,7 @@ class EmbedCache:
         if hashes is not None and len(hashes) == len(texts):
             valid = [
                 (t, h, v) for t, h, v in zip(texts, hashes, vectors)
-                if v and not all(x == 0.0 for x in v)
+                if v and any(v)
             ]
             if not valid:
                 return
@@ -293,7 +305,7 @@ class EmbedCache:
         else:
             valid = [
                 (t, v) for t, v in zip(texts, vectors)
-                if v and not all(x == 0.0 for x in v)
+                if v and any(v)
             ]
             if not valid:
                 return
@@ -556,13 +568,18 @@ class CachedBackend(EmbedBackend):
     def embed_one(self, text: str) -> list[float]:
         # An ingestion fallback may have cached a zero vector. It is never a
         # valid query embedding, and must not suppress dependency failover.
-        cached = self._cache.get_many(self._identity, [text]) if not self.bypass else {}
-        vector = cached.get(EmbedCache._sha(text))
+        sha = EmbedCache._sha(text)
+        cached = (
+            self._cache.get_many(self._identity, [text], hashes=[sha])
+            if not self.bypass
+            else {}
+        )
+        vector = cached.get(sha)
         if vector is None or not any(vector):
             vector = self._inner.embed_one(text)
             if not vector or not any(vector):
                 raise EmbedBackendError("Embedding backend could not produce a valid query vector.")
-            self._cache.put_many(self._identity, [text], [vector], self.dim)
+            self._cache.put_many(self._identity, [text], [vector], self.dim, hashes=[sha])
         return vector
 
     def embed(self, texts: list[str]) -> list[list[float]]:
@@ -575,7 +592,7 @@ class CachedBackend(EmbedBackend):
             vectors = self._inner.embed(texts)
             self._cache.put_many(identity, texts, vectors, self.dim, hashes=shas)
             return vectors
-        cached = self._cache.get_many(identity, texts)
+        cached = self._cache.get_many(identity, texts, hashes=shas)
         missing_idx = [i for i, s in enumerate(shas) if s not in cached]
         if missing_idx:
             missing_texts = [texts[i] for i in missing_idx]

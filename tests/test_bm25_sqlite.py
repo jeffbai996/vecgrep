@@ -566,3 +566,43 @@ def test_small_writes_do_not_escalate(tmp_path, caplog):
 
     # A WAL already inside its limit needs no TRUNCATE attempt.
     assert "truncate" not in caplog.text.lower()
+
+
+def test_sqlite_meta_pushdown_handles_zero_expiry_and_numeric_channel(tmp_path):
+    lite = BM25SqliteStore(tmp_path / "db")
+    lite.upsert(
+        "c",
+        ["exp0", "intch", "strch"],
+        ["needle alpha", "needle beta", "needle gamma"],
+        [
+            {"source_id": "/a", "metadata": {"expires_at": 0}},
+            {"source_id": "/b", "metadata": {"channel": 1576992289970987058}},
+            {"source_id": "/c", "metadata": {"channel": "1576992289970987058"}},
+        ],
+    )
+    # Numeric expires_at=0 must flip has_expiry=True so Python payload_filter still runs
+    # instead of being skipped as a standard-eligible corpus with no expiring documents.
+    seen_ids: list[str] = []
+
+    def drop_expired(payload: dict) -> bool:
+        seen_ids.append(payload.get("source_id", ""))
+        return payload.get("metadata", {}).get("expires_at") != 0
+
+    filtered = lite.search(
+        "c",
+        "needle",
+        10,
+        payload_filter=drop_expired,
+        filter_clauses=["meta.status=active"],
+        default_active=True,
+        filter_is_standard_eligible=True,
+    )
+    assert "/a" in seen_ids
+    assert {cid for cid, _s, _p in filtered} == {"intch", "strch"}
+
+    # channel:<digits> SQL pushdown must match both integer and text JSON channel IDs.
+    hits = lite.search("c", "needle", 10, filter_clauses=["channel:1576992289970987058"])
+    assert {cid for cid, _s, _p in hits} == {"intch", "strch"}
+
+    neg_hits = lite.search("c", "needle", 10, filter_clauses=["-channel:1576992289970987058"])
+    assert {cid for cid, _s, _p in neg_hits} == {"exp0"}

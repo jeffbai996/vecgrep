@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import re
 import sqlite3
 import threading
 from collections.abc import Callable, Iterable, Iterator
@@ -29,7 +31,10 @@ from pathlib import Path
 from typing import Any
 
 from vecgrep.backend.store.bm25_store import (
+    BM25_COVERAGE_MODE_DEFAULT,
+    BM25_COVERAGE_PENALTY_EXPONENT,
     _coverage_factor,
+    _required_coverage,
     query_tokens,
     tokenize,
 )
@@ -74,6 +79,26 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts
     USING fts5(tokens, content='chunks', content_rowid='pos', tokenize='unicode61');
 """
 
+_META_SCHEMA = """
+CREATE TABLE IF NOT EXISTS chunks_meta (
+    pos           INTEGER PRIMARY KEY,
+    source_id     TEXT NOT NULL DEFAULT '',
+    doc_timestamp REAL,
+    is_active     INTEGER NOT NULL DEFAULT 1,
+    has_expiry    INTEGER NOT NULL DEFAULT 0,
+    meta_json     TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS chunks_meta_source ON chunks_meta(source_id);
+CREATE INDEX IF NOT EXISTS chunks_meta_ts ON chunks_meta(doc_timestamp);
+CREATE INDEX IF NOT EXISTS chunks_meta_inactive ON chunks_meta(pos) WHERE is_active = 0;
+CREATE INDEX IF NOT EXISTS chunks_meta_expiry ON chunks_meta(pos) WHERE has_expiry = 1;
+"""
+_META_COLS = frozenset({"pos", "source_id", "doc_timestamp", "is_active", "has_expiry", "meta_json"})
+_SAFE_META_KEY_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_INT_LITERAL_RE = re.compile(r"^-?(?:0|[1-9]\d*)$")
+_FLOAT_LIKE_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
+_SECONDS_IN_DAY = 86400.0
+
 
 def _fts_query(q_tokens: list[str]) -> str:
     """An FTS5 MATCH expression that ORs the query tokens.
@@ -98,34 +123,158 @@ def _without_source_text(payload: dict) -> dict:
     return {k: v for k, v in payload.items() if k != "source_text"}
 
 
-_DOC_TS_JSON = "json_extract(c.payload, '$.doc_timestamp')"
-_DOC_TS_REAL = f"CAST({_DOC_TS_JSON} AS REAL)"
-
-
-def _coerce_filter_timestamp(val: Any) -> float | None:
+def _coerce_doc_timestamp(val: Any) -> float | None:
     if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return float(val)
+        f = float(val)
+        return f if math.isfinite(f) else None
     if isinstance(val, str):
         stripped = val.strip()
         if not stripped:
             return None
         try:
-            return float(stripped)
+            f = float(stripped)
+            return f if math.isfinite(f) else None
         except ValueError:
-            from vecgrep.backend.service import _parse_filter_time
-
-            return _parse_filter_time(stripped)
+            return None
     return None
+
+
+def _extract_meta_fields(clean_payload: dict) -> tuple[float | None, int, int, str]:
+    doc_ts = _coerce_doc_timestamp(clean_payload.get("doc_timestamp"))
+    meta = clean_payload.get("metadata")
+    if isinstance(meta, dict) and meta:
+        is_active = 0 if ("status" in meta and str(meta["status"]) != "active") else 1
+        expires_val = meta.get("expires_at")
+        has_expiry = 1 if (expires_val is not None and expires_val != "") else 0
+        meta_json = json.dumps(meta)
+    else:
+        is_active = 1
+        has_expiry = 0
+        meta_json = "{}"
+    return doc_ts, is_active, has_expiry, meta_json
+
+
+def _coerce_filter_timestamp(val: Any, *, now: float | None = None) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        f = float(val)
+        return f if math.isfinite(f) else None
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped:
+            return None
+        from vecgrep.backend.service import _parse_filter_time
+
+        parsed = _parse_filter_time(stripped, now=now)
+        if parsed is not None:
+            return parsed
+        try:
+            f = float(stripped)
+            return f if math.isfinite(f) else None
+        except ValueError:
+            return None
+    return None
+
+
+def _meta_sql_clause(
+    key: str,
+    value: str,
+    *,
+    negated: bool,
+    use_meta_table: bool = False,
+) -> tuple[str, list[Any]] | None:
+    """Translate `meta.KEY=VALUE` into an exact SQL predicate (never NULL)."""
+    if not _SAFE_META_KEY_RE.match(key):
+        return None
+    if use_meta_table:
+        col = "m.meta_json"
+        path = f"$.{key}"
+    else:
+        col = "c.payload"
+        path = f"$.metadata.{key}"
+    jt = f"json_type({col}, '{path}')"
+    je = f"json_extract({col}, '{path}')"
+    params: list[Any] = []
+    if value == "":
+        pos_expr = f"(CASE WHEN {jt} IS NULL THEN 1 WHEN {jt} = 'text' AND {je} = '' THEN 1 ELSE 0 END)"
+    elif value == "None":
+        pos_expr = f"(CASE WHEN {jt} = 'null' THEN 1 WHEN {jt} = 'text' AND {je} = 'None' THEN 1 ELSE 0 END)"
+    elif value == "True":
+        pos_expr = f"(CASE WHEN {jt} = 'true' THEN 1 WHEN {jt} = 'text' AND {je} = 'True' THEN 1 ELSE 0 END)"
+    elif value == "False":
+        pos_expr = f"(CASE WHEN {jt} = 'false' THEN 1 WHEN {jt} = 'text' AND {je} = 'False' THEN 1 ELSE 0 END)"
+    elif _INT_LITERAL_RE.match(value):
+        pos_expr = (
+            f"(CASE WHEN {jt} = 'text' AND {je} = ? THEN 1 "
+            f"WHEN {jt} = 'integer' AND {je} = ? THEN 1 ELSE 0 END)"
+        )
+        params.extend([value, int(value)])
+    elif value.startswith(("[", "{")) or _FLOAT_LIKE_RE.match(value):
+        return None
+    else:
+        # In SQLite, non-text JSON values (NULL, 0, 1, int, real) never equal a
+        # non-numeric text literal under `=`, so json_extract alone is exact.
+        params.append(value)
+        if negated:
+            return f"(COALESCE({je} = ?, 0) = 0)", params
+        return f"({je} = ?)", params
+    return (f"({pos_expr} = 0)" if negated else f"({pos_expr} = 1)"), params
 
 
 def _sql_filter_clauses(
     source_ids: set[str] | list[str] | None = None,
     filter_clauses: list[Any] | None = None,
     clauses_list: list[Any] | None = None,
+    *,
+    default_active: bool = False,
+    now: float | None = None,
+    use_meta_table: bool = False,
+    skip_default_active: bool = False,
     **kwargs: Any,
 ) -> tuple[list[str], list[Any]]:
+    clauses, params, _ = _compile_sql_filter_clauses(
+        source_ids=source_ids,
+        filter_clauses=filter_clauses,
+        clauses_list=clauses_list,
+        default_active=default_active,
+        now=now,
+        use_meta_table=use_meta_table,
+        skip_default_active=skip_default_active,
+        **kwargs,
+    )
+    return clauses, params
+
+
+def _compile_sql_filter_clauses(
+    source_ids: set[str] | list[str] | None = None,
+    filter_clauses: list[Any] | None = None,
+    clauses_list: list[Any] | None = None,
+    *,
+    default_active: bool = False,
+    now: float | None = None,
+    use_meta_table: bool = False,
+    skip_default_active: bool = False,
+    **kwargs: Any,
+) -> tuple[list[str], list[Any], bool]:
+    """Build SQL filter clauses and return `(clauses, params, all_pushed)`.
+
+    `all_pushed` is True only when every clause in `filter_clauses` was
+    translated with 100% exact fidelity (so no Python post-filter is needed for
+    those clauses).
+    """
+    alias = "m" if use_meta_table else "c"
+    ts_expr = (
+        "m.doc_timestamp"
+        if use_meta_table
+        else "CAST(json_extract(c.payload, '$.doc_timestamp') AS REAL)"
+    )
+    ts_null_expr = (
+        "m.doc_timestamp"
+        if use_meta_table
+        else "json_extract(c.payload, '$.doc_timestamp')"
+    )
     clauses: list[str] = []
     params: list[Any] = []
+    all_pushed = True
     if (
         source_ids is not None
         and not isinstance(source_ids, (set, frozenset))
@@ -141,44 +290,132 @@ def _sql_filter_clauses(
         sorted_ids = sorted(source_ids)
         if sorted_ids:
             placeholders = ",".join("?" for _ in sorted_ids)
-            clauses.append(f"c.source_id IN ({placeholders})")
+            clauses.append(f"{alias}.source_id IN ({placeholders})")
             params.extend(sorted_ids)
         else:
             clauses.append("0 = 1")
     elif source_ids:
-        clauses.append("c.source_id IN (SELECT value FROM json_each(?))")
+        clauses.append(f"{alias}.source_id IN (SELECT value FROM json_each(?))")
         params.append(json.dumps(sorted(source_ids)))
 
     actual_filter_clauses = filter_clauses or clauses_list or kwargs.get("clauses")
     if actual_filter_clauses:
         for clause in actual_filter_clauses:
-            negated = getattr(clause, "negated", False)
-            kind = getattr(clause, "kind", getattr(clause, "name", getattr(clause, "field", getattr(clause, "key", ""))))
-            val = getattr(clause, "value", None)
             if isinstance(clause, str):
+                if default_active and clause == "meta.status=active":
+                    if not skip_default_active:
+                        if use_meta_table:
+                            clauses.append("m.is_active = 1")
+                        else:
+                            clauses.append(
+                                "(json_type(c.payload, '$.metadata.status') IS NULL "
+                                "OR (json_type(c.payload, '$.metadata.status') = 'text' "
+                                "AND json_extract(c.payload, '$.metadata.status') = 'active'))"
+                            )
+                    continue
+                if ":" not in clause and "=" not in clause:
+                    continue
                 negated = clause.startswith("-")
                 raw = clause[1:] if negated else clause
-                kind, _, val = raw.partition(":")
-            if kind in ("after", "doc_timestamp_after", "before", "doc_timestamp_before"):
-                ts = _coerce_filter_timestamp(val)
+                if raw.startswith("meta."):
+                    kv = raw[len("meta."):]
+                    if "=" not in kv:
+                        continue
+                    key, val = kv.split("=", 1)
+                    meta_sql = _meta_sql_clause(
+                        key, val, negated=negated, use_meta_table=use_meta_table
+                    )
+                    if meta_sql is not None:
+                        clauses.append(meta_sql[0])
+                        params.extend(meta_sql[1])
+                    else:
+                        all_pushed = False
+                    continue
+                kind, sep, val = raw.partition(":")
+                if not sep:
+                    all_pushed = False
+                    continue
+            else:
+                negated = getattr(clause, "negated", False)
+                kind = getattr(clause, "kind", getattr(clause, "name", getattr(clause, "field", getattr(clause, "key", ""))))
+                val = getattr(clause, "value", None)
+
+            if kind in ("source", "source_path"):
+                # Handled via `source_ids` when resolved; only mark pushed if source_ids was provided.
+                if source_ids is None:
+                    all_pushed = False
+            elif kind == "corpus":
+                # Handled at corpus-selection time in service.py.
+                pass
+            elif kind in ("after", "doc_timestamp_after", "before", "doc_timestamp_before"):
+                ts = _coerce_filter_timestamp(val, now=now)
                 if ts is None:
                     clauses.append("0 = 1")
                 elif negated:
                     if kind in ("after", "doc_timestamp_after"):
-                        clauses.append(f"({_DOC_TS_JSON} IS NULL OR {_DOC_TS_REAL} < ?)")
+                        clauses.append(f"({ts_null_expr} IS NULL OR {ts_expr} < ?)")
                         params.append(ts)
                     else:
-                        clauses.append(f"({_DOC_TS_JSON} IS NULL OR {_DOC_TS_REAL} >= ?)")
+                        clauses.append(f"({ts_null_expr} IS NULL OR {ts_expr} >= ?)")
                         params.append(ts)
                 else:
                     if kind in ("after", "doc_timestamp_after"):
-                        clauses.append(f"({_DOC_TS_JSON} IS NOT NULL AND {_DOC_TS_REAL} >= ?)")
+                        clauses.append(f"({ts_null_expr} IS NOT NULL AND {ts_expr} >= ?)")
                         params.append(ts)
                     else:
-                        clauses.append(f"({_DOC_TS_JSON} IS NOT NULL AND {_DOC_TS_REAL} < ?)")
+                        clauses.append(f"({ts_null_expr} IS NOT NULL AND {ts_expr} < ?)")
                         params.append(ts)
+            elif kind == "date":
+                from vecgrep.backend.service import _parse_filter_time
 
-    return clauses, params
+                day_start = (
+                    _parse_filter_time(val.strip(), now=now)
+                    if isinstance(val, str)
+                    else None
+                )
+                if day_start is None:
+                    clauses.append("0 = 1")
+                elif negated:
+                    clauses.append(
+                        f"({ts_null_expr} IS NULL OR {ts_expr} < ? OR {ts_expr} >= ?)"
+                    )
+                    params.extend([day_start, day_start + _SECONDS_IN_DAY])
+                else:
+                    clauses.append(
+                        f"({ts_null_expr} IS NOT NULL AND {ts_expr} >= ? AND {ts_expr} < ?)"
+                    )
+                    params.extend([day_start, day_start + _SECONDS_IN_DAY])
+            elif kind == "channel" and isinstance(val, str):
+                want = val.strip()
+                if want and want not in ("None", "True", "False"):
+                    col = "m.meta_json" if use_meta_table else "c.payload"
+                    path = "$.channel" if use_meta_table else "$.metadata.channel"
+                    jt = f"json_type({col}, '{path}')"
+                    je = f"json_extract({col}, '{path}')"
+                    if _INT_LITERAL_RE.match(want):
+                        pos_expr = (
+                            f"(CASE WHEN {jt} = 'text' "
+                            f"AND TRIM(TRIM({je}), '\"''') = ? THEN 1 "
+                            f"WHEN {jt} = 'integer' AND {je} = ? THEN 1 ELSE 0 END)"
+                        )
+                        clauses.append(f"({pos_expr} = 0)" if negated else f"({pos_expr} = 1)")
+                        params.extend([want, int(want)])
+                    elif _FLOAT_LIKE_RE.match(want):
+                        all_pushed = False
+                    else:
+                        pos_expr = (
+                            f"(CASE WHEN {jt} = 'text' "
+                            f"AND TRIM(TRIM({je}), '\"''') = ? "
+                            "THEN 1 ELSE 0 END)"
+                        )
+                        clauses.append(f"({pos_expr} = 0)" if negated else f"({pos_expr} = 1)")
+                        params.append(want)
+                else:
+                    all_pushed = False
+            else:
+                all_pushed = False
+
+    return clauses, params, all_pushed
 
 
 class BM25SqliteStore:
@@ -190,7 +427,8 @@ class BM25SqliteStore:
         self.root = root
         self._conns: dict[str, sqlite3.Connection] = {}
         self._corpus_locks: dict[str, threading.RLock] = {}
-        self._counts: dict[str, tuple[tuple[int, int, int, int, int] | None, int]] = {}
+        # corpus -> (disk_version, count, has_inactive, has_expiry)
+        self._counts: dict[str, tuple[tuple[int, int, int, int, int] | None, int, bool, bool]] = {}
         self._lock = threading.RLock()
         self._bulk: set[str] = set()
 
@@ -250,10 +488,57 @@ class BM25SqliteStore:
             # that the index does NOT live in the process; a large cache here
             # would quietly reintroduce what it was built to remove.
             c.execute("PRAGMA cache_size=-2000")
+            c.execute("PRAGMA temp_store=MEMORY")
             c.executescript(_SCHEMA)
+            self._ensure_meta_table(c)
             c.commit()
             self._conns[corpus] = c
             return c
+
+    def _ensure_meta_table(self, conn: sqlite3.Connection) -> None:
+        """Atomically create and backfill compact `chunks_meta` side-table."""
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(chunks_meta)")}
+        if cols == _META_COLS:
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(chunks_meta)")}
+            if cols != _META_COLS:
+                if cols:
+                    conn.execute("DROP TABLE chunks_meta")
+                for stmt in _META_SCHEMA.strip().split(";"):
+                    stmt = stmt.strip()
+                    if stmt:
+                        conn.execute(stmt)
+                meta_rows: list[tuple[int, str, float | None, int, int, str]] = []
+                for pos, source_id, raw_payload in conn.execute(
+                    "SELECT pos, source_id, payload FROM chunks ORDER BY pos"
+                ):
+                    try:
+                        pl = json.loads(raw_payload)
+                    except (ValueError, TypeError):
+                        pl = {}
+                    doc_ts, is_active, has_expiry, meta_json = _extract_meta_fields(
+                        pl if isinstance(pl, dict) else {}
+                    )
+                    meta_rows.append((int(pos), str(source_id or ""), doc_ts, is_active, has_expiry, meta_json))
+                    if len(meta_rows) >= 512:
+                        conn.executemany(
+                            "INSERT INTO chunks_meta(pos, source_id, doc_timestamp, is_active, has_expiry, meta_json) "
+                            "VALUES (?,?,?,?,?,?)",
+                            meta_rows,
+                        )
+                        meta_rows.clear()
+                if meta_rows:
+                    conn.executemany(
+                        "INSERT INTO chunks_meta(pos, source_id, doc_timestamp, is_active, has_expiry, meta_json) "
+                        "VALUES (?,?,?,?,?,?)",
+                        meta_rows,
+                    )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
     def _checkpoint(self, corpus: str, conn: sqlite3.Connection) -> tuple[int, int, int] | None:
         """Best-effort passive checkpoint after a potentially large mutation.
@@ -368,15 +653,30 @@ class BM25SqliteStore:
         p = self._path(corpus)
         return corpus in self._conns if p is None else p.exists()
 
+    def _corpus_stats_locked(
+        self, corpus: str, conn: sqlite3.Connection
+    ) -> tuple[int, bool, bool]:
+        ver = self._disk_version(corpus, conn)
+        cached = self._counts.get(corpus)
+        if cached is not None and (ver is None or cached[0] == ver):
+            # In-memory (:memory:) DBs have ver=None and are only mutated via this store,
+            # which invalidates self._counts on every write.
+            if ver is not None or self._path(corpus) is None:
+                return cached[1], cached[2], cached[3]
+        n = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+        has_inactive = bool(
+            conn.execute("SELECT EXISTS(SELECT 1 FROM chunks_meta WHERE is_active = 0)").fetchone()[0]
+        )
+        has_expiry = bool(
+            conn.execute("SELECT EXISTS(SELECT 1 FROM chunks_meta WHERE has_expiry = 1)").fetchone()[0]
+        )
+        self._counts[corpus] = (self._disk_version(corpus, conn), n, has_inactive, has_expiry)
+        return n, has_inactive, has_expiry
+
     def count(self, corpus: str) -> int:
         with self._corpus_lock(corpus):
             conn = self._conn(corpus)
-            ver = self._disk_version(corpus, conn)
-            cached = self._counts.get(corpus)
-            if cached is not None and ver is not None and cached[0] == ver:
-                return cached[1]
-            n = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
-            self._counts[corpus] = (self._disk_version(corpus, conn), n)
+            n, _, _ = self._corpus_stats_locked(corpus, conn)
             return n
 
     def get_by_id(self, corpus: str, cid: str) -> dict | None:
@@ -444,12 +744,30 @@ class BM25SqliteStore:
         with self._corpus_lock(corpus):
             conn = self._conn(corpus)
             changed: list[tuple[str, int]] = []
+            meta_changed: list[tuple[str, float | None, int, int, str, int]] = []
             for pos, raw in conn.execute("SELECT pos, payload FROM chunks ORDER BY pos"):
                 payload = json.loads(raw)
                 if mutate(payload):
-                    changed.append((json.dumps(_without_source_text(payload)), pos))
+                    clean = _without_source_text(payload)
+                    doc_ts, is_active, has_expiry, meta_json = _extract_meta_fields(clean)
+                    changed.append((json.dumps(clean), pos))
+                    meta_changed.append(
+                        (
+                            clean.get("source_id", "") or "",
+                            doc_ts,
+                            is_active,
+                            has_expiry,
+                            meta_json,
+                            pos,
+                        )
+                    )
             if changed:
                 conn.executemany("UPDATE chunks SET payload = ? WHERE pos = ?", changed)
+                conn.executemany(
+                    "UPDATE chunks_meta SET source_id = ?, doc_timestamp = ?, is_active = ?, "
+                    "has_expiry = ?, meta_json = ? WHERE pos = ?",
+                    meta_changed,
+                )
                 conn.commit()
                 self._counts.pop(corpus, None)
                 self._checkpoint(corpus, conn)
@@ -472,9 +790,15 @@ class BM25SqliteStore:
     def _insert(self, conn: sqlite3.Connection, pos: int, cid: str,
                 source_id: str, tokens: str, payload: dict) -> None:
         clean_payload = _without_source_text(payload)
+        doc_ts, is_active, has_expiry, meta_json = _extract_meta_fields(clean_payload)
         conn.execute(
             "INSERT INTO chunks(pos, cid, source_id, tokens, payload) VALUES (?,?,?,?,?)",
             (pos, cid, source_id, tokens, json.dumps(clean_payload)),
+        )
+        conn.execute(
+            "INSERT INTO chunks_meta(pos, source_id, doc_timestamp, is_active, has_expiry, meta_json) "
+            "VALUES (?,?,?,?,?,?)",
+            (pos, source_id, doc_ts, is_active, has_expiry, meta_json),
         )
         # External-content FTS5 is not written by the table itself; each row is
         # mirrored explicitly so the two stay in lockstep.
@@ -487,18 +811,73 @@ class BM25SqliteStore:
         with self._corpus_lock(corpus):
             conn = self._conn(corpus)
             pos = self._next_pos(conn)
-            for cid, text, payload in zip(ids, texts, payloads):
-                old_positions = [row[0] for row in conn.execute(
-                    "SELECT pos FROM chunks WHERE cid = ? ORDER BY pos", (cid,))]
+
+            # Batch lookup of any existing positions for incoming cids.
+            old_by_cid: dict[str, list[int]] = {}
+            unique_ids = list(dict.fromkeys(ids))
+            for i in range(0, len(unique_ids), 500):
+                batch = unique_ids[i : i + 500]
+                placeholders = ",".join("?" for _ in batch)
+                for cid_val, old_pos in conn.execute(
+                    f"SELECT cid, pos FROM chunks WHERE cid IN ({placeholders}) ORDER BY pos",
+                    batch,
+                ):
+                    old_by_cid.setdefault(cid_val, []).append(int(old_pos))
+
+            # If the same cid appears multiple times in one upsert call, keep the
+            # last occurrence (matching sequential overwrite semantics).
+            if len(unique_ids) < len(ids):
+                deduped: dict[str, tuple[str, dict]] = {}
+                for cid, text, payload in zip(ids, texts, payloads):
+                    deduped[cid] = (text, payload)
+                items = [(cid, txt, pl) for cid, (txt, pl) in deduped.items()]
+            else:
+                items = list(zip(ids, texts, payloads))
+
+            if old_by_cid:
+                del_pos = [(p,) for positions in old_by_cid.values() for p in positions]
+                conn.executemany("DELETE FROM chunks_fts WHERE rowid = ?", del_pos)
+                conn.executemany("DELETE FROM chunks_meta WHERE pos = ?", del_pos)
+                old_cids = list(old_by_cid)
+                for i in range(0, len(old_cids), 500):
+                    batch = old_cids[i : i + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    conn.execute(
+                        f"DELETE FROM chunks WHERE cid IN ({placeholders})",
+                        batch,
+                    )
+
+            chunk_rows: list[tuple[int, str, str, str, str]] = []
+            meta_rows: list[tuple[int, str, float | None, int, int, str]] = []
+            fts_rows: list[tuple[int, str]] = []
+            for cid, text, payload in items:
+                old_positions = old_by_cid.get(cid)
                 if old_positions:
-                    conn.executemany("DELETE FROM chunks_fts WHERE rowid = ?",
-                                     [(old,) for old in old_positions])
-                    conn.execute("DELETE FROM chunks WHERE cid = ?", (cid,))
-                target = old_positions[0] if old_positions else pos
-                self._insert(conn, target, cid, payload.get("source_id", "") or "",
-                             " ".join(tokenize(text)), payload)
-                if not old_positions:
+                    target = old_positions[0]
+                else:
+                    target = pos
                     pos += 1
+                clean_payload = _without_source_text(payload)
+                sid = payload.get("source_id", "") or ""
+                doc_ts, is_active, has_expiry, meta_json = _extract_meta_fields(clean_payload)
+                toks = " ".join(tokenize(text))
+                chunk_rows.append((target, cid, sid, toks, json.dumps(clean_payload)))
+                meta_rows.append((target, sid, doc_ts, is_active, has_expiry, meta_json))
+                fts_rows.append((target, toks))
+
+            conn.executemany(
+                "INSERT INTO chunks(pos, cid, source_id, tokens, payload) VALUES (?,?,?,?,?)",
+                chunk_rows,
+            )
+            conn.executemany(
+                "INSERT INTO chunks_meta(pos, source_id, doc_timestamp, is_active, has_expiry, meta_json) "
+                "VALUES (?,?,?,?,?,?)",
+                meta_rows,
+            )
+            conn.executemany(
+                "INSERT INTO chunks_fts(rowid, tokens) VALUES (?, ?)",
+                fts_rows,
+            )
             if corpus not in self._bulk:
                 conn.commit()
                 self._checkpoint(corpus, conn)
@@ -514,10 +893,50 @@ class BM25SqliteStore:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('delete-all')")
                 conn.execute("DELETE FROM chunks")
+                conn.execute("DELETE FROM chunks_meta")
+                chunk_rows: list[tuple[int, str, str, str, str]] = []
+                meta_rows: list[tuple[int, str, float | None, int, int, str]] = []
+                fts_rows: list[tuple[int, str]] = []
                 for cid, text, payload in records:
-                    self._insert(conn, n, cid, payload.get("source_id", "") or "",
-                                 " ".join(tokenize(text)), payload)
+                    clean_payload = _without_source_text(payload)
+                    sid = payload.get("source_id", "") or ""
+                    doc_ts, is_active, has_expiry, meta_json = _extract_meta_fields(clean_payload)
+                    toks = " ".join(tokenize(text))
+                    chunk_rows.append((n, cid, sid, toks, json.dumps(clean_payload)))
+                    meta_rows.append((n, sid, doc_ts, is_active, has_expiry, meta_json))
+                    fts_rows.append((n, toks))
                     n += 1
+                    if len(chunk_rows) >= 512:
+                        conn.executemany(
+                            "INSERT INTO chunks(pos, cid, source_id, tokens, payload) VALUES (?,?,?,?,?)",
+                            chunk_rows,
+                        )
+                        conn.executemany(
+                            "INSERT INTO chunks_meta(pos, source_id, doc_timestamp, is_active, has_expiry, meta_json) "
+                            "VALUES (?,?,?,?,?,?)",
+                            meta_rows,
+                        )
+                        conn.executemany(
+                            "INSERT INTO chunks_fts(rowid, tokens) VALUES (?, ?)",
+                            fts_rows,
+                        )
+                        chunk_rows.clear()
+                        meta_rows.clear()
+                        fts_rows.clear()
+                if chunk_rows:
+                    conn.executemany(
+                        "INSERT INTO chunks(pos, cid, source_id, tokens, payload) VALUES (?,?,?,?,?)",
+                        chunk_rows,
+                    )
+                    conn.executemany(
+                        "INSERT INTO chunks_meta(pos, source_id, doc_timestamp, is_active, has_expiry, meta_json) "
+                        "VALUES (?,?,?,?,?,?)",
+                        meta_rows,
+                    )
+                    conn.executemany(
+                        "INSERT INTO chunks_fts(rowid, tokens) VALUES (?, ?)",
+                        fts_rows,
+                    )
                 conn.commit()
                 self._counts.pop(corpus, None)
                 self._checkpoint(corpus, conn)
@@ -534,7 +953,9 @@ class BM25SqliteStore:
                 "SELECT pos FROM chunks WHERE source_id = ?", (source_id,))]
             if not rows:
                 return
-            conn.executemany("DELETE FROM chunks_fts WHERE rowid = ?", [(r,) for r in rows])
+            del_pos = [(r,) for r in rows]
+            conn.executemany("DELETE FROM chunks_fts WHERE rowid = ?", del_pos)
+            conn.execute("DELETE FROM chunks_meta WHERE source_id = ?", (source_id,))
             conn.execute("DELETE FROM chunks WHERE source_id = ?", (source_id,))
             if corpus not in self._bulk:
                 conn.commit()
@@ -562,7 +983,9 @@ class BM25SqliteStore:
                 if not rows:
                     continue
                 deleted_any = True
-                conn.executemany("DELETE FROM chunks_fts WHERE rowid = ?", [(r,) for r in rows])
+                del_pos = [(r,) for r in rows]
+                conn.executemany("DELETE FROM chunks_fts WHERE rowid = ?", del_pos)
+                conn.executemany("DELETE FROM chunks_meta WHERE pos = ?", del_pos)
                 conn.execute(
                     f"DELETE FROM chunks WHERE cid IN ({placeholders})",
                     batch,
@@ -601,6 +1024,9 @@ class BM25SqliteStore:
         source_ids: set[str] | None = None,
         payload_filter: Callable[[dict], bool] | None = None,
         filter_clauses: list[Any] | None = None,
+        default_active: bool = False,
+        now: float | None = None,
+        filter_is_standard_eligible: bool = False,
         **kwargs: Any,
     ) -> list[tuple[str, float, dict]]:
         if source_ids is not None and not source_ids:
@@ -611,9 +1037,17 @@ class BM25SqliteStore:
         with self._corpus_lock(corpus):
             conn = self._conn(corpus)
             limit = max(_MIN_CANDIDATES, top_k * _OVERFETCH)
-            clauses, source_params = _sql_filter_clauses(
-                source_ids=source_ids, filter_clauses=filter_clauses
+            _, has_inactive, has_expiry = self._corpus_stats_locked(corpus, conn)
+            clauses, source_params, all_pushed = _compile_sql_filter_clauses(
+                source_ids=source_ids,
+                filter_clauses=filter_clauses,
+                default_active=default_active,
+                now=now,
+                use_meta_table=True,
+                skip_default_active=(default_active and not has_inactive),
             )
+            if filter_is_standard_eligible and all_pushed and not has_expiry:
+                payload_filter = None
             base_clause = (" AND " + " AND ".join(clauses)) if clauses else ""
 
             unique_tokens = list(dict.fromkeys(q_tokens))
@@ -658,12 +1092,17 @@ class BM25SqliteStore:
                         by_pos[int(pos)] = (str(cid), str(tokens), float(score))
                     return by_pos, saturated
 
+                # Filter & rank against the compact `chunks_meta` table first so
+                # the wide `chunks` table (tokens + full payload) is only joined
+                # for the top `limit` survivors.
                 if len(unique_tokens) >= 2:
                     and_rows = conn.execute(
-                        "SELECT c.pos, c.cid, c.tokens, bm25(chunks_fts) "
-                        "FROM chunks_fts JOIN chunks c ON c.pos = chunks_fts.rowid "
-                        f"WHERE chunks_fts MATCH ?{sql_clause} "
-                        "ORDER BY bm25(chunks_fts) LIMIT ?",
+                        "SELECT c.pos, c.cid, c.tokens, f.score "
+                        "FROM (SELECT chunks_fts.rowid AS rowid, bm25(chunks_fts) AS score "
+                        "      FROM chunks_fts JOIN chunks_meta m ON m.pos = chunks_fts.rowid "
+                        f"      WHERE chunks_fts MATCH ?{sql_clause} "
+                        "      ORDER BY bm25(chunks_fts) LIMIT ?) f "
+                        "JOIN chunks c ON c.pos = f.rowid",
                         (_fts_and_query(unique_tokens), *p, top_k),
                     ).fetchall()
                     if len(and_rows) >= top_k:
@@ -672,10 +1111,12 @@ class BM25SqliteStore:
                         by_pos[int(pos)] = (str(cid), str(tokens), float(score))
 
                 or_rows = conn.execute(
-                    "SELECT c.pos, c.cid, c.tokens, bm25(chunks_fts) "
-                    "FROM chunks_fts JOIN chunks c ON c.pos = chunks_fts.rowid "
-                    f"WHERE chunks_fts MATCH ?{sql_clause} "
-                    "ORDER BY bm25(chunks_fts) LIMIT ?",
+                    "SELECT c.pos, c.cid, c.tokens, f.score "
+                    "FROM (SELECT chunks_fts.rowid AS rowid, bm25(chunks_fts) AS score "
+                    "      FROM chunks_fts JOIN chunks_meta m ON m.pos = chunks_fts.rowid "
+                    f"      WHERE chunks_fts MATCH ?{sql_clause} "
+                    "      ORDER BY bm25(chunks_fts) LIMIT ?) f "
+                    "JOIN chunks c ON c.pos = f.rowid",
                     (_fts_query(q_tokens), *p, limit),
                 ).fetchall()
                 if len(or_rows) >= limit:
@@ -688,13 +1129,41 @@ class BM25SqliteStore:
                 by_pos: dict[int, tuple[str, str, float]],
             ) -> list[tuple[float, str, int]]:
                 ranked: list[tuple[float, str, int]] = []
-                for pos, (cid, tokens, score) in by_pos.items():
-                    factor = _coverage_factor(q_tokens, tokens.split())
-                    if factor is None:
-                        continue
-                    # bm25() is negative-better; flip it so higher is better, matching
-                    # the pickle store's contract and the RRF fusion above it.
-                    ranked.append((-float(score) * factor, cid, pos))
+                disable_cov = os.environ.get("VECGREP_BM25_DISABLE_COVERAGE_FILTER") == "1"
+                if disable_cov:
+                    for pos, (cid, _tokens, score) in by_pos.items():
+                        ranked.append((-float(score), cid, pos))
+                else:
+                    q_set = frozenset(q_tokens)
+                    n_q = len(q_set)
+                    mode = os.environ.get(
+                        "VECGREP_BM25_COVERAGE_MODE", BM25_COVERAGE_MODE_DEFAULT
+                    ).lower()
+                    if mode == "penalty":
+                        exp = float(
+                            os.environ.get(
+                                "VECGREP_BM25_COVERAGE_PENALTY_EXPONENT",
+                                BM25_COVERAGE_PENALTY_EXPONENT,
+                            )
+                        )
+                        factors = [
+                            1.0 if m == n_q else (m / n_q) ** exp
+                            for m in range(n_q + 1)
+                        ]
+                        for pos, (cid, tokens, score) in by_pos.items():
+                            doc_set = set(tokens.split())
+                            matched = sum(1 for t in q_set if t in doc_set)
+                            if matched == 0:
+                                continue
+                            ranked.append((-float(score) * factors[matched], cid, pos))
+                    else:
+                        needed = _required_coverage(n_q)
+                        for pos, (cid, tokens, score) in by_pos.items():
+                            doc_set = set(tokens.split())
+                            matched = sum(1 for t in q_set if t in doc_set)
+                            if matched == 0 or matched < needed:
+                                continue
+                            ranked.append((-float(score), cid, pos))
                 # Ties broken by cid so the same query returns the same order every
                 # time. FTS5 would otherwise hand back rowid order, which is insertion
                 # order, which changes when a corpus is rebuilt.
@@ -834,7 +1303,9 @@ class BM25SqliteStore:
                     if len(unique_tokens) >= 2:
                         and_rows = conn.execute(
                             "SELECT c.pos, c.cid, c.tokens, bm25(chunks_fts) "
-                            "FROM chunks_fts JOIN chunks c ON c.pos = chunks_fts.rowid "
+                            "FROM chunks_fts "
+                            "JOIN chunks_meta m ON m.pos = chunks_fts.rowid "
+                            "JOIN chunks c ON c.pos = chunks_fts.rowid "
                             f"WHERE chunks_fts MATCH ?{base_clause} AND eligible_payload(c.payload) "
                             "ORDER BY bm25(chunks_fts) LIMIT ?",
                             (_fts_and_query(unique_tokens), *source_params, top_k),
@@ -844,7 +1315,9 @@ class BM25SqliteStore:
 
                     or_rows = conn.execute(
                         "SELECT c.pos, c.cid, c.tokens, bm25(chunks_fts) "
-                        "FROM chunks_fts JOIN chunks c ON c.pos = chunks_fts.rowid "
+                        "FROM chunks_fts "
+                        "JOIN chunks_meta m ON m.pos = chunks_fts.rowid "
+                        "JOIN chunks c ON c.pos = chunks_fts.rowid "
                         f"WHERE chunks_fts MATCH ?{base_clause} AND eligible_payload(c.payload) "
                         "ORDER BY bm25(chunks_fts) LIMIT ?",
                         (_fts_query(q_tokens), *source_params, limit),
