@@ -119,3 +119,30 @@ class TokenlessRestHostMiddleware:
                     return
 
         await self.app(scope, receive, send)
+
+
+AUDIENCE_HEADER = b"x-vecgrep-audience"
+
+
+class RestAudienceMiddleware:
+    """Mark a REST read private when the caller says its chat is private.
+
+    The squad's context hooks run on this machine and know whether the chat
+    they serve is the owner's alone or shared with family. Only ``/api`` takes
+    the header: the MCP mount decides its audience from the OAuth client.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        path = scope.get("path", "")
+        if scope.get("type") == "http" and (path == "/api" or path.startswith("/api/")):
+            values = [value.decode("latin-1").strip().lower()
+                      for name, value in scope.get("headers", []) if name.lower() == AUDIENCE_HEADER]
+            if values == ["private"]:
+                from ..privacy import audience
+                with audience(private=True):
+                    await self.app(scope, receive, send)
+                return
+        await self.app(scope, receive, send)

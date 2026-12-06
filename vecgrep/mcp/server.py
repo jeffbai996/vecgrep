@@ -248,6 +248,39 @@ def _require_remote_scope(required: str) -> str | None:
     return None
 
 
+def _private_oauth_caller() -> bool:
+    """True when this MCP request carries a token for one of the owner's own
+    OAuth clients. VECGREP_PRIVATE_OAUTH_CLIENTS lists client ids, or
+    `redirect:<host>` for every client whose redirect URIs all point at that
+    host, so a connector that registers again keeps its audience. Anything
+    else, including local calls with no token, is a shared audience."""
+    allowed = [a.strip() for a in _os.environ.get("VECGREP_PRIVATE_OAUTH_CLIENTS", "").split(",")
+               if a.strip()]
+    if not allowed:
+        return False
+    try:
+        from mcp.server.auth.middleware.auth_context import get_access_token
+    except ImportError:
+        return False
+    token = get_access_token()
+    if token is None:
+        return False
+    if token.client_id in allowed:
+        return True
+    hosts = {a[len("redirect:"):].lower() for a in allowed if a.startswith("redirect:")}
+    if not hosts or _PROVIDER is None:
+        return False
+    client = _PROVIDER.store.get_client(token.client_id)
+    uris = [str(u) for u in (getattr(client, "redirect_uris", None) or [])]
+    from urllib.parse import urlparse
+    return bool(uris) and all((urlparse(u).hostname or "").lower() in hosts for u in uris)
+
+
+from ..backend.privacy import register_audience_resolver as _register_audience_resolver
+
+_register_audience_resolver(_private_oauth_caller)
+
+
 import atexit as _atexit
 
 _atexit.register(lambda: _reset_service_cache())

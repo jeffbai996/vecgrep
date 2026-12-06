@@ -44,7 +44,7 @@ from .auth.redirects import (
     resolve_authorization,
     unique_form,
 )
-from .auth.rest import TokenlessRestHostMiddleware
+from .auth.rest import RestAudienceMiddleware, TokenlessRestHostMiddleware
 from .auth.throttle import UNLOCK_FAILURES, client_key
 from .auth.ingress import PUBLIC_INGRESS
 
@@ -206,6 +206,8 @@ def create_app() -> FastAPI:
     # Host header. Tokenless REST therefore admits only explicit loopback Host
     # values; authenticated proxy deployments retain their bearer boundary.
     app.add_middleware(TokenlessRestHostMiddleware)
+    # A REST caller may mark its read as from the owner's private chat.
+    app.add_middleware(RestAudienceMiddleware)
 
     app.include_router(public_router)
     app.include_router(router)

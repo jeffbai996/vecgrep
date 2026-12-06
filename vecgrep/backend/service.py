@@ -99,7 +99,7 @@ from .timeline import (
     build_timeline,
     parse_events,
 )
-from .privacy import is_opt_in_only, opt_in_hidden
+from .privacy import opt_in_hidden, opt_in_withheld
 from .write.temp import is_expired
 
 
@@ -2410,7 +2410,7 @@ class VecgrepService:
 
     def _discovery_records(self, corpus_name: str) -> list[dict]:
         return [record for record in self._explorer_records_for(corpus_name)
-                if not is_opt_in_only(record.get("metadata"))]
+                if not opt_in_withheld(record.get("metadata"))]
 
     def _explorer_catalog_for(self, corpus_name: str) -> ExplorerCatalog:
         corpus = self.registry.get(corpus_name, include_sources=False)
@@ -2515,7 +2515,7 @@ class VecgrepService:
             for h in hits:
                 r = _hit_to_result(h, ["vector"], model=corpus.embed_model)
                 if (r.chunk_id == chunk_id or is_expired(r.metadata)
-                        or is_opt_in_only(r.metadata)):
+                        or opt_in_withheld(r.metadata)):
                     continue
                 results.append(r)
             return dedup_near_duplicates(results)[:top_k]
@@ -2639,7 +2639,7 @@ class VecgrepService:
             compact_samples: list[tuple[str, int, str]] = []
             if not invalid_window:
                 for p in self.bm25.iter_payloads(corpus.name):
-                    if is_opt_in_only(p.get("metadata")):
+                    if opt_in_withheld(p.get("metadata")):
                         continue
                     doc_ts = p.get("doc_timestamp")
                     if has_window:
