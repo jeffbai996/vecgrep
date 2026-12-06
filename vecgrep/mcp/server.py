@@ -754,6 +754,8 @@ def _dispatch_read_tool(name: str, args: dict[str, Any]) -> str:
 
 def _run_batch_read(calls: list[dict[str, Any]] | Any) -> str:
     """Run up to 10 read-only vecgrep tools in one round-trip and return their results in order."""
+    from ..backend.store.corpora import CorpusError
+
     if not isinstance(calls, list) or not (1 <= len(calls) <= 10):
         return json.dumps({
             "error": "batch_read 'calls' must be a list of 1 to 10 read-only tool calls."
@@ -776,7 +778,13 @@ def _run_batch_read(calls: list[dict[str, Any]] | Any) -> str:
     for item in calls:
         tool_name = item["tool"]
         raw_args = dict(item.get("arguments") or {})
-        raw_text = _dispatch_read_tool(tool_name, raw_args)
+        try:
+            raw_text = _dispatch_read_tool(tool_name, raw_args)
+        except (KeyError, TypeError, ValueError, LockTimeout, CorpusError) as exc:
+            # One malformed sub-call must not abort the batch: record the error
+            # for this entry and let the sibling calls still return results.
+            results.append({"tool": tool_name, "result": {"error": str(exc)}})
+            continue
         try:
             parsed: Any = json.loads(raw_text)
         except Exception:  # noqa: BLE001

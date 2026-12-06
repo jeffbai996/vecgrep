@@ -256,3 +256,41 @@ def test_mcp_read_only_route_filters_tools_and_blocks_writes(
         write_result = write_resp.json()["result"]
         assert write_result["isError"] is True
         assert "disabled on the read-only MCP endpoint" in write_result["content"][0]["text"]
+
+
+# ── X09: Locked contract: _run_batch_read isolates per-call argument errors instead of crashing the whole batch. ──
+
+import json
+
+from types import SimpleNamespace
+
+from vecgrep.mcp import server as mcp_server
+
+def test_batch_read_returns_per_call_error_for_missing_or_invalid_arguments(monkeypatch) -> None:
+    fake_svc = SimpleNamespace(
+        list_corpora=lambda: [SimpleNamespace(name="notes", embed_backend="ollama", embed_model="m", dim=4,
+                                              chunker="sentence_window", doc_count=1, chunk_count=1,
+                                              created_at=0.0, updated_at=0.0, sources=[], source_hashes={},
+                                              decay_half_life_days=None, rank_weight=1.0, bm25_weight=None,
+                                              datatype="float32", quantization=None, description="",
+                                              use_for=[], avoid_for=[])],
+        is_hidden_corpus=lambda name: False,
+        get_chunk_window=lambda corpus, chunk_id, window: None,
+        search_with_diagnostics=lambda *a, **k: SimpleNamespace(results=[], warnings=[]),
+        search_budgeted_with_diagnostics=lambda *a, **k: ([], [], []),
+        aliases=SimpleNamespace(load=lambda: {}),
+    )
+    monkeypatch.setattr(mcp_server, "_svc", lambda: fake_svc)
+
+    raw = mcp_server._run_batch_read([
+        {"tool": "list_aliases", "arguments": {}},
+        {"tool": "search", "arguments": {}},
+        {"tool": "get_chunk", "arguments": {"corpus": "notes", "chunk_id": "c1", "window": "not-an-int"}},
+    ])
+    payload = json.loads(raw)
+    assert "results" in payload
+    assert len(payload["results"]) == 3
+    assert payload["results"][0]["tool"] == "list_aliases"
+    assert "error" not in payload["results"][0]["result"]
+    assert "error" in payload["results"][1]["result"]
+    assert "error" in payload["results"][2]["result"]
