@@ -428,7 +428,7 @@ class BM25SqliteStore:
         self._conns: dict[str, sqlite3.Connection] = {}
         self._corpus_locks: dict[str, threading.RLock] = {}
         # corpus -> (disk_version, count, has_inactive, has_expiry)
-        self._counts: dict[str, tuple[tuple[int, int, int, int, int] | None, int, bool, bool]] = {}
+        self._counts: dict[str, tuple[tuple[int, int, int, int, int, int] | None, int, bool, bool]] = {}
         self._lock = threading.RLock()
         self._bulk: set[str] = set()
 
@@ -446,17 +446,17 @@ class BM25SqliteStore:
 
     def _disk_version(
         self, corpus: str, conn: sqlite3.Connection | None = None
-    ) -> tuple[int, int, int, int, int] | None:
+    ) -> tuple[int, int, int, int, int, int] | None:
         p = self._path(corpus)
         if p is None:
             return None
+        db_str = str(p)
         try:
-            st = p.stat()
-            wal = Path(f"{p}-wal")
-            if wal.exists():
-                wst = wal.stat()
+            st = os.stat(db_str)
+            try:
+                wst = os.stat(f"{db_str}-wal")
                 wal_mtime, wal_size = wst.st_mtime_ns, wst.st_size
-            else:
+            except OSError:
                 wal_mtime, wal_size = 0, 0
             c = conn or self._conns.get(corpus)
             data_ver = (
@@ -464,7 +464,7 @@ class BM25SqliteStore:
                 if c is not None
                 else 0
             )
-            return (st.st_mtime_ns, st.st_size, wal_mtime, wal_size, data_ver)
+            return (st.st_ino, st.st_mtime_ns, st.st_size, wal_mtime, wal_size, data_ver)
         except OSError:
             return None
 
@@ -1027,6 +1027,7 @@ class BM25SqliteStore:
         default_active: bool = False,
         now: float | None = None,
         filter_is_standard_eligible: bool = False,
+        apply_coverage: bool = True,
         **kwargs: Any,
     ) -> list[tuple[str, float, dict]]:
         if source_ids is not None and not source_ids:
@@ -1064,7 +1065,7 @@ class BM25SqliteStore:
                     # `chunks`: otherwise SQLite performs a B-tree lookup on
                     # `chunks` for every matching posting (100k+ rows on common
                     # query words) before applying ORDER BY ... LIMIT.
-                    if len(unique_tokens) >= 2:
+                    if apply_coverage and len(unique_tokens) >= 2:
                         and_rows = conn.execute(
                             "SELECT c.pos, c.cid, c.tokens, f.score "
                             "FROM (SELECT rowid, bm25(chunks_fts) AS score "
@@ -1095,7 +1096,7 @@ class BM25SqliteStore:
                 # Filter & rank against the compact `chunks_meta` table first so
                 # the wide `chunks` table (tokens + full payload) is only joined
                 # for the top `limit` survivors.
-                if len(unique_tokens) >= 2:
+                if apply_coverage and len(unique_tokens) >= 2:
                     and_rows = conn.execute(
                         "SELECT c.pos, c.cid, c.tokens, f.score "
                         "FROM (SELECT chunks_fts.rowid AS rowid, bm25(chunks_fts) AS score "
@@ -1129,7 +1130,7 @@ class BM25SqliteStore:
                 by_pos: dict[int, tuple[str, str, float]],
             ) -> list[tuple[float, str, int]]:
                 ranked: list[tuple[float, str, int]] = []
-                disable_cov = os.environ.get("VECGREP_BM25_DISABLE_COVERAGE_FILTER") == "1"
+                disable_cov = (not apply_coverage) or os.environ.get("VECGREP_BM25_DISABLE_COVERAGE_FILTER") == "1"
                 if disable_cov:
                     for pos, (cid, _tokens, score) in by_pos.items():
                         ranked.append((-float(score), cid, pos))
@@ -1151,16 +1152,14 @@ class BM25SqliteStore:
                             for m in range(n_q + 1)
                         ]
                         for pos, (cid, tokens, score) in by_pos.items():
-                            doc_set = set(tokens.split())
-                            matched = sum(1 for t in q_set if t in doc_set)
+                            matched = len(q_set.intersection(tokens.split()))
                             if matched == 0:
                                 continue
                             ranked.append((-float(score) * factors[matched], cid, pos))
                     else:
                         needed = _required_coverage(n_q)
                         for pos, (cid, tokens, score) in by_pos.items():
-                            doc_set = set(tokens.split())
-                            matched = sum(1 for t in q_set if t in doc_set)
+                            matched = len(q_set.intersection(tokens.split()))
                             if matched == 0 or matched < needed:
                                 continue
                             ranked.append((-float(score), cid, pos))
@@ -1263,7 +1262,7 @@ class BM25SqliteStore:
                 )
                 filtered_by_pos: dict[int, tuple[str, str, float]] = {}
                 if not base_clause:
-                    if len(unique_tokens) >= 2:
+                    if apply_coverage and len(unique_tokens) >= 2:
                         and_rows = conn.execute(
                             "SELECT c.pos, c.cid, c.tokens, m.raw_score "
                             "FROM ("
@@ -1300,7 +1299,7 @@ class BM25SqliteStore:
                     for pos, cid, tokens, score in or_rows:
                         filtered_by_pos[int(pos)] = (str(cid), str(tokens), float(score))
                 else:
-                    if len(unique_tokens) >= 2:
+                    if apply_coverage and len(unique_tokens) >= 2:
                         and_rows = conn.execute(
                             "SELECT c.pos, c.cid, c.tokens, bm25(chunks_fts) "
                             "FROM chunks_fts "

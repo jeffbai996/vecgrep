@@ -111,6 +111,7 @@ class CorpusRegistry:
     def __init__(self, path: Path, locks: CorpusLocks | None = None,
                  *, in_memory: bool = False) -> None:
         self.path = path
+        self._path_str = str(path)
         self.in_memory = in_memory
         self.locks = locks or CorpusLocks(path.parent / "locks")
         # corpus name -> pending entry while deferred_saves() is open
@@ -127,7 +128,7 @@ class CorpusRegistry:
 
     def _file_stat(self) -> tuple[int, int, int] | None:
         try:
-            st = self.path.stat()
+            st = os.stat(self._path_str)
             return (st.st_mtime_ns, st.st_size, st.st_ino)
         except OSError:
             return None
@@ -265,6 +266,12 @@ class CorpusRegistry:
                     (_copy_corpus(c, include_sources=include_sources) for c in self._corpora.values()),
                     key=lambda c: c.name,
                 )
+        with self._cache_lock:
+            if self._loaded and self._file_stat() == self._loaded_stat:
+                return sorted(
+                    (_copy_corpus(c, include_sources=include_sources) for c in self._corpora.values()),
+                    key=lambda c: c.name,
+                )
         self._reload_if_needed()
         with self._cache_lock:
             return sorted(
@@ -285,6 +292,10 @@ class CorpusRegistry:
             pending = self._deferred.get(name)
             if pending is not None:
                 return _copy_corpus(pending, include_sources=include_sources)
+            if self._loaded and self._file_stat() == self._loaded_stat:
+                if name not in self._corpora:
+                    raise CorpusError(f"No such corpus: {name}")
+                return _copy_corpus(self._corpora[name], include_sources=include_sources)
         self._reload_if_needed()
         with self._cache_lock:
             pending = self._deferred.get(name)
@@ -301,6 +312,8 @@ class CorpusRegistry:
         with self._cache_lock:
             if self._deferred.get(name) is not None:
                 return True
+            if self._loaded and self._file_stat() == self._loaded_stat:
+                return name in self._corpora
         self._reload_if_needed()
         with self._cache_lock:
             return self._deferred.get(name) is not None or name in self._corpora

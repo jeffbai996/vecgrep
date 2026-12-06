@@ -129,7 +129,15 @@ def _server_icons() -> list:
         sizes=["any"],
     )]
 
+from ..backend.config import get_settings as _get_settings
 from ..backend.service import VecgrepService
+from ..backend.write.temp import time_left as _time_left
+from .search_policy import (
+    DEFAULT_RESPONSE_TOKEN_CEILING as _DEFAULT_RESPONSE_TOKEN_CEILING,
+    bounded_payload as _bounded_payload,
+    lookup_evidence_status as _lookup_evidence_status,
+    resolve_search as _resolve_search,
+)
 
 
 def _require_mcp() -> None:
@@ -189,9 +197,8 @@ def _close_svc(svc: VecgrepService) -> None:
 def _svc() -> VecgrepService:
     global _SVC
     from ..backend.api import routes as _routes
-    from ..backend.config import get_settings
 
-    settings = get_settings()
+    settings = _get_settings()
     key = id(settings)
     if (
         _SVC is None
@@ -267,8 +274,7 @@ def _result_payload(r) -> dict:
         "scores": r.explain or {},
     }
     # Only temp docs carry an expiry; everything else keeps the old shape.
-    from ..backend.write.temp import time_left
-    left = time_left(r.metadata or {})
+    left = _time_left(r.metadata or {})
     if left is not None:
         payload["expires_in"] = left
         if r.metadata.get("until"):
@@ -424,15 +430,8 @@ def _should_budget(
 
 
 def _run_search(args: dict) -> str:
-    from .search_policy import (
-        DEFAULT_RESPONSE_TOKEN_CEILING,
-        bounded_payload,
-        lookup_evidence_status,
-        resolve_search,
-    )
-
     explicit_top_k = args.get("top_k") is not None
-    args = resolve_search(args)
+    args = _resolve_search(args)
     svc = _svc()
     counts: dict[str, int] | None = None
     if args.get("rerank") is None or args.get("budget") is None:
@@ -483,9 +482,9 @@ def _run_search(args: dict) -> str:
             "warnings": [asdict(w) for w in warnings],
         }
         if args.get("profile") == "lookup":
-            payload["evidence_status"] = lookup_evidence_status(payload["full"] + payload["stubs"])
-        return bounded_payload(
-            payload, args.get("response_token_ceiling", DEFAULT_RESPONSE_TOKEN_CEILING),
+            payload["evidence_status"] = _lookup_evidence_status(payload["full"] + payload["stubs"])
+        return _bounded_payload(
+            payload, args.get("response_token_ceiling", _DEFAULT_RESPONSE_TOKEN_CEILING),
             {"profile": args.get("profile"),
              "ignored_parameters": ["top_k"] if explicit_top_k else [],
              "rerank_requested": common["rerank"],
@@ -499,9 +498,9 @@ def _run_search(args: dict) -> str:
     hits = [_result_payload(r) for r in outcome.results]
     payload = {"hits": hits, "warnings": [asdict(w) for w in outcome.warnings]}
     if args.get("profile") == "lookup":
-        payload["evidence_status"] = lookup_evidence_status(hits)
+        payload["evidence_status"] = _lookup_evidence_status(hits)
     if args.get("response_token_ceiling") is not None:
-        return bounded_payload(
+        return _bounded_payload(
             payload,
             args["response_token_ceiling"],
             {"profile": args.get("profile"), "ignored_parameters": [],

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.cookiejar
 import logging
 import math
 import os
@@ -7,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 import httpx
 
@@ -88,6 +90,38 @@ def _transport_reason(e: httpx.HTTPError) -> str:
     return "error"
 
 
+class _NoCookiePolicy(http.cookiejar.DefaultCookiePolicy):
+    """Reject all cookies so pooled clients never store or leak session state."""
+
+    def set_ok(self, cookie, request) -> bool:
+        return False
+
+    def return_ok(self, cookie, request) -> bool:
+        return False
+
+
+def make_http_client(
+    *,
+    timeout: httpx.Timeout | None = None,
+    limits: httpx.Limits | None = None,
+) -> httpx.Client:
+    """Create a cookie-rejecting keep-alive httpx.Client using stock transports."""
+    eff_limits = limits or httpx.Limits(
+        max_connections=32,
+        max_keepalive_connections=16,
+        keepalive_expiry=120.0,
+    )
+    cookies = http.cookiejar.CookieJar(policy=_NoCookiePolicy())
+    kwargs: dict[str, Any] = {
+        "limits": eff_limits,
+        "cookies": cookies,
+        "trust_env": True,
+    }
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    return httpx.Client(**kwargs)
+
+
 class OllamaBackend(EmbedBackend):
     name = "ollama"
 
@@ -148,9 +182,7 @@ class OllamaBackend(EmbedBackend):
     @staticmethod
     def _make_client(connect: float = 2.0, read: float = 60.0) -> httpx.Client:
         """httpx client with a fast connect + generous read timeout."""
-        return httpx.Client(
-            timeout=httpx.Timeout(read, connect=connect)
-        )
+        return make_http_client(timeout=httpx.Timeout(read, connect=connect))
 
     def embed_one(self, text: str) -> list[float]:
         return self._embed_one_resilient(text, allow_zero=False)

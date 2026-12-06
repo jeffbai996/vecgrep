@@ -3,6 +3,7 @@ from __future__ import annotations
 import hmac
 import logging
 import threading
+import time as _time
 from dataclasses import asdict
 from typing import Any
 
@@ -279,8 +280,6 @@ def _hit_out(r) -> SearchHit:
 
 @router.post("/search", response_model=SearchResponse)
 def search(req: SearchRequest) -> SearchResponse:
-    import time as _time
-
     started = _time.monotonic()
 
     def took() -> int:

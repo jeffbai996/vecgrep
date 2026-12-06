@@ -132,6 +132,28 @@ def _required_coverage(n_query_tokens: int) -> int:
     return max(1, min(needed, n_query_tokens))
 
 
+def coverage_config() -> tuple[str, float, bool]:
+    """Return (mode, penalty_exponent, disabled) for BM25 coverage handling.
+
+    Env vars are read at call time so tests can monkeypatch and the safety
+    hatch can flip mid-process. The penalty exponent is parsed lazily only
+    when penalty mode is active, matching `_coverage_factor()`.
+    """
+    disabled = os.environ.get("VECGREP_BM25_DISABLE_COVERAGE_FILTER") == "1"
+    if disabled:
+        return BM25_COVERAGE_MODE_DEFAULT, BM25_COVERAGE_PENALTY_EXPONENT, True
+    mode = os.environ.get("VECGREP_BM25_COVERAGE_MODE", BM25_COVERAGE_MODE_DEFAULT).lower()
+    if mode != "penalty":
+        return mode, BM25_COVERAGE_PENALTY_EXPONENT, False
+    exp = float(
+        os.environ.get(
+            "VECGREP_BM25_COVERAGE_PENALTY_EXPONENT",
+            BM25_COVERAGE_PENALTY_EXPONENT,
+        )
+    )
+    return mode, exp, False
+
+
 def _coverage_factor(q_tokens: list[str], doc_tokens: list[str]) -> float | None:
     """Return the score multiplier this doc's coverage earns, or None to drop.
 
@@ -594,6 +616,7 @@ class BM25Store:
         *,
         source_ids: set[str] | None = None,
         payload_filter: Callable[[dict], bool] | None = None,
+        apply_coverage: bool = True,
     ) -> list[tuple[str, float, dict]]:
         if source_ids is not None and not source_ids:
             return []
@@ -628,7 +651,7 @@ class BM25Store:
                     continue
                 if s <= 0:
                     continue
-                factor = _coverage_factor(q_tokens, idx.docs[i])
+                factor = _coverage_factor(q_tokens, idx.docs[i]) if apply_coverage else 1.0
                 if factor is None:
                     continue
                 candidates.append((float(s) * factor, i))
@@ -641,7 +664,7 @@ class BM25Store:
                         continue
                     if payload_filter is not None and not payload_filter(idx.payloads[i]):
                         continue
-                    factor = _coverage_factor(q_tokens, idx.docs[i])
+                    factor = _coverage_factor(q_tokens, idx.docs[i]) if apply_coverage else 1.0
                     if factor is None:
                         continue
                     o = sum(1 for t in idx.docs[i] if t in q_set)

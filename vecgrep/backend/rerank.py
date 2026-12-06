@@ -13,6 +13,7 @@ when the user actually asks for reranking.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import hashlib
 import json
 import logging
@@ -25,6 +26,8 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 import httpx
+
+from .embed.ollama import make_http_client
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +187,127 @@ RERANK_REMOTE_TIMEOUT_S = float(os.environ.get("VECGREP_RERANK_REMOTE_TIMEOUT_S"
 RERANK_REMOTE_COOLDOWN_S = float(os.environ.get("VECGREP_RERANK_REMOTE_COOLDOWN_S", "120"))
 _remote_down_until: dict[str, float] = {}
 _remote_lock = threading.Lock()
+_REMOTE_CLIENT_POOL_MAX = 4
+_REMOTE_ENV_KEYS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+)
+
+
+class _PooledRemoteClient:
+    """Refcounted keep-alive httpx.Client so evicted clients close safely after in-flight calls."""
+
+    __slots__ = ("client", "in_flight", "retired")
+
+    def __init__(self, client: httpx.Client) -> None:
+        self.client = client
+        self.in_flight = 0
+        self.retired = False
+
+
+_remote_clients: OrderedDict[str, _PooledRemoteClient] = OrderedDict()
+_remote_clients_lock = threading.Lock()
+
+
+def _remote_pool_key() -> str:
+    """SHA-256 key of proxy/TLS env configuration without retaining raw proxy credentials."""
+    digest = hashlib.sha256()
+    for name in _REMOTE_ENV_KEYS:
+        val = os.environ.get(name)
+        if val is not None:
+            digest.update(name.encode("utf-8"))
+            digest.update(b"=")
+            digest.update(val.encode("utf-8", "replace"))
+            digest.update(b"\x00")
+    return digest.hexdigest()
+
+
+def _acquire_remote_client() -> _PooledRemoteClient:
+    key = _remote_pool_key()
+    to_close: list[httpx.Client] = []
+    with _remote_clients_lock:
+        entry = _remote_clients.get(key)
+        if entry is not None:
+            _remote_clients.move_to_end(key)
+            entry.in_flight += 1
+            return entry
+    client = make_http_client()
+    created = _PooledRemoteClient(client)
+    discarded: httpx.Client | None = None
+    with _remote_clients_lock:
+        existing = _remote_clients.get(key)
+        if existing is not None:
+            _remote_clients.move_to_end(key)
+            existing.in_flight += 1
+            discarded = client
+            entry = existing
+        else:
+            created.in_flight = 1
+            _remote_clients[key] = created
+            entry = created
+            while len(_remote_clients) > _REMOTE_CLIENT_POOL_MAX:
+                _, evicted = _remote_clients.popitem(last=False)
+                evicted.retired = True
+                if evicted.in_flight == 0:
+                    to_close.append(evicted.client)
+    if discarded is not None:
+        with contextlib.suppress(Exception):
+            discarded.close()
+    for old in to_close:
+        with contextlib.suppress(Exception):
+            old.close()
+    return entry
+
+
+def _release_remote_client(entry: _PooledRemoteClient) -> None:
+    close_now = False
+    with _remote_clients_lock:
+        entry.in_flight -= 1
+        if entry.retired and entry.in_flight == 0:
+            close_now = True
+    if close_now:
+        with contextlib.suppress(Exception):
+            entry.client.close()
+
+
+def _close_remote_clients() -> None:
+    to_close: list[httpx.Client] = []
+    with _remote_clients_lock:
+        for entry in _remote_clients.values():
+            entry.retired = True
+            if entry.in_flight == 0:
+                to_close.append(entry.client)
+        _remote_clients.clear()
+    for client in to_close:
+        with contextlib.suppress(Exception):
+            client.close()
+
+
+atexit.register(_close_remote_clients)
+
+
+def _post_remote_rerank(
+    url: str, payload: dict[str, Any], headers: dict[str, str], timeout: httpx.Timeout
+) -> httpx.Response:
+    pooled = _acquire_remote_client()
+    try:
+        try:
+            return pooled.client.post(url, json=payload, headers=headers, timeout=timeout)
+        except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
+            # A server closing an idle keep-alive socket right on reuse should
+            # retry once on a fresh connection before tripping the 120s cooldown.
+            return pooled.client.post(url, json=payload, headers=headers, timeout=timeout)
+    finally:
+        _release_remote_client(pooled)
 
 
 def _live_remotes() -> list[str]:
@@ -202,11 +326,11 @@ def _remote_predict(query: str, texts: list[str], model_name: str) -> list[float
     headers = {"Authorization": f"Bearer {RERANK_REMOTE_TOKEN}"} if RERANK_REMOTE_TOKEN else {}
     for url in _live_remotes():
         try:
-            response = httpx.post(
+            response = _post_remote_rerank(
                 f"{url}/rerank",
-                json={"model": model_name, "query": query, "texts": texts},
-                headers=headers,
-                timeout=httpx.Timeout(RERANK_REMOTE_TIMEOUT_S, connect=RERANK_REMOTE_CONNECT_S),
+                {"model": model_name, "query": query, "texts": texts},
+                headers,
+                httpx.Timeout(RERANK_REMOTE_TIMEOUT_S, connect=RERANK_REMOTE_CONNECT_S),
             )
             if response.status_code == 409:
                 # This remote serves a different model. The host is fine, so
@@ -876,6 +1000,33 @@ def _score_cache_put(key: str, value: float) -> None:
             _score_cache.popitem(last=False)
 
 
+def _score_cache_get_many(keys: list[str]) -> list[float | None]:
+    if RERANK_SCORE_CACHE_SIZE <= 0:
+        return [None] * len(keys)
+    with _score_lock:
+        out: list[float | None] = []
+        cache = _score_cache
+        for key in keys:
+            value = cache.get(key)
+            if value is not None:
+                cache.move_to_end(key)
+            out.append(value)
+        return out
+
+
+def _score_cache_put_many(items: list[tuple[str, float]]) -> None:
+    max_size = RERANK_SCORE_CACHE_SIZE
+    if max_size <= 0 or not items:
+        return
+    with _score_lock:
+        cache = _score_cache
+        for key, value in items:
+            cache[key] = value
+            cache.move_to_end(key)
+        while len(cache) > max_size:
+            cache.popitem(last=False)
+
+
 def clear_score_cache() -> None:
     with _score_lock:
         _score_cache.clear()
@@ -913,7 +1064,7 @@ def rerank(
 
     # Only the misses reach the model. A full hit never wakes the worker at
     # all, which is most of what the repeat used to cost.
-    raw: list[float | None] = [_score_cache_get(k) for k in keys]
+    raw: list[float | None] = _score_cache_get_many(keys)
     todo = [i for i, value in enumerate(raw) if value is None]
     if todo:
         pending = [texts[i] for i in todo]
@@ -938,10 +1089,12 @@ def rerank(
                 # is exactly when the card is most full and the next caller
                 # needs room.
                 _release_cuda_cache()
+        to_put: list[tuple[str, float]] = []
         for slot, score in zip(todo, fresh):
             value = float(score)
             raw[slot] = value
-            _score_cache_put(keys[slot], value)
+            to_put.append((keys[slot], value))
+        _score_cache_put_many(to_put)
 
     # bge-reranker emits raw logits; squashing through sigmoid puts them in
     # 0..1 which is more useful for percentage display than raw values.

@@ -38,7 +38,7 @@ def _isolated(monkeypatch):
 
 
 def _answer(scores, status=200):
-    def post(url, json=None, headers=None, timeout=None):
+    def post(url, payload=None, headers=None, timeout=None):
         assert url == "http://reranker.test:9000/rerank"
         return httpx.Response(status, json={"scores": scores} if status == 200 else {},
                               request=httpx.Request("POST", url))
@@ -53,14 +53,14 @@ def _unreachable(calls):
 
 
 def test_scores_come_from_the_remote_reranker(monkeypatch):
-    monkeypatch.setattr(R.httpx, "post", _answer([0.0, 3.0]))
+    monkeypatch.setattr(R, "_post_remote_rerank", _answer([0.0, 3.0]))
     ranked = R.rerank("q", [("low", "a"), ("high", "b")], MODEL)
     assert [payload for _, payload in ranked] == ["b", "a"]
 
 
 def test_a_down_remote_falls_back_to_a_loaded_local_reranker(monkeypatch):
     calls: list[int] = []
-    monkeypatch.setattr(R.httpx, "post", _unreachable(calls))
+    monkeypatch.setattr(R, "_post_remote_rerank", _unreachable(calls))
     R._cache[MODEL] = _FakeModel()
     ranked = R.rerank("alpha", [("beta", "a"), ("alpha", "b")], MODEL)
     assert [payload for _, payload in ranked] == ["b", "a"]
@@ -69,7 +69,7 @@ def test_a_down_remote_falls_back_to_a_loaded_local_reranker(monkeypatch):
 
 def test_a_down_remote_is_skipped_for_the_cooldown(monkeypatch):
     calls: list[int] = []
-    monkeypatch.setattr(R.httpx, "post", _unreachable(calls))
+    monkeypatch.setattr(R, "_post_remote_rerank", _unreachable(calls))
     R._cache[MODEL] = _FakeModel()
     R.rerank("alpha", [("x", "a")], MODEL)
     R.rerank("beta", [("y", "b")], MODEL)
@@ -78,14 +78,14 @@ def test_a_down_remote_is_skipped_for_the_cooldown(monkeypatch):
 
 
 def test_a_down_remote_without_a_local_model_raises_so_search_keeps_fusion_order(monkeypatch):
-    monkeypatch.setattr(R.httpx, "post", _unreachable([]))
+    monkeypatch.setattr(R, "_post_remote_rerank", _unreachable([]))
     monkeypatch.setattr(R, "ensure_warm", lambda *a, **kw: None)
     with pytest.raises(R.RerankerError):
         R.rerank("q", [("t", "a")], MODEL)
 
 
 def test_a_model_the_remote_does_not_serve_falls_back_without_a_cooldown(monkeypatch):
-    monkeypatch.setattr(R.httpx, "post", _answer([], status=409))
+    monkeypatch.setattr(R, "_post_remote_rerank", _answer([], status=409))
     R._cache[MODEL] = _FakeModel()
     R.rerank("alpha", [("alpha", "a")], MODEL)
     assert R.remote_available()
@@ -96,16 +96,38 @@ def test_remotes_are_tried_in_order_and_a_down_one_is_skipped_next_time(monkeypa
     monkeypatch.setattr(R, "RERANK_REMOTE_URLS", [first, second])
     seen: list[str] = []
 
-    def post(url, json=None, headers=None, timeout=None):
+    def post(url, payload=None, headers=None, timeout=None):
         seen.append(url)
         if url.startswith(first):
             raise httpx.ConnectError("asleep")
         return httpx.Response(200, json={"scores": [1.0]}, request=httpx.Request("POST", url))
 
-    monkeypatch.setattr(R.httpx, "post", post)
+    monkeypatch.setattr(R, "_post_remote_rerank", post)
     R.rerank("alpha", [("t", "a")], MODEL)
     R.rerank("beta", [("u", "b")], MODEL)
     assert seen == [f"{first}/rerank", f"{second}/rerank", f"{second}/rerank"]
+
+
+def test_pooled_remote_retries_once_on_stale_keepalive_without_cooldown(monkeypatch):
+    attempts = {"n": 0}
+
+    class _FlakyClient:
+        def post(self, url, json=None, headers=None, timeout=None):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+            return httpx.Response(200, json={"scores": [0.1, 2.5]}, request=httpx.Request("POST", url))
+
+        def close(self):
+            pass
+
+    pooled = R._PooledRemoteClient(_FlakyClient())  # type: ignore[arg-type]
+    monkeypatch.setattr(R, "_acquire_remote_client", lambda: pooled)
+    monkeypatch.setattr(R, "_release_remote_client", lambda _p: None)
+    ranked = R.rerank("q", [("low", "a"), ("high", "b")], MODEL)
+    assert [payload for _, payload in ranked] == ["b", "a"]
+    assert attempts["n"] == 2
+    assert R.remote_available()
 
 
 def test_a_reachable_remote_is_ready_without_loading_a_local_model():

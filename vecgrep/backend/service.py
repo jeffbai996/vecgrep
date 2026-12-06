@@ -62,6 +62,13 @@ from .ingestion.enrich import chunk_enrichment
 from .mutation import CorpusLocks
 from .mutation_journal import MutationJournal
 from .source_labels import apply_labels, load_source_labels_cached, source_labels_path
+from .lexical import (
+    build_morph_variants,
+    extract_structured_codes,
+    lexical_coverage,
+    merge_morph_hits,
+    proximity_boost,
+)
 from .store import (
     EPHEMERAL_NAME,
     BM25SqliteStore,
@@ -72,8 +79,18 @@ from .store import (
     QdrantStore,
     StoredHit,
 )
+from .store.bm25_store import (
+    coverage_config,
+    query_tokens,
+    tokenize,
+)
 from .store.qdrant_store import SearchBackendError
-from .symbol_query import definition_boost, pin_definitions, symbol_query
+from .symbol_query import (
+    definition_boost,
+    extract_query_symbols,
+    pin_definitions,
+    symbol_query,
+)
 from .timeline import (
     _EVENT_HEADER,
     ANCHOR_TOP_K,
@@ -292,9 +309,10 @@ class _QueryVectorMemo:
     Cross-corpus fan-out runs one thread per corpus. Most installations pin
     several corpora to the same embedding model, so without request-local
     coordination every thread can miss the persistent cache at the same time
-    and send the identical query to Ollama. A Future gives the first thread
-    ownership of that work while peers wait for its result. Different models
-    retain their independent fan-out and failures still surface per corpus.
+    and send the identical query to Ollama. A Future gives one owner the
+    embedding work while peers wait for its result. `prefetch_distinct` lets
+    the calling thread start the embedding immediately at t=0 while corpus
+    worker threads execute BM25 concurrently instead of blocking on HTTP.
     """
 
     def __init__(self, service: VecgrepService, query: str) -> None:
@@ -302,6 +320,27 @@ class _QueryVectorMemo:
         self._query = query
         self._lock = threading.Lock()
         self._futures: dict[tuple[str, int], Future[list[float]]] = {}
+
+    def is_ready(self, corpus: Corpus) -> bool:
+        try:
+            key = (self._service._cache_key_for(corpus), corpus.dim)
+        except Exception:  # noqa: BLE001 -- leave error handling to _run_vector's graceful degradation
+            return False
+        with self._lock:
+            fut = self._futures.get(key)
+            return fut is not None and fut.done()
+
+    def prefetch_distinct(self, corpora: list[Corpus]) -> None:
+        seen: set[tuple[str, int]] = set()
+        for corpus in corpora:
+            try:
+                key = (self._service._cache_key_for(corpus), corpus.dim)
+                if key in seen:
+                    continue
+                seen.add(key)
+                self.get(corpus)
+            except Exception:  # noqa: BLE001 -- per-corpus errors surface through worker get()
+                continue
 
     def get(self, corpus: Corpus) -> list[float]:
         key = (self._service._cache_key_for(corpus), corpus.dim)
@@ -356,6 +395,14 @@ def _bm25_store(home: Path | None, backend: str) -> BM25Store | BM25SqliteStore:
                 "migrate them before switching backends"
             )
     return BM25SqliteStore(home)
+
+
+# Score-aware RRF modulation floors. A non-zero floor keeps vector rank order
+# monotonic and preserves rank signal on unknown/stub embedders, while the
+# complementary span lets calibrated dense confidence and relative BM25 score
+# separate strong matches from weak single-term or near-floor hits.
+RRF_VECTOR_FLOOR = 0.30
+RRF_BM25_REL_FLOOR = 0.25
 
 # Reciprocal Rank Fusion constant. 60 is the canonical value from the
 # original RRF paper; we expose it here as a single knob.
@@ -1791,6 +1838,11 @@ class VecgrepService:
                     ),
                 )
 
+        has_source_filter = any(
+            f.removeprefix("-").startswith(("source:", "source_path:"))
+            for f in (user_filters or ())
+        )
+
         results: list[SearchResult] = []
         warnings: list[SearchWarning] = []
         successful: list[str] = []
@@ -1822,6 +1874,11 @@ class VecgrepService:
                 ))
                 for c in corpora
             ]
+            # Kick off distinct query embeddings immediately on the calling
+            # thread so corpus workers can run BM25 concurrently instead of
+            # parking behind HTTP /api/embed.
+            if query_vectors is not None and not has_source_filter:
+                query_vectors.prefetch_distinct(corpora)
             # Consume in request/registry order, not completion order, so
             # both results and warnings remain deterministic.
             for c, future in pending:
@@ -2856,18 +2913,52 @@ class VecgrepService:
         absent, and the caller falls back to the bare chunk.
         """
         enabled = contextualize.enabled_corpora()
+        if not enabled:
+            return {}
         by_corpus: dict[str, list[str]] = {}
         for c in candidates:
             if c.chunk_id and c.corpus in enabled:
                 by_corpus.setdefault(c.corpus, []).append(c.chunk_id)
-        texts: dict[str, str] = {}
-        for corpus_name, ids in by_corpus.items():
-            payloads = self.store.get_many_by_id(_collection_for(corpus_name), ids,
-                                                 fields=("search_text",))
-            for point_id, payload in payloads.items():
-                if payload.get("search_text"):
-                    texts[point_id] = payload["search_text"]
-        return texts
+        if not by_corpus:
+            return {}
+        items = list(by_corpus.items())
+        use_pool = (
+            len(items) > 1
+            and not self.ephemeral
+            and bool(self.settings.qdrant_url)
+            and self._search_runtime().workers > 1
+            and not threading.current_thread().name.startswith("vecgrep-corpus")
+        )
+        if use_pool:
+            pool = self._search_runtime().executor
+            pending = [
+                pool.submit(
+                    self.store.get_many_by_id,
+                    _collection_for(corpus_name),
+                    ids,
+                    fields=("search_text",),
+                )
+                for corpus_name, ids in items[1:]
+            ]
+            batches = [
+                self.store.get_many_by_id(
+                    _collection_for(items[0][0]), items[0][1], fields=("search_text",)
+                ),
+                *(fut.result() for fut in pending),
+            ]
+        else:
+            batches = [
+                self.store.get_many_by_id(
+                    _collection_for(corpus_name), ids, fields=("search_text",)
+                )
+                for corpus_name, ids in items
+            ]
+        return {
+            point_id: payload["search_text"]
+            for payloads in batches
+            for point_id, payload in payloads.items()
+            if payload.get("search_text")
+        }
 
     def _apply_rerank(
         self,
@@ -3134,10 +3225,115 @@ class VecgrepService:
                 return False
             return compiled_filter(payload)
 
-        vector_hits: list[StoredHit] = []
-        bm25_hits: list[tuple[str, float, dict]] = []
+        raw_query = getattr(timer, "raw_query", None) or query
+        q_toks = query_tokens(query)
+        unique_q = list(dict.fromkeys(q_toks))
+        q_set = set(unique_q)
+        structured_codes = extract_structured_codes(raw_query)
+        chunk_words: dict[str, list[str]] = {}
 
-        if mode in ("hybrid", "vector"):
+        def _chunk_words(cid: str, payload: dict) -> list[str]:
+            words = chunk_words.get(cid)
+            if words is None:
+                words = tokenize(payload.get("search_text") or payload.get("text") or "")
+                chunk_words[cid] = words
+            return words
+
+        def _prox_for(cid: str, payload: dict) -> float:
+            if not structured_codes and len(q_toks) < 2:
+                return 1.0
+            raw_text = (payload.get("search_text") or payload.get("text") or "").lower()
+            if not raw_text:
+                return 1.0
+            if not structured_codes:
+                hits = 0
+                for qt in unique_q:
+                    if qt in raw_text:
+                        hits += 1
+                        if hits >= 2:
+                            break
+                if hits < 2:
+                    return 1.0
+            return proximity_boost(
+                structured_codes, q_toks, q_set, _chunk_words(cid, payload), raw_text
+            )
+
+        def _filter_bm25_hits(
+            hits_local: list[tuple[str, float, dict]],
+        ) -> list[tuple[str, float, dict]]:
+            if not effective_filters or bm25_supports_payload_filter:
+                return hits_local
+            return [
+                (cid, score, payload)
+                for cid, score, payload in hits_local
+                if (
+                    not user_filters
+                    and "status" not in (payload.get("metadata") or {})
+                )
+                or compiled_filter(payload)
+            ]
+
+        supports_raw_bm25 = isinstance(self.bm25, (BM25Store, BM25SqliteStore))
+
+        def _run_bm25_query(
+            q_str: str, k_limit: int, *, apply_coverage: bool = True
+        ) -> list[tuple[str, float, dict]]:
+            if isinstance(self.bm25, BM25SqliteStore):
+                kw_sql: dict[str, Any] = {
+                    "top_k": k_limit,
+                    "source_ids": allowed_sources,
+                    "payload_filter": eligible_payload,
+                    "filter_clauses": effective_filters,
+                    "default_active": True,
+                    "now": filter_now,
+                    "filter_is_standard_eligible": True,
+                }
+                if not apply_coverage:
+                    kw_sql["apply_coverage"] = False
+                return self.bm25.search(corpus.name, q_str, **kw_sql)
+            kw: dict[str, Any] = {"top_k": k_limit, "payload_filter": eligible_payload}
+            if allowed_sources is not None:
+                kw["source_ids"] = allowed_sources
+            if not apply_coverage and supports_raw_bm25:
+                kw["apply_coverage"] = False
+            return self.bm25.search(corpus.name, q_str, **kw)
+
+        def _run_bm25() -> list[tuple[str, float, dict]]:
+            with timer.measure("bm25"):
+                hits_local = _run_bm25_query(query, bm25_fetch_k)
+            hits_local = _filter_bm25_hits(hits_local)
+
+            # Lightweight morphological candidate rescue when exact tokens do not
+            # yield any full-coverage hit. Uses the store's public coverage_config()
+            # and leaves exact-match, filter, and coverage-disabled modes untouched.
+            cov_mode, cov_exp, cov_disabled = coverage_config()
+            if unique_q and not cov_disabled and cov_mode == "penalty":
+                has_full_exact = any(
+                    len(q_set & set(_chunk_words(cid, payload))) >= len(unique_q)
+                    for cid, _score, payload in hits_local[:12]
+                )
+                if not has_full_exact:
+                    variant_tokens = build_morph_variants(unique_q)
+                    morph_hits: list[tuple[str, float, dict]] = []
+                    if variant_tokens and supports_raw_bm25:
+                        with timer.measure("bm25"):
+                            morph_hits = _run_bm25_query(
+                                " ".join(variant_tokens),
+                                min(fetch_k, 30),
+                                apply_coverage=False,
+                            )
+                        morph_hits = _filter_bm25_hits(morph_hits)
+                    if morph_hits or hits_local:
+                        hits_local = merge_morph_hits(
+                            hits_local,
+                            morph_hits,
+                            unique_q,
+                            _chunk_words,
+                            penalty_exp=cov_exp,
+                        )
+            return hits_local[:fetch_k]
+
+        def _run_vector() -> list[StoredHit]:
             try:
                 # Use the failover-aware embed so a backend that died mid-session
                 # (primary Ollama down) re-resolves to the fallback instead of
@@ -3150,28 +3346,28 @@ class VecgrepService:
                     )
                 with timer.measure("vector"):
                     if qdrant_filter is not None:
-                        vector_hits = self.store.search(
+                        hits_local = self.store.search(
                             collection,
                             qv,
                             top_k=qdrant_fetch_k,
                             query_filter=qdrant_filter,
                         )
                     else:
-                        vector_hits = self.store.search(
+                        hits_local = self.store.search(
                             collection, qv, top_k=qdrant_fetch_k
                         )
                 # Drop sub-noise vector hits before they reach fusion (see
                 # COSINE_FLOOR_MARGIN). Gentle by default; keeps the real signal band.
                 floor = _cosine_floor(corpus.embed_model)
                 if floor > 0.0:
-                    vector_hits = [h for h in vector_hits if h.score >= floor]
-                vector_hits = [
-                    h for h in vector_hits if not is_expired(h.metadata or {})
+                    hits_local = [h for h in hits_local if h.score >= floor]
+                hits_local = [
+                    h for h in hits_local if not is_expired(h.metadata or {})
                 ]
                 if effective_filters:
-                    vector_hits = [
+                    hits_local = [
                         h
-                        for h in vector_hits
+                        for h in hits_local
                         if (
                             not user_filters
                             and "status" not in (h.metadata or {})
@@ -3182,7 +3378,7 @@ class VecgrepService:
                             default_active=True,
                         )
                     ]
-                vector_hits = vector_hits[:fetch_k]
+                return hits_local[:fetch_k]
             except (EmbedBackendError, SearchBackendError):
                 if mode != "hybrid":
                     raise
@@ -3191,57 +3387,33 @@ class VecgrepService:
                         corpus=corpus.name, code="vector_unavailable",
                         message="Vector search is unavailable; results use keyword search only.",
                     ))
+                return []
 
-        if mode in ("hybrid", "bm25"):
-            with timer.measure("bm25"):
-                if isinstance(self.bm25, BM25SqliteStore):
-                    bm25_hits = self.bm25.search(
-                        corpus.name,
-                        query,
-                        top_k=bm25_fetch_k,
-                        source_ids=allowed_sources,
-                        payload_filter=eligible_payload,
-                        filter_clauses=effective_filters,
-                        default_active=True,
-                        now=filter_now,
-                        filter_is_standard_eligible=True,
-                    )
-                elif allowed_sources is not None:
-                    bm25_hits = self.bm25.search(
-                        corpus.name,
-                        query,
-                        top_k=bm25_fetch_k,
-                        source_ids=allowed_sources,
-                        payload_filter=eligible_payload,
-                    )
-                else:
-                    bm25_hits = self.bm25.search(
-                        corpus.name, query, top_k=bm25_fetch_k, payload_filter=eligible_payload
-                    )
-            if effective_filters and not bm25_supports_payload_filter:
-                bm25_hits = [
-                    (cid, score, payload)
-                    for cid, score, payload in bm25_hits
-                    if (
-                        not user_filters
-                        and "status" not in (payload.get("metadata") or {})
-                    )
-                    or compiled_filter(payload)
-                ]
-            bm25_hits = bm25_hits[:fetch_k]
+        vector_hits: list[StoredHit] = []
+        bm25_hits: list[tuple[str, float, dict]] = []
+
+        if mode == "hybrid" and query_vectors is not None and not query_vectors.is_ready(corpus):
+            # Embedding is still in flight on the calling thread (`prefetch_distinct`);
+            # run BM25 immediately instead of parking this worker behind HTTP.
+            bm25_hits = _run_bm25()
+            vector_hits = _run_vector()
+        else:
+            if mode in ("hybrid", "vector"):
+                vector_hits = _run_vector()
+            if mode in ("hybrid", "bm25"):
+                bm25_hits = _run_bm25()
 
         half_life = corpus.decay_half_life_days
         weight = getattr(corpus, "rank_weight", 1.0) or 1.0
         now = time.time()
-        raw_query = getattr(timer, "raw_query", None) or query
-        symbol = symbol_query(raw_query)
+        symbols = extract_query_symbols(raw_query)
 
         if mode == "vector":
             scored_vec: list[tuple[float, int, StoredHit]] = []
             for rank, h in enumerate(vector_hits):
                 pl = _hit_payload(h)
                 decay = _recency_factor(pl.get("doc_timestamp"), half_life, now)
-                weighted = float(h.score) * decay * weight * definition_boost(symbol, pl)
+                weighted = float(h.score) * decay * weight * definition_boost(symbols, pl)
                 scored_vec.append((weighted, rank, h))
             scored_vec.sort(key=lambda item: item[0], reverse=True)
             out: list[SearchResult] = []
@@ -3258,19 +3430,21 @@ class VecgrepService:
         if mode == "bm25":
             out = []
             max_score = max((s for _, s, _ in bm25_hits), default=0.0)
-            scored_bm25: list[tuple[float, int, str, float, dict]] = []
+            scored_bm25: list[tuple[float, float, int, str, float, dict]] = []
             for rank, (cid, score, payload) in enumerate(bm25_hits):
                 decay = _recency_factor(payload.get("doc_timestamp"), half_life, now)
-                weighted = float(score) * decay * weight * definition_boost(symbol, payload)
-                scored_bm25.append((weighted, rank, cid, score, payload))
-            scored_bm25.sort(key=lambda item: item[0], reverse=True)
+                dboost = definition_boost(symbols, payload)
+                prox = _prox_for(cid, payload)
+                weighted = float(score) * decay * weight * dboost * prox
+                scored_bm25.append((weighted, dboost, rank, cid, score, payload))
+            scored_bm25.sort(key=lambda item: (item[0], item[1]), reverse=True)
             selected = scored_bm25[:top_k]
             missing = [
-                cid for _, _, cid, _, payload in selected
+                cid for _, _, _, cid, _, payload in selected
                 if "context_before" not in payload
             ]
             hydrated = self.store.get_many_by_id(collection, missing)
-            for weighted, rank, cid, score, payload in selected:
+            for weighted, _dboost, rank, cid, score, payload in selected:
                 if "context_before" not in payload:
                     payload = hydrated.get(cid) or payload
                 r = _bm25_to_result(corpus.name, cid, score, payload, ["bm25"], max_score=max_score)
@@ -3283,9 +3457,11 @@ class VecgrepService:
                 out.append(r)
             return out
 
-        # mode == "hybrid": Reciprocal Rank Fusion.
-        # RRF score = sum_over_retrievers(1 / (k + rank)). Identity is the
-        # chunk id, which both retrievers share thanks to deterministic IDs.
+        # mode == "hybrid": Score-aware Reciprocal Rank Fusion.
+        # Modulates vector RRF by calibrated cosine strength and BM25 RRF by
+        # lexical coverage & relative BM25 strength so weak single-term lexical
+        # hits do not override high-confidence semantic matches, while exact
+        # multi-term hits retain full lexical weight.
         rrf: dict[str, float] = {}
         sources: dict[str, list[str]] = {}
         payloads_by_id: dict[str, dict] = {}
@@ -3294,18 +3470,32 @@ class VecgrepService:
         bm25_score_by_id: dict[str, float] = {}
         bm25_rank_by_id: dict[str, int] = {}
 
+        cal_center, cal_slope = _calibration_for(corpus.embed_model)
         for rank, hit in enumerate(vector_hits):
             cid = _id_for(hit)
             if not cid:
                 continue
-            rrf[cid] = rrf.get(cid, 0.0) + 1.0 / (RRF_K + rank + 1)
+            p_vec = _cosine_to_pct(hit.score, center=cal_center, slope=cal_slope) / 100.0
+            vec_strength = RRF_VECTOR_FLOOR + (1.0 - RRF_VECTOR_FLOOR) * p_vec
+            rrf[cid] = rrf.get(cid, 0.0) + vec_strength / (RRF_K + rank + 1)
             sources.setdefault(cid, []).append("vector")
             payloads_by_id[cid] = _hit_payload(hit)
             vector_score_by_id[cid] = hit.score
             vector_rank_by_id[cid] = rank + 1
 
+        max_bm25 = max((score for _, score, _ in bm25_hits), default=0.0)
+        bm25_w = _bm25_fusion_weight(corpus)
         for rank, (cid, score, payload) in enumerate(bm25_hits):
-            rrf[cid] = rrf.get(cid, 0.0) + _bm25_fusion_weight(corpus) / (RRF_K + rank + 1)
+            dt = _chunk_words(cid, payload)
+            _, _, eff_cov = lexical_coverage(unique_q, dt, allow_morph=True)
+            if max_bm25 > 0.0:
+                bm25_rel = max(0.0, min(1.0, score / max_bm25))
+                bm25_quality = eff_cov * (
+                    RRF_BM25_REL_FLOOR + (1.0 - RRF_BM25_REL_FLOOR) * bm25_rel
+                )
+            else:
+                bm25_quality = RRF_BM25_REL_FLOOR * eff_cov
+            rrf[cid] = rrf.get(cid, 0.0) + (bm25_w * bm25_quality) / (RRF_K + rank + 1)
             sources.setdefault(cid, []).append("bm25")
             payloads_by_id.setdefault(cid, payload)
             bm25_score_by_id[cid] = score
@@ -3316,32 +3506,32 @@ class VecgrepService:
         # window can be rescued above a stale one and lexical closeness can't
         # float stale content to the top. No-op when the corpus has no
         # half-life or the chunk has no timestamp (factor 1.0).
-        half_life = corpus.decay_half_life_days
         # Cross-corpus rank weight rides the same multiplier: neutral (1.0)
         # within a single corpus, decisive when corpora compete in a merged
         # search (curated shelves above the transcript firehose).
-        weight = getattr(corpus, "rank_weight", 1.0) or 1.0
-        now = time.time()
         decay_by_id: dict[str, float] = {}
         decayed: dict[str, float] = {}
+        # Fold phrase proximity into pre-decay `rrf[cid]` before applying
+        # recency decay so `score == explain["rrf"] * explain["decay"]` holds.
         # A definition of the queried symbol outranks lines that only mention it.
-        symbol = symbol_query(raw_query)
-        for cid, raw in rrf.items():
-            ts = payloads_by_id.get(cid, {}).get("doc_timestamp")
+        for cid, raw in list(rrf.items()):
+            pl = payloads_by_id.get(cid, {})
+            pre_decay = raw * _prox_for(cid, pl)
+            rrf[cid] = pre_decay
+            ts = pl.get("doc_timestamp")
             factor = _recency_factor(ts, half_life, now)
             decay_by_id[cid] = factor
-            decayed[cid] = raw * factor * weight * definition_boost(symbol, payloads_by_id.get(cid, {}))
+            decayed[cid] = pre_decay * factor * weight * definition_boost(symbols, pl)
 
         fused = sorted(decayed.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
         missing = [
             cid for cid, _ in fused
             if "context_before" not in payloads_by_id[cid]
         ]
-        hydrated = self.store.get_many_by_id(collection, missing)
+        hydrated = self.store.get_many_by_id(collection, missing) if missing else {}
         # For BM25-only display: rescale per-query so the top BM25 hit reads
         # at BM25_DISPLAY_TOP (below 40%) and weaker BM25 hits taper toward
         # BM25_DISPLAY_FLOOR. The raw fused RRF score is unchanged for ranking.
-        max_bm25 = max(bm25_score_by_id.values()) if bm25_score_by_id else 0.0
 
         out = []
         for cid, fused_score in fused:
@@ -3370,7 +3560,7 @@ class VecgrepService:
             # caller both retrievers fired; it does not need to be smuggled
             # into the percentage.
             cos_pct = (
-                _cosine_to_pct(vector_score_by_id[cid], model=corpus.embed_model)
+                _cosine_to_pct(vector_score_by_id[cid], center=cal_center, slope=cal_slope)
                 if cid in vector_score_by_id
                 else None
             )
@@ -4863,9 +5053,13 @@ def _cosine_to_pct(
     /`slope` args override it (used by the web-UI tuning page). With neither,
     falls back to the module defaults.
     """
-    mc, ms = _calibration_for(model)
-    c = mc if center is None else center
-    s = ms if slope is None else slope
+    if center is None or slope is None:
+        mc, ms = _calibration_for(model)
+        c = mc if center is None else center
+        s = ms if slope is None else slope
+    else:
+        c = center
+        s = slope
     cos = max(-1.0, min(1.0, score))
     x = s * (cos - c)
     # Guard against overflow for extreme x.

@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 from array import array
+from collections import OrderedDict
 from pathlib import Path
 
 from ..config import DEFAULT_EMBED_CACHE_MAX_ROWS
@@ -111,8 +112,11 @@ def _decode(raw) -> list[float]:
 
 
 class EmbedCache:
+    _HOT_MAX_ENTRIES = 1024
+
     def __init__(self, db_path: Path, *, read_only: bool = False,
                  max_rows: int | None = None) -> None:
+        self._db_path = db_path
         self._read_only = read_only
         if read_only:
             # A repair needs the warm vectors, not cache bookkeeping. Opening
@@ -156,6 +160,37 @@ class EmbedCache:
         # here and reach sqlite on a timer instead of one COMMIT per lookup.
         self._pending_touch: dict[tuple[str, str], int] = {}
         self._last_flush = time.monotonic()
+        # Bounded in-memory hot LRU keyed strictly by (identity, sha256_hex).
+        # Never retains raw text; validated against SQLite (inode, data_version)
+        # so cross-process writes/clears/replacements invalidate immediately.
+        self._hot: OrderedDict[tuple[str, str], list[float]] = OrderedDict()
+        self._hot_gen: tuple[int, int] | None = self._current_db_gen_locked()
+
+    def _current_db_gen_locked(self) -> tuple[int, int] | None:
+        try:
+            st_ino = os.stat(self._db_path).st_ino
+            row = self._conn.execute("PRAGMA data_version").fetchone()
+            return (st_ino, int(row[0])) if row is not None else None
+        except (OSError, sqlite3.Error):
+            return None
+
+    def _validate_hot_locked(self) -> bool:
+        gen = self._current_db_gen_locked()
+        if gen is None:
+            self._hot.clear()
+            self._hot_gen = None
+            return False
+        if gen != self._hot_gen:
+            self._hot.clear()
+            self._hot_gen = gen
+        return True
+
+    def _hot_put_locked(self, identity: str, sha: str, vec: list[float]) -> None:
+        key = (identity, sha)
+        self._hot[key] = vec.copy()
+        self._hot.move_to_end(key)
+        while len(self._hot) > self._HOT_MAX_ENTRIES:
+            self._hot.popitem(last=False)
 
     def _migrate_last_used(self) -> None:
         """Add the LRU column to a cache created before it existed.
@@ -200,16 +235,35 @@ class EmbedCache:
         out: dict[str, list[float]] = {}
         # Chunk in groups of 500 to keep the SQL parameter count safe.
         with self._lock:
-            for i in range(0, len(shas), 500):
-                batch = shas[i : i + 500]
-                placeholders = ",".join("?" * len(batch))
-                cur = self._conn.execute(
-                    f"SELECT text_sha, vector FROM embed_cache "
-                    f"WHERE identity = ? AND text_sha IN ({placeholders})",
-                    [identity, *batch],
-                )
-                for sha, raw in cur.fetchall():
-                    out[sha] = _decode(raw)
+            hot_ok = self._validate_hot_locked()
+            missing: list[str]
+            if hot_ok and self._hot:
+                missing = []
+                for sha in shas:
+                    hk = (identity, sha)
+                    cached_vec = self._hot.get(hk)
+                    if cached_vec is not None:
+                        self._hot.move_to_end(hk)
+                        out[sha] = cached_vec.copy()
+                    else:
+                        missing.append(sha)
+            else:
+                missing = shas
+            if missing:
+                cache_in_hot = hot_ok and len(shas) <= 16
+                for i in range(0, len(missing), 500):
+                    batch = missing[i : i + 500]
+                    placeholders = ",".join("?" * len(batch))
+                    cur = self._conn.execute(
+                        f"SELECT text_sha, vector FROM embed_cache "
+                        f"WHERE identity = ? AND text_sha IN ({placeholders})",
+                        [identity, *batch],
+                    )
+                    for sha, raw in cur.fetchall():
+                        vec = _decode(raw)
+                        out[sha] = vec
+                        if cache_in_hot:
+                            self._hot_put_locked(identity, sha, vec)
             if out and not self._read_only:
                 # A read is what makes an entry worth keeping -- but recording
                 # that must not cost a disk write. Buffer in memory and let the
@@ -259,6 +313,8 @@ class EmbedCache:
     def close(self) -> None:
         """Flush deferred bookkeeping, then drop the connection."""
         with self._lock:
+            self._hot.clear()
+            self._hot_gen = None
             self._flush_touches_locked()
             try:
                 self._conn.close()
@@ -291,31 +347,32 @@ class EmbedCache:
         if self._read_only:
             return
         if hashes is not None and len(hashes) == len(texts):
-            valid = [
-                (t, h, v) for t, h, v in zip(texts, hashes, vectors)
+            valid_pairs = [
+                (h, v) for _t, h, v in zip(texts, hashes, vectors)
                 if v and any(v)
-            ]
-            if not valid:
-                return
-            now = self._now()
-            rows = [
-                (identity, h, _encode(v), now)
-                for _, h, v in valid
             ]
         else:
-            valid = [
-                (t, v) for t, v in zip(texts, vectors)
+            valid_pairs = [
+                (self._sha(t), v) for t, v in zip(texts, vectors)
                 if v and any(v)
             ]
-            if not valid:
-                return
-            now = self._now()
-            rows = [
-                (identity, self._sha(t), _encode(v), now)
-                for t, v in valid
-            ]
+        if not valid_pairs:
+            return
+        now = self._now()
+        rows = [
+            (identity, h, _encode(v), now)
+            for h, v in valid_pairs
+        ]
         with self._lock:
             try:
+                # Acquire the SQLite write lock BEFORE checking (inode, data_version)
+                # so no external commit can interleave between validation and our
+                # write. Same-connection commits never change PRAGMA data_version,
+                # so we intentionally do NOT re-read _hot_gen after commit(); any
+                # subsequent external commit will bump data_version and invalidate
+                # _hot on the very next read.
+                self._conn.execute("BEGIN IMMEDIATE")
+                hot_ok = self._validate_hot_locked()
                 self._conn.executemany(
                     "INSERT OR REPLACE INTO embed_cache "
                     "(identity, text_sha, vector, last_used) VALUES (?, ?, ?, ?)",
@@ -323,8 +380,16 @@ class EmbedCache:
                 )
                 if self._approx_rows is not None:
                     self._approx_rows += len(rows)
-                self._evict_over_cap_locked()
+                evicted = self._evict_over_cap_locked()
                 self._conn.commit()
+                if evicted > 0 or not hot_ok:
+                    self._hot.clear()
+                    self._hot_gen = None
+                else:
+                    cache_all = len(valid_pairs) <= 16
+                    for h, v in valid_pairs:
+                        if cache_all or (identity, h) in self._hot:
+                            self._hot_put_locked(identity, h, list(v))
             except sqlite3.OperationalError as exc:
                 # The cache is shared by the API server and every indexer. A
                 # long writer can outlive busy_timeout; the freshly computed
@@ -334,6 +399,8 @@ class EmbedCache:
                     self._conn.rollback()
                 except sqlite3.Error:
                     pass
+                self._hot.clear()
+                self._hot_gen = None
                 logger.warning("embed cache write skipped: %s", exc)
 
     def _evict_over_cap_locked(self) -> int:
@@ -454,6 +521,9 @@ class EmbedCache:
                 # Best effort: if a reader pins it, the size settles on the
                 # next restart instead.
                 self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            if converted or vacuum:
+                self._hot.clear()
+                self._hot_gen = None
         return {"converted": converted, "already_blob": already, "vacuumed": vacuum}
 
     def sweep(
@@ -524,6 +594,8 @@ class EmbedCache:
                             [ident, *part],
                         )
                     self._conn.commit()
+                self._hot.clear()
+                self._hot_gen = None
         return {k: v for k, v in out.items() if v or dry_run}
 
     def clear(self, identity: str | None = None) -> int:
@@ -539,6 +611,8 @@ class EmbedCache:
                 cur = self._conn.execute("DELETE FROM embed_cache")
                 self._approx_rows = 0
             self._conn.commit()
+            self._hot.clear()
+            self._hot_gen = None
             return cur.rowcount
 
 
