@@ -75,9 +75,10 @@ def load_alias_map_cached(path: Path | str) -> dict[str, list[str]]:
 
 
 def _form_in_query(form: str, query: str) -> bool:
-    """ASCII-word forms match on word boundaries; forms containing CJK (or
-    other non-word chars) match by containment."""
-    if re.fullmatch(r"[A-Za-z0-9_\-]+", form):
+    """ASCII-word forms — single- or multi-word (letters/digits/_/-/spaces with
+    at least one alphanumeric) — match case-insensitively on word boundaries;
+    forms containing CJK (or other non-ASCII) match by containment."""
+    if re.fullmatch(r"[A-Za-z0-9_\- ]+", form) and re.search(r"[A-Za-z0-9]", form):
         return re.search(rf"(?<![A-Za-z0-9]){re.escape(form)}(?![A-Za-z0-9])",
                          query, re.IGNORECASE) is not None
     return form in query
