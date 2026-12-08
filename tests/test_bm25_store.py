@@ -749,3 +749,20 @@ def test_rebuild_bm25_regenerates_sidecar_from_qdrant(svc, tmp_path) -> None:
     assert n == svc.store.count("vecgrep__docs")
     hits = svc.search("topic-2", "docs", mode="bm25", top_k=3)
     assert hits and hits[0].source_id.endswith("doc-2.md")
+
+
+def test_tokenize_ascii_fast_path_matches_general_reference() -> None:
+    from vecgrep.backend.store.bm25_store import _tokenize_general, tokenize
+
+    samples = [
+        "",
+        "plain lowercase prose with spaces",
+        "getUserName HTTPServer XMLHttpRequest2FA md5 v2Beta3 foo_bar_baz",
+        "ALLCAPS Titlecase aBcDeF 123abc456DEF",
+        "café — naïve “quoted” 🚀 emoji + accents",
+        "混合CJK中文分词和CamelCase2026与日本語テスト",
+        "Arabic-Indic digits ١٢٣ alongside ASCII 456",
+        "MixedCase1234TokenXYZ",
+    ]
+    for sample in samples:
+        assert tokenize(sample) == _tokenize_general(sample), f"mismatch on {sample!r}"

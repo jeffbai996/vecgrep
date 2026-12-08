@@ -829,3 +829,42 @@ def test_flush_is_safe_without_a_cache(tmp_path, monkeypatch):
     svc = VecgrepService(ephemeral=True)
     assert svc._embed_cache is None
     svc.flush_embed_cache()  # must not raise
+
+
+def test_embed_cache_two_touch_bulk_admission_and_cross_process_invalidation(tmp_path):
+    db_path = tmp_path / "embed_cache.db"
+    cache = EmbedCache(db_path, max_rows=50)
+    other = EmbedCache(db_path, max_rows=50)
+    try:
+        identity = "ollama:test"
+        cache.put_many(identity, ["hot_q"], [[1.0, 2.0, 3.0, 4.0]])
+        bulk_texts = [f"bulk_{i}" for i in range(25)]
+        bulk_vecs = [[float(i + 1), 0.5, 0.25, 0.125] for i in range(25)]
+        cache.put_many(identity, bulk_texts, bulk_vecs)
+
+        # First bulk read warms the hot query without displacing it, and only
+        # marks bulk keys as seen once.
+        hot_sha = EmbedCache._sha("hot_q")
+        bulk0_sha = EmbedCache._sha("bulk_0")
+        assert (identity, hot_sha) in cache._hot
+        res1 = cache.get_many(identity, bulk_texts)
+        assert len(res1) == 25
+        assert (identity, hot_sha) in cache._hot
+        assert (identity, bulk0_sha) not in cache._hot
+        assert (identity, bulk0_sha) in cache._recent_bulk
+
+        # Second read of the same bulk batch promotes keys into _hot.
+        res2 = cache.get_many(identity, bulk_texts)
+        assert len(res2) == 25
+        assert (identity, bulk0_sha) in cache._hot
+        assert (identity, bulk0_sha) not in cache._recent_bulk
+
+        # External connection write must invalidate _hot, _recent_bulk, and
+        # _approx_rows so stale vectors and stale row counts are never kept.
+        other.put_many(identity, ["bulk_0"], [[9.0, 8.0, 7.0, 6.0]])
+        refreshed = cache.get_many(identity, ["bulk_0"])
+        assert refreshed[bulk0_sha] == pytest.approx([9.0, 8.0, 7.0, 6.0])
+        assert cache._approx_rows is None
+    finally:
+        other.close()
+        cache.close()

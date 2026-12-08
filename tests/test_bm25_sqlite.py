@@ -606,3 +606,53 @@ def test_sqlite_meta_pushdown_handles_zero_expiry_and_numeric_channel(tmp_path):
 
     neg_hits = lite.search("c", "needle", 10, filter_clauses=["-channel:1576992289970987058"])
     assert {cid for cid, _s, _p in neg_hits} == {"exp0"}
+
+
+def test_sqlite_nested_bulk_savepoint_and_multi_batch_upsert_integrity(tmp_path):
+    lite = BM25SqliteStore(tmp_path / "db")
+    # Exceed the 128-row multi-row INSERT batch boundary and overwrite a subset.
+    ids = [f"c{i}" for i in range(160)]
+    texts = [f"alpha token_{i} CamelCase{i}" for i in range(160)]
+    payloads = [{"source_id": f"/s/{i % 5}"} for i in range(160)]
+    lite.upsert("c", ids, texts, payloads)
+    assert lite.count("c") == 160
+
+    lite.upsert(
+        "c",
+        ["c0", "c10", "c160"],
+        ["replaced zero", "replaced ten", "brand new"],
+        [{"source_id": "/s/0"}, {"source_id": "/s/0"}, {"source_id": "/s/9"}],
+    )
+    assert lite.count("c") == 161
+    hits = lite.search("c", "replaced zero", 5)
+    assert hits and hits[0][0] == "c0"
+    assert "c0" not in {cid for cid, _s, _p in lite.search("c", "token_0", 5)}
+
+    # Nested bulk savepoint rollback preserves the outer transaction, and
+    # update_payloads inside bulk does not commit early.
+    with lite.bulk("c"):
+        lite.upsert("c", ["outer_ok"], ["outer survived"], [{"source_id": "/outer"}])
+        with pytest.raises(RuntimeError, match="abort nested"), lite.bulk("c"):
+            lite.upsert("c", ["inner_bad"], ["inner reverted"], [{"source_id": "/inner"}])
+            raise RuntimeError("abort nested")
+        assert lite.get_by_id("c", "inner_bad") is None
+        assert lite.get_by_id("c", "outer_ok") is not None
+
+    assert lite.get_by_id("c", "outer_ok") is not None
+    assert lite.get_by_id("c", "inner_bad") is None
+
+    # Aborting outer bulk rolls back update_payloads done inside it.
+    with pytest.raises(RuntimeError, match="abort outer"), lite.bulk("c"):
+        changed = lite.update_payloads(
+            "c",
+            lambda pl: (pl.update({"tag": "mutated"}) or True)
+            if pl.get("source_id") == "/outer"
+            else False,
+        )
+        assert changed == 1
+        raise RuntimeError("abort outer")
+    assert (lite.get_by_id("c", "outer_ok") or {}).get("tag") is None
+
+    # FTS5 external-content integrity must remain intact after batch deletes/inserts.
+    conn = lite._conn("c")
+    conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('integrity-check')")

@@ -27,6 +27,7 @@ import sqlite3
 import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from itertools import chain, islice
 from pathlib import Path
 from typing import Any
 
@@ -630,10 +631,23 @@ class BM25SqliteStore:
     def bulk(self, corpus: str):
         """Commit a multi-source update once, or roll it back as a unit."""
         with self._corpus_lock(corpus):
-            if corpus in self._bulk:
-                yield
-                return
             conn = self._conn(corpus)
+            if corpus in self._bulk:
+                # A caller can catch a failed nested write and continue the
+                # outer transaction. Discard all three tables' partial changes.
+                conn.execute("SAVEPOINT bm25_batch")
+                try:
+                    yield
+                except BaseException:
+                    try:
+                        conn.execute("ROLLBACK TO bm25_batch")
+                        conn.execute("RELEASE bm25_batch")
+                    except sqlite3.Error:
+                        pass
+                    self._counts.pop(corpus, None)
+                    raise
+                conn.execute("RELEASE bm25_batch")
+                return
             self._bulk.add(corpus)
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -641,7 +655,7 @@ class BM25SqliteStore:
                 conn.commit()
                 self._counts.pop(corpus, None)
                 self._checkpoint(corpus, conn)
-            except Exception:
+            except BaseException:
                 conn.rollback()
                 self._counts.pop(corpus, None)
                 raise
@@ -768,9 +782,10 @@ class BM25SqliteStore:
                     "has_expiry = ?, meta_json = ? WHERE pos = ?",
                     meta_changed,
                 )
-                conn.commit()
+                if corpus not in self._bulk:
+                    conn.commit()
+                    self._checkpoint(corpus, conn)
                 self._counts.pop(corpus, None)
-                self._checkpoint(corpus, conn)
             return len(changed)
 
     def source_counts(self, corpus: str) -> dict[str, int]:
@@ -787,42 +802,57 @@ class BM25SqliteStore:
         row = conn.execute("SELECT COALESCE(MAX(pos), -1) + 1 FROM chunks").fetchone()
         return int(row[0])
 
-    def _insert(self, conn: sqlite3.Connection, pos: int, cid: str,
-                source_id: str, tokens: str, payload: dict) -> None:
-        clean_payload = _without_source_text(payload)
-        doc_ts, is_active, has_expiry, meta_json = _extract_meta_fields(clean_payload)
-        conn.execute(
-            "INSERT INTO chunks(pos, cid, source_id, tokens, payload) VALUES (?,?,?,?,?)",
-            (pos, cid, source_id, tokens, json.dumps(clean_payload)),
-        )
-        conn.execute(
-            "INSERT INTO chunks_meta(pos, source_id, doc_timestamp, is_active, has_expiry, meta_json) "
-            "VALUES (?,?,?,?,?,?)",
-            (pos, source_id, doc_ts, is_active, has_expiry, meta_json),
-        )
-        # External-content FTS5 is not written by the table itself; each row is
-        # mirrored explicitly so the two stay in lockstep.
-        conn.execute("INSERT INTO chunks_fts(rowid, tokens) VALUES (?, ?)", (pos, tokens))
+    @staticmethod
+    def _insert_records(
+        conn: sqlite3.Connection, records: Iterable[tuple[int, str, str, dict]]
+    ) -> int:
+        """Write matching chunks, metadata and FTS postings in bounded batches."""
+        iterator = iter(records)
+        written = 0
+        # Six parameters per metadata row keeps each statement below SQLite's
+        # historical 999-variable limit, including on older databases.
+        while batch := list(islice(iterator, 128)):
+            chunk_rows = []
+            meta_rows = []
+            fts_rows = []
+            for pos, cid, text, payload in batch:
+                clean = _without_source_text(payload)
+                sid = clean.get("source_id", "") or ""
+                tokens = " ".join(tokenize(text))
+                chunk_rows.append((pos, cid, sid, tokens, json.dumps(clean)))
+                meta_rows.append((pos, sid, *_extract_meta_fields(clean)))
+                fts_rows.append((pos, tokens))
+            for insert, placeholders, rows in (
+                ("INSERT INTO chunks(pos, cid, source_id, tokens, payload)",
+                 "(?,?,?,?,?)", chunk_rows),
+                ("INSERT INTO chunks_meta(pos, source_id, doc_timestamp, is_active, has_expiry, meta_json)",
+                 "(?,?,?,?,?,?)", meta_rows),
+                ("INSERT INTO chunks_fts(rowid, tokens)", "(?,?)", fts_rows),
+            ):
+                values = ",".join([placeholders] * len(rows))
+                conn.execute(f"{insert} VALUES {values}", tuple(chain.from_iterable(rows)))
+            written += len(batch)
+        return written
 
     def upsert(self, corpus: str, ids: list[str], texts: list[str],
                payloads: list[dict]) -> None:
         if not ids:
             return
-        with self._corpus_lock(corpus):
+        with self.bulk(corpus):
             conn = self._conn(corpus)
             pos = self._next_pos(conn)
 
             # Batch lookup of any existing positions for incoming cids.
-            old_by_cid: dict[str, list[int]] = {}
+            old_by_cid: dict[str, int] = {}
             unique_ids = list(dict.fromkeys(ids))
             for i in range(0, len(unique_ids), 500):
                 batch = unique_ids[i : i + 500]
                 placeholders = ",".join("?" for _ in batch)
                 for cid_val, old_pos in conn.execute(
-                    f"SELECT cid, pos FROM chunks WHERE cid IN ({placeholders}) ORDER BY pos",
+                    f"SELECT cid, MIN(pos) FROM chunks WHERE cid IN ({placeholders}) GROUP BY cid",
                     batch,
                 ):
-                    old_by_cid.setdefault(cid_val, []).append(int(old_pos))
+                    old_by_cid[cid_val] = int(old_pos)
 
             # If the same cid appears multiple times in one upsert call, keep the
             # last occurrence (matching sequential overwrite semantics).
@@ -830,120 +860,51 @@ class BM25SqliteStore:
                 deduped: dict[str, tuple[str, dict]] = {}
                 for cid, text, payload in zip(ids, texts, payloads):
                     deduped[cid] = (text, payload)
-                items = [(cid, txt, pl) for cid, (txt, pl) in deduped.items()]
+                items: Iterable[tuple[str, str, dict]] = [
+                    (cid, txt, pl) for cid, (txt, pl) in deduped.items()
+                ]
             else:
-                items = list(zip(ids, texts, payloads))
+                items = zip(ids, texts, payloads)
 
-            if old_by_cid:
-                del_pos = [(p,) for positions in old_by_cid.values() for p in positions]
-                conn.executemany("DELETE FROM chunks_fts WHERE rowid = ?", del_pos)
-                conn.executemany("DELETE FROM chunks_meta WHERE pos = ?", del_pos)
-                old_cids = list(old_by_cid)
-                for i in range(0, len(old_cids), 500):
-                    batch = old_cids[i : i + 500]
-                    placeholders = ",".join("?" for _ in batch)
-                    conn.execute(
-                        f"DELETE FROM chunks WHERE cid IN ({placeholders})",
-                        batch,
-                    )
+            old_cids = list(old_by_cid)
+            for i in range(0, len(old_cids), 500):
+                batch = old_cids[i : i + 500]
+                placeholders = ",".join("?" for _ in batch)
+                matches = f"FROM chunks WHERE cid IN ({placeholders})"
+                # External-content FTS5 needs the original tokens to remove a
+                # posting. Read them before deleting the corresponding chunks.
+                conn.execute(
+                    "INSERT INTO chunks_fts(chunks_fts, rowid, tokens) "
+                    f"SELECT 'delete', pos, tokens {matches}",
+                    batch,
+                )
+                conn.execute(f"DELETE FROM chunks_meta WHERE pos IN (SELECT pos {matches})", batch)
+                conn.execute(f"DELETE {matches}", batch)
 
-            chunk_rows: list[tuple[int, str, str, str, str]] = []
-            meta_rows: list[tuple[int, str, float | None, int, int, str]] = []
-            fts_rows: list[tuple[int, str]] = []
-            for cid, text, payload in items:
-                old_positions = old_by_cid.get(cid)
-                if old_positions:
-                    target = old_positions[0]
-                else:
-                    target = pos
-                    pos += 1
-                clean_payload = _without_source_text(payload)
-                sid = payload.get("source_id", "") or ""
-                doc_ts, is_active, has_expiry, meta_json = _extract_meta_fields(clean_payload)
-                toks = " ".join(tokenize(text))
-                chunk_rows.append((target, cid, sid, toks, json.dumps(clean_payload)))
-                meta_rows.append((target, sid, doc_ts, is_active, has_expiry, meta_json))
-                fts_rows.append((target, toks))
+            def positioned_records() -> Iterator[tuple[int, str, str, dict]]:
+                next_pos = pos
+                for cid, text, payload in items:
+                    target = old_by_cid.get(cid)
+                    if target is None:
+                        target = next_pos
+                        next_pos += 1
+                    yield target, cid, text, payload
 
-            conn.executemany(
-                "INSERT INTO chunks(pos, cid, source_id, tokens, payload) VALUES (?,?,?,?,?)",
-                chunk_rows,
-            )
-            conn.executemany(
-                "INSERT INTO chunks_meta(pos, source_id, doc_timestamp, is_active, has_expiry, meta_json) "
-                "VALUES (?,?,?,?,?,?)",
-                meta_rows,
-            )
-            conn.executemany(
-                "INSERT INTO chunks_fts(rowid, tokens) VALUES (?, ?)",
-                fts_rows,
-            )
-            if corpus not in self._bulk:
-                conn.commit()
-                self._checkpoint(corpus, conn)
+            self._insert_records(conn, positioned_records())
             self._counts.pop(corpus, None)
 
     def replace(self, corpus: str, records: Iterable[tuple[str, str, dict]]) -> int:
         """Atomically replace a corpus. Readers see the old contents or the
         whole new one, never a half-written index."""
-        with self._corpus_lock(corpus):
+        with self.bulk(corpus):
             conn = self._conn(corpus)
-            n = 0
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('delete-all')")
-                conn.execute("DELETE FROM chunks")
-                conn.execute("DELETE FROM chunks_meta")
-                chunk_rows: list[tuple[int, str, str, str, str]] = []
-                meta_rows: list[tuple[int, str, float | None, int, int, str]] = []
-                fts_rows: list[tuple[int, str]] = []
-                for cid, text, payload in records:
-                    clean_payload = _without_source_text(payload)
-                    sid = payload.get("source_id", "") or ""
-                    doc_ts, is_active, has_expiry, meta_json = _extract_meta_fields(clean_payload)
-                    toks = " ".join(tokenize(text))
-                    chunk_rows.append((n, cid, sid, toks, json.dumps(clean_payload)))
-                    meta_rows.append((n, sid, doc_ts, is_active, has_expiry, meta_json))
-                    fts_rows.append((n, toks))
-                    n += 1
-                    if len(chunk_rows) >= 512:
-                        conn.executemany(
-                            "INSERT INTO chunks(pos, cid, source_id, tokens, payload) VALUES (?,?,?,?,?)",
-                            chunk_rows,
-                        )
-                        conn.executemany(
-                            "INSERT INTO chunks_meta(pos, source_id, doc_timestamp, is_active, has_expiry, meta_json) "
-                            "VALUES (?,?,?,?,?,?)",
-                            meta_rows,
-                        )
-                        conn.executemany(
-                            "INSERT INTO chunks_fts(rowid, tokens) VALUES (?, ?)",
-                            fts_rows,
-                        )
-                        chunk_rows.clear()
-                        meta_rows.clear()
-                        fts_rows.clear()
-                if chunk_rows:
-                    conn.executemany(
-                        "INSERT INTO chunks(pos, cid, source_id, tokens, payload) VALUES (?,?,?,?,?)",
-                        chunk_rows,
-                    )
-                    conn.executemany(
-                        "INSERT INTO chunks_meta(pos, source_id, doc_timestamp, is_active, has_expiry, meta_json) "
-                        "VALUES (?,?,?,?,?,?)",
-                        meta_rows,
-                    )
-                    conn.executemany(
-                        "INSERT INTO chunks_fts(rowid, tokens) VALUES (?, ?)",
-                        fts_rows,
-                    )
-                conn.commit()
-                self._counts.pop(corpus, None)
-                self._checkpoint(corpus, conn)
-            except Exception:
-                conn.rollback()
-                self._counts.pop(corpus, None)
-                raise
+            conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('delete-all')")
+            conn.execute("DELETE FROM chunks")
+            conn.execute("DELETE FROM chunks_meta")
+            n = self._insert_records(
+                conn, ((pos, cid, text, pl) for pos, (cid, text, pl) in enumerate(records))
+            )
+            self._counts.pop(corpus, None)
             return n
 
     def delete_by_source(self, corpus: str, source_id: str) -> None:

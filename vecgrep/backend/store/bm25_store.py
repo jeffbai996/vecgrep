@@ -70,19 +70,77 @@ BM25_COVERAGE_MODE_DEFAULT = "penalty"
 BM25_COVERAGE_PENALTY_EXPONENT = 2.0
 
 
+# ASCII fast path for tokenize(). Over ASCII the token rules reduce to four
+# character classes: lowercase, uppercase, digit, separator. One translate()
+# into that alphabet exposes every place the general loop cuts INSIDE an
+# alphanumeric run as a two- or three-character pattern:
+#   "aA"  lower->upper hump        getUser   -> get|User
+#   "AAa" acronym before a word    HTTPServer -> HTTP|Server
+#   "a0" "A0" "0a" "0A"  letter/digit edges   md5 -> md|5
+# Cutting there, folding A-Z to a-z and every separator to a space, and
+# splitting on whitespace yields the exact same tokens as the general loop.
+_ASCII_CLASSES = str.maketrans({
+    chr(i): (
+        "a" if "a" <= chr(i) <= "z"
+        else "A" if "A" <= chr(i) <= "Z"
+        else "0" if "0" <= chr(i) <= "9"
+        else " "
+    )
+    for i in range(128)
+})
+_ASCII_FOLD = str.maketrans({
+    chr(i): (
+        chr(i).lower() if chr(i).isascii() and chr(i).isalnum() else " "
+    )
+    for i in range(128)
+})
+# Every pattern cuts after its first character.
+_ASCII_CUT_PATTERNS = ("aA", "AAa", "a0", "A0", "0a", "0A")
+# The only non-ASCII characters `_TOKEN` can put in a token are CJK and
+# Unicode decimal digits; `[^\D0-9]` is `\d` minus ASCII 0-9. Any other
+# non-ASCII character (accents, curly quotes, dashes, emoji) is a separator,
+# matching the "?" that encode("ascii", "replace") swaps in.
+_CJK_CHAR = re.compile(rf"[{_CJK}]")
+_NON_ASCII_DIGIT = re.compile(r"[^\D0-9]")
+
+
 def tokenize(text: str) -> list[str]:
+    if not text.isascii():
+        if _CJK_CHAR.search(text) or _NON_ASCII_DIGIT.search(text):
+            return _tokenize_general(text)
+        text = text.encode("ascii", "replace").decode("ascii")
+    classes = text.translate(_ASCII_CLASSES)
+    cuts: list[int] = []
+    for pattern in _ASCII_CUT_PATTERNS:
+        at = classes.find(pattern)
+        while at != -1:
+            cuts.append(at + 1)
+            at = classes.find(pattern, at + 1)
+    if cuts:
+        cuts.sort()
+        text = " ".join([text[i:j] for i, j in zip([0, *cuts], [*cuts, None])])
+    return text.translate(_ASCII_FOLD).split()
+
+
+def _tokenize_general(text: str) -> list[str]:
+    """Reference tokenizer; handles CJK bigrams and Unicode digit runs."""
     out: list[str] = []
     append = out.append
     extend = out.extend
     camel_split = _CAMEL_SPLIT.split
     for chunk in _TOKEN.findall(text):
+        # The commonest run goes first. CJK and digit runs are uncased, so
+        # islower() is False for them and they still reach their branches.
+        if chunk.islower():
+            append(chunk)
+            continue
         if chunk[0] >= "\u3040" and not chunk[0].isdigit():
             if len(chunk) == 1:
                 append(chunk)
             else:
                 extend(chunk[i:i + 2] for i in range(len(chunk) - 1))
             continue
-        if chunk.islower() or chunk.isdigit():
+        if chunk.isdigit():
             append(chunk)
             continue
         if chunk.isupper() or (len(chunk) > 1 and chunk[1:].islower()):
