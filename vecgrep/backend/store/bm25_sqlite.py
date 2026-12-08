@@ -54,6 +54,10 @@ WAL_JOURNAL_SIZE_LIMIT_BYTES = max(
     0,
     int(os.environ.get("VECGREP_BM25_WAL_LIMIT_MB", "64")) * 1024 * 1024,
 )
+BM25_MMAP_SIZE_BYTES = max(
+    0,
+    int(os.environ.get("VECGREP_BM25_MMAP_MB", "256")) * 1024 * 1024,
+)
 
 # FTS5 ranks with bm25(), which returns a NEGATIVE number where more negative
 # is a better match. Every caller here expects "higher is better", the same
@@ -484,6 +488,8 @@ class BM25SqliteStore:
                 c.execute("PRAGMA synchronous=NORMAL")
                 c.execute(f"PRAGMA wal_autocheckpoint={WAL_AUTOCHECKPOINT_PAGES}")
                 c.execute(f"PRAGMA journal_size_limit={WAL_JOURNAL_SIZE_LIMIT_BYTES}")
+                if BM25_MMAP_SIZE_BYTES > 0:
+                    c.execute(f"PRAGMA mmap_size={BM25_MMAP_SIZE_BYTES}")
             c.execute("PRAGMA busy_timeout=10000")
             # Keep SQLite's own page cache small. The point of this backend is
             # that the index does NOT live in the process; a large cache here

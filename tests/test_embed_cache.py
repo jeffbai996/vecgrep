@@ -868,3 +868,16 @@ def test_embed_cache_two_touch_bulk_admission_and_cross_process_invalidation(tmp
     finally:
         other.close()
         cache.close()
+
+
+def test_embed_cache_enables_mmap_and_cache_size(tmp_path):
+    db_path = tmp_path / "embed_cache.db"
+    rw = EmbedCache(db_path)
+    ro = EmbedCache(db_path, read_only=True)
+    try:
+        for conn in (rw._conn, ro._conn):
+            assert int(conn.execute("PRAGMA mmap_size").fetchone()[0]) >= 64 * 1024 * 1024
+            assert int(conn.execute("PRAGMA cache_size").fetchone()[0]) <= -16000
+    finally:
+        ro.close()
+        rw.close()

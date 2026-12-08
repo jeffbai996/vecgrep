@@ -45,6 +45,14 @@ _CAP_WARN_FRACTION = 0.9
 # Buffering bounds the loss from an unclean exit to this interval's reads, which
 # costs nothing worse than a slightly stale victim choice.
 _TOUCH_FLUSH_SECONDS = float(os.environ.get("VECGREP_EMBED_CACHE_TOUCH_FLUSH_SECONDS", "300"))
+EMBED_CACHE_MMAP_SIZE_BYTES = max(
+    0,
+    int(os.environ.get("VECGREP_EMBED_CACHE_MMAP_MB", "512")) * 1024 * 1024,
+)
+EMBED_CACHE_SIZE_KB = max(
+    2000,
+    int(os.environ.get("VECGREP_EMBED_CACHE_SIZE_KB", "32768")),
+)
 
 
 _SCHEMA = """
@@ -138,6 +146,10 @@ class EmbedCache:
                 check_same_thread=False,
             )
             self._conn.execute("PRAGMA busy_timeout=10000")
+            self._conn.execute("PRAGMA temp_store=MEMORY")
+            self._conn.execute(f"PRAGMA cache_size=-{EMBED_CACHE_SIZE_KB}")
+            if EMBED_CACHE_MMAP_SIZE_BYTES > 0:
+                self._conn.execute(f"PRAGMA mmap_size={EMBED_CACHE_MMAP_SIZE_BYTES}")
         else:
             db_path.parent.mkdir(parents=True, exist_ok=True)
             # check_same_thread=False because the FastAPI server may serve
@@ -155,7 +167,9 @@ class EmbedCache:
             self._conn.execute("PRAGMA busy_timeout=10000")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA temp_store=MEMORY")
-            self._conn.execute("PRAGMA cache_size=-4000")
+            self._conn.execute(f"PRAGMA cache_size=-{EMBED_CACHE_SIZE_KB}")
+            if EMBED_CACHE_MMAP_SIZE_BYTES > 0:
+                self._conn.execute(f"PRAGMA mmap_size={EMBED_CACHE_MMAP_SIZE_BYTES}")
             self._conn.executescript(_SCHEMA)
             self._migrate_last_used()
             self._conn.execute(_LRU_INDEX)

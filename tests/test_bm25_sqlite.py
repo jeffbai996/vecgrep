@@ -656,3 +656,13 @@ def test_sqlite_nested_bulk_savepoint_and_multi_batch_upsert_integrity(tmp_path)
     # FTS5 external-content integrity must remain intact after batch deletes/inserts.
     conn = lite._conn("c")
     conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('integrity-check')")
+
+
+def test_bm25_sqlite_enables_mmap_on_disk(tmp_path):
+    lite = BM25SqliteStore(tmp_path)
+    try:
+        conn = lite._conn("c")
+        mmap_size = int(conn.execute("PRAGMA mmap_size").fetchone()[0])
+        assert mmap_size >= 64 * 1024 * 1024
+    finally:
+        lite.close_all()
