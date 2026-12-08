@@ -291,6 +291,81 @@ def test_incomplete_batch_cannot_assign_a_default_score_to_a_candidate():
     with pytest.raises(rr.RerankerError, match="incomplete score batch"):
         rr._predict_length_grouped(IncompleteModel(), "q", ["short", "x" * 26000], batch_size=8)
 
+
+def test_construct_model_requests_sdpa_on_cuda_and_falls_back(monkeypatch):
+    seen_kwargs: list[dict] = []
+
+    class _FallbackCrossEncoder:
+        def __init__(self, _name, **kwargs):
+            seen_kwargs.append(dict(kwargs))
+            if kwargs.get("model_kwargs", {}).get("attn_implementation") == "sdpa":
+                raise ValueError("sdpa unsupported")
+
+    _construct_with(monkeypatch, _FallbackCrossEncoder, cuda=True)
+    assert len(seen_kwargs) == 2
+    assert seen_kwargs[0]["model_kwargs"]["attn_implementation"] == "sdpa"
+    assert seen_kwargs[1]["model_kwargs"] == {"torch_dtype": "float16"}
+
+
+def test_predict_direct_hf_groups_by_token_length_and_preserves_order_and_activation():
+    import types
+    torch = pytest.importorskip("torch")
+
+    class _ToyHF(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def forward(self, input_ids, attention_mask):
+            self.calls += 1
+            # Deterministic logit = real token count minus 10.
+            counts = attention_mask.sum(dim=1, keepdim=True).float() - 10.0
+            return types.SimpleNamespace(logits=counts)
+
+    class _ToyTok:
+        pad_token_id = 0
+
+        def __call__(self, queries, texts, **_kw):
+            return {"input_ids": [[1] * (len(q) + len(t)) for q, t in zip(queries, texts)]}
+
+    hf = _ToyHF()
+    wrapper = types.SimpleNamespace(
+        tokenizer=_ToyTok(),
+        model=hf,
+        device="cpu",
+        max_seq_length=512,
+        activation_fn=torch.sigmoid,
+    )
+    texts = ["aa", "b" * 30, "ccc", "d" * 28]
+    scores = rr._predict_length_grouped(wrapper, "q", texts, batch_size=2)
+    assert len(scores) == 4
+    expected = [torch.sigmoid(torch.tensor(float(1 + len(t) - 10))).item() for t in texts]
+    assert all(abs(a - b) < 1e-5 for a, b in zip(scores, expected))
+    assert hf.calls == 2  # grouped into long [31, 29] and short [4, 3]
+
+
+def test_release_cuda_cache_skips_below_budget_and_releases_above(monkeypatch):
+    import sys
+    import types
+
+    emptied = []
+    reserved = {"bytes": 100 * 1024 * 1024}
+    fake_torch: Any = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        memory_reserved=lambda: reserved["bytes"],
+        empty_cache=lambda: emptied.append(True),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(rr, "RERANK_EMPTY_CACHE_MB", 1024)
+
+    rr._release_cuda_cache()
+    assert emptied == []
+
+    reserved["bytes"] = 2048 * 1024 * 1024
+    rr._release_cuda_cache()
+    assert emptied == [True]
+
 # ── test_rerank_memory_bounds ──
 
 class _FakeModel:
@@ -732,7 +807,12 @@ def test_cross_encoder_loads_in_float16_when_cuda_is_available(monkeypatch):
     assert isinstance(model, _FakeCrossEncoder)
     assert captured == {
         "name": "reranker",
-        "kwargs": {"model_kwargs": {"torch_dtype": float16}},
+        "kwargs": {
+            "model_kwargs": {
+                "torch_dtype": float16,
+                "attn_implementation": "sdpa",
+            }
+        },
     }
 
 

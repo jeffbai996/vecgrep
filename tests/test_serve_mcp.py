@@ -294,3 +294,27 @@ def test_batch_read_returns_per_call_error_for_missing_or_invalid_arguments(monk
     assert "error" not in payload["results"][0]["result"]
     assert "error" in payload["results"][1]["result"]
     assert "error" in payload["results"][2]["result"]
+
+
+def test_batch_read_runs_independent_calls_concurrently_preserving_order(monkeypatch) -> None:
+    import threading
+    import time
+
+    barrier = threading.Barrier(3, timeout=2.0)
+
+    def _fake_dispatch(tool_name: str, raw_args: dict) -> str:
+        barrier.wait()
+        return json.dumps({"tool": tool_name, "seq": raw_args.get("seq")})
+
+    monkeypatch.setattr(mcp_server, "_dispatch_read_tool", _fake_dispatch)
+
+    t0 = time.monotonic()
+    raw = mcp_server._run_batch_read([
+        {"tool": "list_aliases", "arguments": {"seq": 0}},
+        {"tool": "list_corpora", "arguments": {"seq": 1}},
+        {"tool": "stats", "arguments": {"seq": 2}},
+    ])
+    elapsed = time.monotonic() - t0
+    payload = json.loads(raw)
+    assert elapsed < 1.5
+    assert [r["result"]["seq"] for r in payload["results"]] == [0, 1, 2]

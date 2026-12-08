@@ -806,8 +806,7 @@ def _run_batch_read(calls: list[dict[str, Any]] | Any) -> str:
         raw_args = item.get("arguments")
         if raw_args is not None and not isinstance(raw_args, dict):
             return json.dumps({"error": f"calls[{idx}].arguments must be an object."})
-    results: list[dict[str, Any]] = []
-    for item in calls:
+    def _run_one(item: dict[str, Any]) -> dict[str, Any]:
         tool_name = item["tool"]
         raw_args = dict(item.get("arguments") or {})
         try:
@@ -815,13 +814,20 @@ def _run_batch_read(calls: list[dict[str, Any]] | Any) -> str:
         except (KeyError, TypeError, ValueError, LockTimeout, CorpusError) as exc:
             # One malformed sub-call must not abort the batch: record the error
             # for this entry and let the sibling calls still return results.
-            results.append({"tool": tool_name, "result": {"error": str(exc)}})
-            continue
+            return {"tool": tool_name, "result": {"error": str(exc)}}
         try:
             parsed: Any = json.loads(raw_text)
         except Exception:  # noqa: BLE001
             parsed = raw_text
-        results.append({"tool": tool_name, "result": parsed})
+        return {"tool": tool_name, "result": parsed}
+
+    if len(calls) == 1:
+        results = [_run_one(calls[0])]
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(4, len(calls)), thread_name_prefix="vecgrep-batch") as pool:
+            results = list(pool.map(_run_one, calls))
     return json.dumps({"results": results}, indent=2, ensure_ascii=False)
 
 
