@@ -15,6 +15,29 @@ def _index(svc, path: Path, corpus: str = "library") -> None:
     svc.index(str(path), corpus)
 
 
+def test_paged_leaf_results_preserve_ties_and_isolate_facets() -> None:
+    from vecgrep.backend.explorer import build_catalog, list_catalog
+
+    rows = [
+        {"source_id": f"/app/components/item-{i:02}.py", "doc_timestamp": 500,
+         "metadata": {"tags": ["tag"]}}
+        for i in reversed(range(20))
+    ]
+    rows.append({"source_id": "/app/other/note.txt", "doc_timestamp": None})
+    catalog = build_catalog(rows)
+    path = list(catalog.entries[0].parent_path)
+
+    def page():
+        return list_catalog(catalog, corpus="files", path=path, query="item-", sort="newest", offset=8, limit=3)
+
+    result = page()
+    assert [d["name"] for d in result["documents"]] == ["item-08.py", "item-09.py", "item-10.py"]
+    assert result["total_documents"] == 20
+    assert result["has_more"]
+    result["facets"]["tags"].clear()
+    assert page()["facets"]["tags"] == {"tag": 20}
+
+
 def test_source_catalog_store_survives_a_process_restart(tmp_path) -> None:
     path = tmp_path / "explorer.db"
     generation = (123.5, 1, 2)
