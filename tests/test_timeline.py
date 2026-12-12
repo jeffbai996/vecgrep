@@ -20,6 +20,25 @@ TRANSCRIPT = """**alice** · 08:02
 
 # ── event parsing ────────────────────────────────────────────────────────────
 
+def test_shared_source_preserves_slice_edges_and_event_isolation() -> None:
+    from types import SimpleNamespace
+
+    from vecgrep.backend.timeline import build_timeline
+
+    anchors = [
+        SimpleNamespace(source_id=str(i), corpus="chat", chunk_start=i, chunk_end=len(TRANSCRIPT) - i,
+                        doc_timestamp=i, score=1.0)
+        for i in range(3)
+    ]
+    groups = build_timeline(anchors, lambda _: {"source_text": TRANSCRIPT}, padding=0)
+    assert len(groups) == len(anchors)
+    for group, anchor in zip(groups, anchors, strict=True):
+        window = TRANSCRIPT[anchor.chunk_start:anchor.chunk_end]
+        assert group["events"] == [vars(e) for e in parse_events(window)]
+    groups[0]["events"][1]["speaker"] = "edited"
+    assert groups[1]["events"][0]["speaker"] == "ops-bot [bot]"
+
+
 def test_parse_events_extracts_speakers_times_bodies() -> None:
     events = parse_events(TRANSCRIPT)
     assert len(events) == 4

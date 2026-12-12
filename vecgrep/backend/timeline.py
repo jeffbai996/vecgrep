@@ -21,14 +21,16 @@ come out time-sorted without any re-sorting heuristics.
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 # Archiver speaker header: **name** · HH:MM  (name may contain spaces,
-# CJK, or a "[bot]" suffix — anything but '*' and newline).
+# CJK, or a "[bot]" suffix — anything but '*' and newline). Consume leading
+# quote markers and whitespace too, since neither can start the next header.
 _EVENT_HEADER = re.compile(
-    r"\*\*(?P<speaker>[^*\n]+)\*\*\s*·\s*(?P<time>\d{1,2}:\d{2})"
+    r"\*\*(?P<speaker>[^*\n]+)\*\*\s*·\s*(?P<time>\d{1,2}:\d{2})[\s>]*"
 )
 
 # How many chars of padding to keep on each side of a file's anchor span.
@@ -45,6 +47,14 @@ class Event:
     time: str
     text: str
 
+    def __init__(self, speaker: str, time: str, text: str) -> None:
+        # Initialize the frozen fields together, avoiding three calls to
+        # object.__setattr__ for every parsed message.
+        fields = self.__dict__
+        fields["speaker"] = speaker
+        fields["time"] = time
+        fields["text"] = text
+
 
 def parse_events(slice_text: str) -> list[Event]:
     """Parse a transcript slice into ordered events.
@@ -54,22 +64,77 @@ def parse_events(slice_text: str) -> list[Event]:
     Returns [] for text with no speaker headers at all — callers treat that
     as "not a transcript" and fall back to the raw slice.
     """
-    matches = list(_EVENT_HEADER.finditer(slice_text))
-    events: list[Event] = []
-    for i, m in enumerate(matches):
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(slice_text)
-        body = slice_text[m.end() : end]
-        # Strip quote markers + collapse whitespace; the marker is rendering,
-        # not content.
-        text = " ".join(body.replace(">", " ").split())
-        if not text:
-            continue
-        raw_time = m.group("time")
-        norm_time = f"0{raw_time}" if len(raw_time) == 4 else raw_time
-        events.append(
-            Event(speaker=m.group("speaker").strip(), time=norm_time, text=text)
-        )
-    return events
+    return _parse_events(slice_text, Event)
+
+
+_EventT = TypeVar("_EventT")
+
+
+def _parse_events(slice_text: str, make_event: Callable[[str, str, str], _EventT]) -> list[_EventT]:
+    # Capturing split yields the unattributed prefix, then speaker/time/body
+    # triples. Each body stops at the next header, even if it is empty.
+    fields = _EVENT_HEADER.split(slice_text)
+    if len(fields) == 1:
+        return []
+    parts = iter(fields)
+    next(parts)
+    return [
+        make_event(speaker.strip(), raw_time.zfill(5), _normalize_body(body))
+        for speaker, raw_time, body in zip(parts, parts, parts)
+        if body
+    ]
+
+
+def _normalize_body(body: str) -> str:
+    # The header pattern already consumed leading whitespace and quotes.
+    text = body.rstrip()
+    if ">" in text or "\n" in text:
+        return " ".join(text.replace(">", " ").split())
+    if "\t" in text:
+        text = text.replace("\t", " ").replace("  ", " ")
+    # Space is the only printable whitespace. Already normalized lines
+    # need no further copies or per-word allocations.
+    if "  " not in text and text.isprintable():
+        return text
+    return " ".join(text.split())
+
+
+def _event_dict(speaker: str, time: str, text: str) -> dict:
+    return {"speaker": speaker, "time": time, "text": text}
+
+
+def _fill_shared_windows(source: str, groups: list[dict]) -> None:
+    """Parse shared spans once, keeping each window's clipped ends separate."""
+    # A header cannot straddle a newline followed by **. Only consider
+    # cuts near window edges, and verify the full header fits each window.
+    cuts = set()
+    for group in groups:
+        text = group["slice_text"]
+        for pos in (text.find("\n**"), text.rfind("\n**")):
+            if pos >= 0:
+                cuts.add(group["slice_start"] + pos + 1)
+    boundaries = sorted(cuts)
+    spans: dict[tuple[int, int], list[dict]] = {}
+    for group in groups:
+        start = group["slice_start"]
+        end = start + len(group["slice_text"])
+        for i in range(bisect_right(boundaries, start), bisect_right(boundaries, end)):
+            cut = boundaries[i]
+            if _EVENT_HEADER.match(source, cut, end):
+                spans.setdefault((start, cut), []).append(group)
+                start = cut
+        spans.setdefault((start, end), []).append(group)
+
+    # Distribute spans in source order with independent event dictionaries.
+    for (start, end), targets in sorted(spans.items()):
+        events = _parse_events(source[start:end], _event_dict)
+        if events:
+            targets[0]["events"].extend(events)
+            for group in targets[1:]:
+                group["events"].extend(map(dict.copy, events))
+    for group in groups:
+        if group["events"]:
+            group["slice_text"] = ""
 
 
 def _anchor_strength(a) -> float:
@@ -113,6 +178,9 @@ def build_timeline(
     )[:max_groups]
 
     groups: list[dict] = []
+    # Different source IDs can resolve to the same immutable document.
+    # Plan windows by identity without hashing the entire source.
+    windows: dict[int, tuple[str, list[dict]]] = {}
     for (corpus, source_id), hits in ranked:
         payload = None
         for h in hits:
@@ -131,24 +199,29 @@ def build_timeline(
         lo = max(0, min(h.chunk_start for h in hits) - padding)
         hi = min(len(source_text), max(h.chunk_end for h in hits) + padding)
         slice_text = source_text[lo:hi]
-        events = parse_events(slice_text)
-        groups.append(
-            {
-                "corpus": corpus,
-                "source_id": source_id,
-                "doc_timestamp": hits[0].doc_timestamp,
-                "slice_start": lo,
-                "slice_end": hi,
-                "events": [
-                    {"speaker": e.speaker, "time": e.time, "text": e.text}
-                    for e in events
-                ],
-                # Raw slice only when event parsing found nothing — the
-                # non-transcript degrade path. Transcript groups don't repeat
-                # the text they already carry as events.
-                "slice_text": "" if events else slice_text,
-            }
-        )
+        # Keep custom slicing behavior and errors in callback order.
+        events = [] if type(source_text) is str else _parse_events(slice_text, _event_dict)
+        group = {
+            "corpus": corpus,
+            "source_id": source_id,
+            "doc_timestamp": hits[0].doc_timestamp,
+            "slice_start": lo,
+            "slice_end": hi,
+            "events": events,
+            "slice_text": "" if events else slice_text,
+        }
+        groups.append(group)
+        if type(source_text) is str:
+            windows.setdefault(id(source_text), (source_text, []))[1].append(group)
+
+    for source_text, batch in windows.values():
+        if len(batch) > 1:
+            _fill_shared_windows(source_text, batch)
+        else:
+            group = batch[0]
+            group["events"] = _parse_events(group["slice_text"], _event_dict)
+            if group["events"]:
+                group["slice_text"] = ""
 
     # Oldest → newest reads as a narrative; undated files go last.
     groups.sort(
