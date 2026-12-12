@@ -11,6 +11,13 @@ def payload(qualname, symbol=None):
     return {"metadata": {"qualname": qualname, "symbol": symbol or qualname.split(".")[-1]}}
 
 
+def test_embedded_paths_precede_standalone_names_and_keep_filename_exclusions():
+    from vecgrep.backend.symbol_query import extract_query_symbols
+
+    query = "find scan_rows in base_file.py and Loader::load, Loader.load plus FastReader"
+    assert extract_query_symbols(query) == ["Loader.load", "scan_rows", "base_file", "FastReader"]
+
+
 def test_only_identifier_shaped_queries_count_as_symbol_queries():
     assert symbol_query("Importer.run") == "Importer.run"
     assert symbol_query(" run ") == "run"

@@ -12,24 +12,20 @@ without symbol metadata.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
 import re
+from collections.abc import Sequence
 
 _IDENTIFIER_PATH = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*$")
 # Embedded qualified symbol paths (`Class.method`, `Mod.Class.method`, `Ns::fn()`):
 # require each segment to be at least 2 chars so prose abbreviations like `e.g.`
 # or `i.e.` never match.
-_EMBEDDED_DOTTED = re.compile(
-    r"(?<![A-Za-z0-9_$.])"
-    r"([A-Za-z_$][A-Za-z0-9_$]+(?:(?:\.|::)[A-Za-z_$][A-Za-z0-9_$]+)+)"
-    r"(?:\(\))?(?![A-Za-z0-9_$])"
-)
-_EMBEDDED_CODE_IDENT = re.compile(
-    r"(?<![A-Za-z0-9_$.])"
-    r"([A-Za-z_$][A-Za-z0-9_$]{2,})"
-    r"(?:\(\))?(?![A-Za-z0-9_$])"
+_EMBEDDED_SYMBOL = re.compile(
+    r"[^A-Za-z0-9_$.]"
+    r"(?=[a-z0-9$]*+[A-Z_.:])"  # Skip ordinary lowercase words.
+    r"([A-Za-z_$][A-Za-z0-9_$]+(?:(?:\.|::)[A-Za-z_$][A-Za-z0-9_$]+)*)"
 )
 _HAS_CAMEL = re.compile(r"[a-z][A-Z]")
+_HAS_LETTER = re.compile(r"[A-Za-z]")
 _FILE_EXTENSIONS = frozenset({
     "py", "pyi", "js", "jsx", "ts", "tsx", "md", "rst", "txt", "json", "jsonl",
     "yaml", "yml", "toml", "ini", "cfg", "conf", "env", "xml", "html", "htm",
@@ -47,7 +43,17 @@ SIMPLE_NAME = 2.0        # a bare name matching the chunk's own symbol
 def symbol_query(query: str) -> str | None:
     """The identifier path a query asks for, or None for an ordinary query."""
     q = query.strip()
+    if not q.isascii() or " " in q:
+        return None
     return q if _IDENTIFIER_PATH.match(q) else None
+
+
+def _is_standalone(token: str) -> bool:
+    if len(token) < 3:
+        return False
+    if "_" in token:
+        return bool(_HAS_LETTER.search(token))
+    return len(token) >= 4 and bool(_HAS_CAMEL.search(token))
 
 
 def extract_query_symbols(query: str) -> list[str]:
@@ -63,43 +69,29 @@ def extract_query_symbols(query: str) -> list[str]:
     if exact is not None:
         return [exact]
 
-    dotted: list[str] = []
-    covered_spans: list[tuple[int, int]] = []
-    for m in _EMBEDDED_DOTTED.finditer(query):
-        raw = m.group(1).replace("::", ".")
-        parts = raw.split(".")
-        if len(parts) == 2 and parts[0].islower() and parts[1].lower() in _FILE_EXTENSIONS:
+    # Match whole paths before considering standalone names. Separate ordered
+    # dicts keep first occurrences and put all paths before standalone names.
+    dotted = {}
+    standalone = {}
+    # Supply the leading delimiter so the regex can scan for boundaries
+    # with a single character class, including at the start of the query.
+    for token in _EMBEDDED_SYMBOL.findall(" " + query):
+        raw = token.replace("::", ".")
+        if "." not in raw:
+            if _is_standalone(raw):
+                standalone[raw] = None
             continue
-        if raw not in dotted:
-            dotted.append(raw)
-        covered_spans.append((m.start(), m.end()))
-
-    standalone: list[str] = []
-    for m in _EMBEDDED_CODE_IDENT.finditer(query):
-        s, e = m.start(), m.end()
-        if any(cs <= s and e <= ce for cs, ce in covered_spans):
-            continue
-        tok = m.group(1)
-        is_snake = "_" in tok and any(c.isalpha() for c in tok)
-        is_camel = len(tok) >= 4 and bool(_HAS_CAMEL.search(tok))
-        if (is_snake or is_camel) and tok not in standalone and tok not in dotted:
-            standalone.append(tok)
-
-    return dotted + standalone
-
-
-def _single_definition_boost(symbol: str, payload: dict) -> float:
-    meta = payload.get("metadata") or {}
-    qualname = meta.get("qualname")
-    if not qualname:
-        return 1.0
-    if qualname == symbol:
-        return EXACT_QUALNAME
-    if "." in symbol and qualname.endswith("." + symbol):
-        return QUALNAME_TAIL
-    if "." not in symbol and meta.get("symbol") == symbol:
-        return SIMPLE_NAME
-    return 1.0
+        if not raw[0].isupper():
+            base, _, ext = raw.partition(".")
+            if base.islower() and ext.lower() in _FILE_EXTENSIONS:
+                # A lowercase filename can still contain a snake_case name.
+                if _is_standalone(base):
+                    standalone[base] = None
+                if "::" in token and _is_standalone(ext):
+                    standalone[ext] = None
+                continue
+        dotted[raw] = None
+    return [*dotted, *standalone]
 
 
 def definition_boost(
@@ -109,15 +101,35 @@ def definition_boost(
     """Score multiplier for one candidate (1.0 means no change)."""
     if not symbol:
         return 1.0
+    meta = payload.get("metadata") or {}
+    qualname = meta.get("qualname")
+    if not qualname:
+        return 1.0
     if isinstance(symbol, str):
-        return _single_definition_boost(symbol, payload)
-    best = 1.0
-    for s in symbol:
-        if s:
-            b = _single_definition_boost(s, payload)
-            if b > best:
-                best = b
-    return best
+        if qualname == symbol:
+            return EXACT_QUALNAME
+        if "." in symbol:
+            return QUALNAME_TAIL if qualname.endswith("." + symbol) else 1.0
+        return SIMPLE_NAME if meta.get("symbol") == symbol else 1.0
+
+    # Test matches in descending boost order. Only suffixes that still
+    # contain a dot are eligible for the qualified-name boost.
+    if qualname in symbol:
+        return EXACT_QUALNAME
+    if qualname.count(".") >= 2:
+        for s in symbol:
+            if s and "." in s and s in qualname and qualname.endswith("." + s):
+                return QUALNAME_TAIL
+    name = meta.get("symbol")
+    return SIMPLE_NAME if name and "." not in name and name in symbol else 1.0
+
+
+def _definition_order(r):
+    return (
+        "rerank" not in (getattr(r, "matched_by", None) or ()),
+        -float(getattr(r, "score", 0.0) or 0.0),
+        -float(getattr(r, "similarity_pct", 0.0) or 0.0),
+    )
 
 
 def pin_definitions(selected: list, pool: list, symbol: str | None, top_k: int) -> list:
@@ -129,21 +141,43 @@ def pin_definitions(selected: list, pool: list, symbol: str | None, top_k: int) 
     """
     if not symbol:
         return selected
-    defs = [r for r in pool if definition_boost(symbol, {"metadata": r.metadata}) > 1.0]
-    if not defs:
+    single = isinstance(symbol, str)
+    suffix = "." + symbol if single and "." in symbol else None
+    # Boost is the primary sort key. Keep pool order within each group so
+    # stable sorting resolves ties without comparing the candidates.
+    exact = []
+    tails = []
+    simple = []
+    for r in pool:
+        meta = r.metadata
+        if single:
+            qualname = meta and meta.get("qualname")
+            if not qualname:
+                continue
+            if qualname == symbol:
+                exact.append(r)
+            elif suffix:
+                if suffix in qualname and qualname.endswith(suffix):
+                    tails.append(r)
+            elif meta.get("symbol") == symbol:
+                simple.append(r)
+        else:
+            boost = definition_boost(symbol, {"metadata": meta})
+            if boost == EXACT_QUALNAME:
+                exact.append(r)
+            elif boost == QUALNAME_TAIL:
+                tails.append(r)
+            elif boost == SIMPLE_NAME:
+                simple.append(r)
+
+    if not (exact or tails or simple):
         return selected
-    any_reranked = any(
-        "rerank" in (getattr(r, "matched_by", None) or ()) for r in defs
-    )
-    defs.sort(
-        key=lambda r: (
-            -definition_boost(symbol, {"metadata": r.metadata}),
-            (0 if "rerank" in (getattr(r, "matched_by", None) or ()) else 1)
-            if any_reranked
-            else 0,
-            -float(getattr(r, "score", 0.0) or 0.0),
-            -float(getattr(r, "similarity_pct", 0.0) or 0.0),
-        )
-    )
+    defs = []
+    for group in (exact, tails, simple):
+        if group:
+            group.sort(key=_definition_order)
+            defs.extend(group)
+            if top_k is not None and 0 <= top_k <= len(defs):
+                return defs[:top_k]
     ids = {r.chunk_id for r in defs}
     return (defs + [r for r in selected if r.chunk_id not in ids])[:top_k]
