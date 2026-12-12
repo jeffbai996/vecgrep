@@ -21,7 +21,22 @@ from .sentence_window import SentenceWindowChunker
 # `**speaker** · 19:33` at the start of a line. The separator is U+00B7.
 # Bot names carry a `[bot]` suffix and speakers can contain CJK, so the name
 # class is deliberately permissive — anything up to the closing `**`.
-_TURN_RE = re.compile(r"^\*\*(.+?)\*\*\s*·\s*(\d{1,2}:\d{2})", re.MULTILINE)
+# Put the literal prefix first so the regex engine can skip to the next
+# "**". The lookbehind still requires it to be at the start of a line.
+_TURN_RE = re.compile(r"\*\*(?<=^\*\*)(.+?)\*\*\s*·\s*(\d{1,2}:\d{2})", re.MULTILINE)
+
+# Consume complete headers before considering individual characters. Outside
+# headers only alphanumerics and non-ASCII characters can qualify (no ASCII So).
+_CONTENT_RE = re.compile(_TURN_RE.pattern + r"|[^\W_]|[^\x00-\x7f]", re.MULTILINE)
+
+
+def _has_content(body: str) -> bool:
+    for match in _CONTENT_RE.finditer(body):
+        if match.lastindex is None:
+            ch = match[0]
+            if ch.isalnum() or unicodedata.category(ch) == "So":
+                return True
+    return False
 
 
 class TurnWindowChunker(Chunker):
@@ -47,8 +62,7 @@ class TurnWindowChunker(Chunker):
         if not starts:
             return []
         starts[0] = 0  # Keep the preamble with the first turn.
-        bounds = starts + [len(text)]
-        return [(bounds[i], bounds[i + 1]) for i in range(len(starts))]
+        return list(zip(starts, starts[1:] + [len(text)]))
 
     def chunk(self, text: str) -> list[Chunk]:
         spans = self._turn_spans(text)
@@ -60,19 +74,17 @@ class TurnWindowChunker(Chunker):
         chunks: list[Chunk] = []
         idx = 0
         for i in range(0, len(spans), self.stride):
-            group = spans[i:i + self.turns]
-            if not group:
-                break
-            start, end = group[0][0], group[-1][1]
-            body = text[start:end].strip()
+            stop = min(i + self.turns, len(spans))
+            start, end = spans[i][0], spans[stop - 1][1]
+            window = text[start:end].rstrip()
+            body = window.lstrip()
             # Length is not evidence of meaning: short answers and corrections
             # need their speaker/context. Ignore headers and formatting alone.
-            content = _TURN_RE.sub("", body)
-            if not any(ch.isalnum() or unicodedata.category(ch) == "So"
-                       for ch in content):
+            if not _has_content(body):
                 continue
             # Re-derive offsets after stripping so highlight ranges stay true.
-            lead = len(text[start:end]) - len(text[start:end].lstrip())
+            start += len(window) - len(body)
+            count = stop - i
             if len(body) > self.max_chars:
                 # Too big to embed as one piece: sentence-window this span
                 # instead, re-based to document offsets. Loses the
@@ -84,23 +96,23 @@ class TurnWindowChunker(Chunker):
                         for off in range(0, len(sub.text), self.max_chars):
                             piece = sub.text[off:off + self.max_chars]
                             chunks.append(Chunk(
-                                text=piece, start=start + lead + sub.start + off,
-                                end=start + lead + sub.start + off + len(piece),
-                                index=idx, meta={"turns": len(group), "split": True}))
+                                text=piece, start=start + sub.start + off,
+                                end=start + sub.start + off + len(piece),
+                                index=idx, meta={"turns": count, "split": True}))
                             idx += 1
                         continue
                     chunks.append(Chunk(
-                        text=sub.text, start=start + lead + sub.start,
-                        end=start + lead + sub.end, index=idx,
-                        meta={"turns": len(group), "split": True}))
+                        text=sub.text, start=start + sub.start,
+                        end=start + sub.end, index=idx,
+                        meta={"turns": count, "split": True}))
                     idx += 1
             else:
                 chunks.append(Chunk(
                     text=body,
-                    start=start + lead,
-                    end=start + lead + len(body),
+                    start=start,
+                    end=start + len(body),
                     index=idx,
-                    meta={"turns": len(group)},
+                    meta={"turns": count},
                 ))
                 idx += 1
             if i + self.turns >= len(spans):

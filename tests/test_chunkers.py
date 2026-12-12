@@ -26,6 +26,16 @@ def _transcript(bodies):
     return "".join(T.format(who="a" if i % 2 == 0 else "b", i=i % 10, body=b) for i, b in enumerate(bodies))
 
 
+def test_turn_offsets_keep_unicode_replies_and_ignore_empty_headers():
+    text = "**dev** · 2:00\r\n...\n**甲** · 2:01\n✨\n**qa** · 2:02\n测试\n"
+    chunks = TurnWindowChunker(turns=1, stride=1).chunk(text)
+    assert [text[c.start:c.end] for c in chunks] == ["**甲** · 2:01\n✨", "**qa** · 2:02\n测试"]
+    assert all(text[c.start:c.end] == c.text for c in chunks)
+    # An indented header is preamble, retained with the first real turn.
+    with_preamble = TurnWindowChunker(turns=1, stride=1).chunk("   " + text)
+    assert with_preamble[0].text == "**dev** · 2:00\r\n...\n**甲** · 2:01\n✨"
+
+
 def test_groups_whole_turns_with_overlap():
     text = _transcript([f"message number {i} says something." for i in range(7)])
     chunks = TurnWindowChunker(turns=4, stride=3).chunk(text)
