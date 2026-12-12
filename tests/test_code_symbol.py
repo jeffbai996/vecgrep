@@ -266,7 +266,7 @@ def test_typescript_nested_past_the_recursion_limit_falls_back_instead_of_raisin
 # U+2029. ast breaks only on \r\n, \r and \n; tree-sitter only on \n.
 @pytest.mark.parametrize("path, text", [
     ("form_feed.py", "x = 1\n\x0cdef f():\n    return 42\n"),
-    ("separator.py", 'x = "a b"\ndef f():\n    return 42\n'),
+    ("separator.py", 'x = "a\u2028b"\ndef f():\n    return 42\n'),
     ("bare_cr.py", "x = 1\rdef f():\r    return 42\r"),
 ])
 def test_python_symbol_lines_follow_the_parsers_line_breaks(path, text):
@@ -280,7 +280,7 @@ def test_python_symbol_lines_follow_the_parsers_line_breaks(path, text):
 
 @requires_tree_sitter
 @pytest.mark.parametrize("path, text, body", [
-    ("separator.ts", 'const s = "a b";\nfunction f() {\n  return 1;\n}\n', "  return 1;\n}\n"),
+    ("separator.ts", 'const s = "a\u2028b";\nfunction f() {\n  return 1;\n}\n', "  return 1;\n}\n"),
     ("form_feed.ts", "const a = 1;\n\x0cfunction f() {\n  return 1;\n}\n", "  return 1;\n}\n"),
     ("bare_cr.ts", "function f() {\r  return 1;\r}\r\nclass A {\r m() {}\r}\r", "return 1;\r}\r\n"),
 ])
