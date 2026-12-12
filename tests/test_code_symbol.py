@@ -6,6 +6,15 @@ import pytest
 from vecgrep.backend.ingestion.chunkers import CodeSymbolChunker, code_symbol
 from vecgrep.backend.ingestion.chunkers.code_symbol import language_for_path
 
+
+def test_used_imports_respects_identifier_boundaries_and_first_use():
+    from vecgrep.backend.ingestion.chunkers.code_parse import used_imports
+
+    imports = {"modA": "pkg.a", "modB": "pkg.b", "modC": "pkg.c"}
+    text = "x123modC _modC $modC modC_other 123modB modB modA modC"
+    assert used_imports(text, imports, 2) == ["modB", "modA"]
+
+
 PY = '''import os
 import sys
 

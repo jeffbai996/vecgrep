@@ -14,6 +14,8 @@ from __future__ import annotations
 import ast
 import re
 from dataclasses import dataclass, field
+from io import StringIO
+from itertools import accumulate
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -78,8 +80,8 @@ def _split_lines(text: str, newline: re.Pattern) -> list[str]:
 
 
 # ── Python ────────────────────────────────────────────────────────────────
-_PY_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-_PY_NEWLINE = re.compile(r"\r\n|\r|\n")
+_PY_KINDS = {ast.FunctionDef: "function", ast.AsyncFunctionDef: "async_function", ast.ClassDef: "class"}
+_SHORT_SPAN = 256
 
 
 def _parse_python(text: str) -> ParsedFile | None:
@@ -89,49 +91,65 @@ def _parse_python(text: str) -> ParsedFile | None:
         tree = ast.parse(text.removeprefix("﻿"))
     except (SyntaxError, ValueError):
         return None
-    lines = _split_lines(text, _PY_NEWLINE)
+    # Universal newlines without translation preserve CR, LF and CRLF.
+    lines = list(StringIO(text, newline=""))
+    # Cumulative lengths allow constant-time span checks without line slices.
+    offsets = list(accumulate(map(len, lines), initial=0))
+    symbols: list[Symbol] = []
     imports: dict[str, str] = {}
     for node in tree.body:
-        if isinstance(node, ast.Import):
+        if type(node) in _PY_KINDS:
+            symbols.append(_py_symbol(node, None, lines, offsets))
+        elif isinstance(node, ast.Import):
             for alias in node.names:
-                imports[(alias.asname or alias.name).split(".")[0]] = alias.name
+                imports[alias.asname or alias.name.partition(".")[0]] = alias.name
         elif isinstance(node, ast.ImportFrom):
             for alias in node.names:
                 if alias.name != "*":
                     imports[alias.asname or alias.name] = f"{node.module or ''}.{alias.name}".lstrip(".")
-    symbols = [_py_symbol(n, None, lines, in_class=False) for n in tree.body if isinstance(n, _PY_DEFS)]
     return ParsedFile("python", "ast", symbols, imports, lines)
 
 
-def _py_symbol(node, parent: str | None, lines: list[str], *, in_class: bool) -> Symbol:
-    qual = f"{parent}.{node.name}" if parent else node.name
-    if isinstance(node, ast.ClassDef):
-        kind = "class"
-    elif in_class:
+def _py_symbol(node, parent: Symbol | None, lines: list[str], offsets: list[int]) -> Symbol:
+    name = node.name
+    owner = parent.qualname if parent else None
+    qual = f"{owner}.{name}" if owner else name
+    kind = _PY_KINDS[type(node)]
+    if parent and parent.kind == "class" and kind != "class":
         kind = "method"
-    else:
-        kind = "async_function" if isinstance(node, ast.AsyncFunctionDef) else "function"
-    start = min([node.lineno] + [d.lineno for d in node.decorator_list])
+    decorators = node.decorator_list
+    start = decorators[0].lineno if decorators else node.lineno
+    # A short header cannot contain a deeply recursive expression. For
+    # large headers retain the full walk (and its RecursionError fallback).
+    children = node.body
+    if offsets[children[0].lineno] - offsets[start - 1] >= _SHORT_SPAN:
+        children = ast.iter_child_nodes(node)
     start = _leading_comments(lines, start, "#")
-    sym = Symbol(node.name, qual, kind, start, node.end_lineno or node.lineno, parent)
-    for child in ast.iter_child_nodes(node):
-        sym.children.extend(_py_nested(child, qual, lines, in_class=isinstance(node, ast.ClassDef)))
+    sym = Symbol(name, qual, kind, start, node.end_lineno or node.lineno, owner)
+    for child in children:
+        _py_nested(child, sym, lines, offsets)
     return sym
 
 
-def _py_nested(node, parent: str, lines: list[str], *, in_class: bool) -> list[Symbol]:
-    """Definitions anywhere inside a body (under if/try/with too), not inside other defs."""
-    if isinstance(node, _PY_DEFS):
-        return [_py_symbol(node, parent, lines, in_class=in_class)]
-    found: list[Symbol] = []
+def _py_nested(node, parent: Symbol, lines: list[str], offsets: list[int]) -> None:
+    """Visit suites in AST order, skipping ordinary statements without a suite."""
+    if type(node) in _PY_KINDS:
+        parent.children.append(_py_symbol(node, parent, lines, offsets))
+        return
+    if (
+        isinstance(node, ast.stmt)
+        and not hasattr(node, "body")
+        and not isinstance(node, ast.Match)
+        and offsets[node.end_lineno] - offsets[node.lineno - 1] < _SHORT_SPAN
+    ):
+        return
     for child in ast.iter_child_nodes(node):
-        found.extend(_py_nested(child, parent, lines, in_class=in_class))
-    return found
+        _py_nested(child, parent, lines, offsets)
 
 
 def _leading_comments(lines: list[str], start: int, marker: str) -> int:
     """Extend a 1-based start line up over comment lines directly above it."""
-    while start > 1 and lines[start - 2].lstrip("﻿").strip().startswith(marker):
+    while start > 1 and lines[start - 2].lstrip("﻿").lstrip().startswith(marker):
         start -= 1
     return start
 
@@ -302,12 +320,57 @@ def _descendants(node, types: set[str]):
 
 
 IDENT = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+_IDENT_START = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$"
+
+
+def _import_prefix(imports: dict[str, str]) -> str:
+    """A short search prefix shared by all keys, without copying the table."""
+    # The lexicographic extremes bound every other key. A few characters
+    # suffice to filter candidates, even for very long generated names.
+    first = min(imports)
+    last = max(imports)
+    if not first or first[0] != last[0]:
+        return ""
+    prefix = first[:8]
+    while not last.startswith(prefix):
+        prefix = prefix[:-1]
+    return prefix
+
+
+def _prefixed_imports(text: str, imports: dict[str, str], prefix: str, limit: int) -> list[str]:
+    """Check the left boundary only for new names that could be imports."""
+    seen: list[str] = []
+    pos = text.find(prefix)
+    while pos >= 0:
+        token = IDENT.match(text, pos)[0]
+        if token in imports and token not in seen:
+            # Digits continue a token but cannot start one (123foo vs x123foo).
+            left = pos
+            while left and text[left - 1] in "0123456789":
+                left -= 1
+            if not left or text[left - 1] not in _IDENT_START:
+                seen.append(token)
+                if len(seen) == limit:
+                    break
+        pos = text.find(prefix, pos + len(token))
+    return seen
 
 
 def used_imports(text: str, imports: dict[str, str], limit: int = 8) -> list[str]:
     """Imported names this chunk mentions, in first-use order."""
+    if not imports or not text:
+        return []
+    # Only inspect the import table if cheaper than tokenizing the chunk.
+    prefix = _import_prefix(imports) if len(text) > 4 * len(imports) else ""
+    if prefix and prefix[0] in _IDENT_START:
+        return _prefixed_imports(text, imports, prefix, limit)
+    if isinstance(limit, int) and 0 < limit < len(text) // 128:
+        # Stream long chunks when a small limit allows an early exit.
+        tokens = (match[0] for match in IDENT.finditer(text))
+    else:
+        tokens = IDENT.findall(text)
     seen: list[str] = []
-    for token in IDENT.findall(text):
+    for token in tokens:
         if token in imports and token not in seen:
             seen.append(token)
             if len(seen) == limit:
