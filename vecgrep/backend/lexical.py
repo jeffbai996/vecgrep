@@ -11,6 +11,7 @@ contracts intact while hybrid and BM25 queries gain:
 from __future__ import annotations
 
 import functools
+import math
 import re
 from collections.abc import Callable
 
@@ -176,6 +177,20 @@ def surface_variants(token: str) -> tuple[str, ...]:
             _add(w + "ing")
 
     return tuple(out[:4])
+
+
+# Lucene-style minimum_should_match for lexical hits the dense channel did not
+# corroborate: on a long query, sharing one incidental term is not a match.
+# Queries of up to MIN_SHOULD_MATCH_FREE_TERMS content terms are exempt.
+MIN_SHOULD_MATCH_FRACTION = 0.25
+MIN_SHOULD_MATCH_FREE_TERMS = 4
+
+
+def min_should_match(n_terms: int) -> int:
+    """Distinct query terms an uncorroborated lexical hit must match (0 = no minimum)."""
+    if n_terms <= MIN_SHOULD_MATCH_FREE_TERMS:
+        return 0
+    return math.ceil(MIN_SHOULD_MATCH_FRACTION * n_terms)
 
 
 def build_morph_variants(unique_q: list[str]) -> list[str]:

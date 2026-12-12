@@ -67,6 +67,7 @@ from .lexical import (
     extract_structured_codes,
     lexical_coverage,
     merge_morph_hits,
+    min_should_match,
     proximity_boost,
 )
 from .store import (
@@ -80,6 +81,7 @@ from .store import (
     StoredHit,
 )
 from .store.bm25_store import (
+    BM25_LONG_QUERY_COVERAGE,
     coverage_config,
     query_tokens,
     tokenize,
@@ -419,6 +421,10 @@ RRF_K = 60
 # Override via env var VECGREP_BM25_WEIGHT.
 BM25_WEIGHT = float(os.environ.get("VECGREP_BM25_WEIGHT", "1.5"))
 
+# Canonical threshold separating "related" from "weak" calibrated semantic
+# confidence (shared by SearchResult.relevance_label and hybrid abstention).
+RELEVANCE_RELATED_PCT = 40.0
+
 # Lexical-only confidence stays below the related/strong semantic bands.
 # Within that band the rank-relative scale preserves lexical ordering, while
 # raw BM25/RRF scores and corpus rank weights retain their existing meaning.
@@ -585,7 +591,7 @@ class SearchResult:
             return "exact"
         if pct >= 75.0:
             return "strong"
-        if pct >= 40.0:
+        if pct >= RELEVANCE_RELATED_PCT:
             return "related"
         return "weak"
 
@@ -3333,7 +3339,10 @@ class VecgrepService:
                         )
             return hits_local[:fetch_k]
 
+        vector_failed = False
+
         def _run_vector() -> list[StoredHit]:
+            nonlocal vector_failed
             try:
                 # Use the failover-aware embed so a backend that died mid-session
                 # (primary Ollama down) re-resolves to the fallback instead of
@@ -3382,6 +3391,7 @@ class VecgrepService:
             except (EmbedBackendError, SearchBackendError):
                 if mode != "hybrid":
                     raise
+                vector_failed = True
                 with timer._lock:
                     timer.warnings.append(SearchWarning(
                         corpus=corpus.name, code="vector_unavailable",
@@ -3471,11 +3481,15 @@ class VecgrepService:
         bm25_rank_by_id: dict[str, int] = {}
 
         cal_center, cal_slope = _calibration_for(corpus.embed_model)
+        max_vec_pct = 0.0
         for rank, hit in enumerate(vector_hits):
             cid = _id_for(hit)
             if not cid:
                 continue
-            p_vec = _cosine_to_pct(hit.score, center=cal_center, slope=cal_slope) / 100.0
+            vec_pct = _cosine_to_pct(hit.score, center=cal_center, slope=cal_slope)
+            if vec_pct > max_vec_pct:
+                max_vec_pct = vec_pct
+            p_vec = vec_pct / 100.0
             vec_strength = RRF_VECTOR_FLOOR + (1.0 - RRF_VECTOR_FLOOR) * p_vec
             rrf[cid] = rrf.get(cid, 0.0) + vec_strength / (RRF_K + rank + 1)
             sources.setdefault(cid, []).append("vector")
@@ -3485,9 +3499,24 @@ class VecgrepService:
 
         max_bm25 = max((score for _, score, _ in bm25_hits), default=0.0)
         bm25_w = _bm25_fusion_weight(corpus)
+        # A lexical hit the (healthy) dense channel did not return above its
+        # noise floor must match a minimum share of a long query's terms, or
+        # carry one of its literal codes; otherwise it is incidental overlap.
+        # With the dense channel down, BM25 is the only evidence: keep it all.
+        required_terms = 0 if vector_failed else min_should_match(len(unique_q))
+        has_lexical_evidence = False
         for rank, (cid, score, payload) in enumerate(bm25_hits):
             dt = _chunk_words(cid, payload)
-            _, _, eff_cov = lexical_coverage(unique_q, dt, allow_morph=True)
+            n_exact, n_morph, eff_cov = lexical_coverage(unique_q, dt, allow_morph=True)
+            has_code = _has_query_code(structured_codes, payload)
+            if (
+                n_exact + n_morph < required_terms
+                and cid not in vector_score_by_id
+                and not has_code
+            ):
+                continue
+            if eff_cov >= BM25_LONG_QUERY_COVERAGE or has_code:
+                has_lexical_evidence = True
             if max_bm25 > 0.0:
                 bm25_rel = max(0.0, min(1.0, score / max_bm25))
                 bm25_quality = eff_cov * (
@@ -3500,6 +3529,25 @@ class VecgrepService:
             payloads_by_id.setdefault(cid, payload)
             bm25_score_by_id[cid] = score
             bm25_rank_by_id[cid] = rank + 1
+
+        # Cross-channel abstention: when both retrievers ran cleanly with the
+        # noise floor active, if every dense hit is "weak" (< RELEVANCE_RELATED_PCT)
+        # and no candidate clears the lexical coverage bar or matches a queried
+        # code/symbol definition, neither channel found credible evidence here.
+        if (
+            not vector_failed
+            and _cosine_floor(corpus.embed_model) > 0.0
+            and max_vec_pct < RELEVANCE_RELATED_PCT
+            and not has_lexical_evidence
+            and not (
+                symbols
+                and any(
+                    definition_boost(symbols, pl) > 1.0
+                    for pl in payloads_by_id.values()
+                )
+            )
+        ):
+            return []
 
         # Recency decay: multiply each candidate's RRF score by its decay
         # factor BEFORE truncating to top_k, so a fresh chunk just outside the
@@ -5035,10 +5083,18 @@ def _calibration_for(model: str | None) -> tuple[float, float]:
 
 
 def _cosine_floor(model: str | None) -> float:
-    """The minimum cosine a vector hit must clear to enter fusion: the model's
-    calibration center minus COSINE_FLOOR_MARGIN. <=0 means no floor."""
-    center, _ = _calibration_for(model)
-    return max(0.0, center - COSINE_FLOOR_MARGIN)
+    """The minimum cosine a vector hit must clear to enter fusion.
+
+    Applies COSINE_FLOOR_MARGIN in calibration-standardized units
+    (scaled by CALIBRATION_SLOPE / slope) so models with narrower cosine
+    distributions like bge-m3 enforce the same calibrated noise threshold
+    (~23%) as the default nomic-embed-text calibration. Margin >= 1 disables.
+    """
+    if COSINE_FLOOR_MARGIN >= 1.0:
+        return 0.0
+    center, slope = _calibration_for(model)
+    scale = (CALIBRATION_SLOPE / slope) if slope > 0 else 1.0
+    return max(0.0, center - COSINE_FLOOR_MARGIN * scale)
 
 
 def _cosine_to_pct(
@@ -5114,6 +5170,14 @@ def _hit_to_result(h: StoredHit, matched_by: list[str], model: str | None = None
     return _payload_to_result(
         _hit_payload(h), h.score, _cosine_to_pct(h.score, model=model), matched_by
     )
+
+
+def _has_query_code(codes: tuple[str, ...], payload: dict) -> bool:
+    """Whether the chunk text contains one of the query's literal structured codes."""
+    if not codes:
+        return False
+    text = (payload.get("search_text") or payload.get("text") or "").lower()
+    return any(code in text for code in codes)
 
 
 def _bm25_to_result(

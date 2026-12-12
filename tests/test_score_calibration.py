@@ -211,3 +211,29 @@ def test_service_lexical_hits_are_bounded_and_negative_query_stays_empty(svc, ma
     hits = svc.search('cobalt', 'notes', mode='bm25', rerank=False)
     assert hits and all(hit.similarity_pct < 40 for hit in hits)
     assert not svc.search('zzzzmissingterm', 'notes', mode='bm25', rerank=False)
+
+
+def test_cosine_floor_scales_margin_by_calibration_slope(monkeypatch) -> None:
+    """Steeper-slope models like bge-m3 enforce the same calibrated noise floor % as defaults."""
+    from vecgrep.backend.service import _cosine_floor, _cosine_to_pct
+
+    monkeypatch.setattr(svc_mod, "COSINE_FLOOR_MARGIN", 0.10)
+    bge_floor = _cosine_floor("bge-m3")
+    nomic_floor = _cosine_floor("nomic-embed-text")
+    bge_pct = _cosine_to_pct(bge_floor, model="bge-m3")
+    nomic_pct = _cosine_to_pct(nomic_floor, model="nomic-embed-text")
+    assert abs(bge_pct - nomic_pct) < 0.2
+
+    monkeypatch.setattr(svc_mod, "COSINE_FLOOR_MARGIN", 1.0)
+    assert _cosine_floor("bge-m3") == 0.0
+
+
+def test_min_should_match_and_query_code_guard() -> None:
+    from vecgrep.backend.lexical import min_should_match
+    from vecgrep.backend.service import _has_query_code
+
+    assert [min_should_match(n) for n in (1, 2, 4, 5, 8, 9)] == [0, 0, 0, 2, 2, 3]
+    assert _has_query_code(("in-0142",), {"text": "Resolved IN-0142 outage"})
+    assert not _has_query_code(("in-0142",), {"text": "Unrelated summary"})
+    assert not _has_query_code((), {"text": "anything"})
+
