@@ -104,6 +104,18 @@ def _hit_mmr(
 
 # ── pair_similarity ──────────────────────────────────────────────────────────
 
+@pytest.mark.parametrize("length", [199, 200, 201, 400])
+def test_pair_similarity_preserves_matching_blocks_near_popularity_cutoff(length):
+    from difflib import SequenceMatcher
+
+    left = ("ab" * length)[:length]
+    right = left[1:81] + "中" + left[81:]
+    a = _hit_mmr("notes", 0, length, 0.9, left)
+    b = _hit_mmr("notes", 900, 900 + length, 0.8, right)
+    for x, y in ((a, b), (b, a)):
+        assert pair_similarity(x, y) == SequenceMatcher(None, x.chunk, y.chunk).ratio()
+
+
 def test_pair_similarity_cross_source_is_zero() -> None:
     a = _hit_mmr("a.md", 0, 100, 0.9, chunk=ALERT)
     b = _hit_mmr("b.md", 0, 100, 0.8, chunk=ALERT)

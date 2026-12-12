@@ -22,7 +22,7 @@ Two stages, run by service.search():
 """
 from __future__ import annotations
 
-import difflib
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -133,11 +133,17 @@ def split_full_and_stubs(
     return full, stubs
 
 
-def _normalized(r: SearchResult) -> str:
+def _normalized(r: SearchResult, norms: dict[str, str] | None = None) -> str:
     """Whitespace-collapsed lowercase chunk text, cached on the result."""
     cached = r._asm_norm
     if cached is None:
-        cached = " ".join(r.chunk.lower().split())
+        chunk = r.chunk
+        if norms is not None:
+            cached = norms.get(chunk)
+        if cached is None:
+            cached = " ".join(chunk.lower().split())
+            if norms is not None:
+                norms[chunk] = cached
         r._asm_norm = cached
     return cached
 
@@ -146,23 +152,37 @@ def _words(r: SearchResult) -> list[str]:
     """Whitespace-split lowercase words, cached on the result."""
     cached = r._asm_words
     if cached is None:
-        cached = _normalized(r).split()
+        if r._asm_norm is None:
+            cached = r.chunk.lower().split()
+            r._asm_norm = " ".join(cached)
+        else:
+            cached = r._asm_norm.split()
         r._asm_words = cached
     return cached
 
 
-def _shingles(r: SearchResult) -> frozenset[str]:
+def _shingles(
+    r: SearchResult, shared: dict[str, frozenset[str]] | None = None
+) -> frozenset[str]:
     """Token 8-gram shingles of the normalized text (cached). Only shingles
     long enough to be distinctive (>= MIN_CLONE_CHARS chars) are kept."""
     cached = r._asm_shingles
     if cached is None:
         toks = _words(r)
+        # Repeated chunks can share the immutable set within one selection.
+        if shared is not None and r._asm_norm is not None:
+            cached = shared.get(r._asm_norm)
+            if cached is not None:
+                r._asm_shingles = cached
+                return cached
         grams = set()
         for i in range(max(0, len(toks) - SHINGLE_TOKENS + 1)):
             g = " ".join(toks[i : i + SHINGLE_TOKENS])
             if len(g) >= MIN_CLONE_CHARS:
                 grams.add(g)
         cached = frozenset(grams)
+        if shared is not None and r._asm_norm is not None:
+            shared[r._asm_norm] = cached
         r._asm_shingles = cached
     return cached
 
@@ -175,55 +195,155 @@ def _word_counts(r: SearchResult) -> dict[str, int]:
     return cached
 
 
-def _char_counts(r: SearchResult) -> dict[str, int]:
+def _char_counts(
+    r: SearchResult, counts: dict[str, Counter[str]] | None = None
+) -> dict[str, int]:
     cached = r._asm_char_counts
     if cached is None:
-        cached = Counter(_normalized(r))
+        text = _normalized(r)
+        if counts is None:
+            cached = Counter(text)
+        elif text in counts:
+            # Each result owns its mutable Counter even for identical text.
+            cached = counts[text].copy()
+        else:
+            cached = counts[text] = Counter(text)
         r._asm_char_counts = cached
     return cached
 
 
 def _multiset_quick_ratio(
-    ca: dict[str, int], la: int, cb: dict[str, int], lb: int
+    ca: dict[str, int], la: int, cb: dict[str, int], lb: int, threshold: float = 0.0
 ) -> float:
-    """Exact equivalent of difflib.SequenceMatcher(None, a, b).quick_ratio()
-    computed from pre-counted multisets without constructing SequenceMatcher."""
+    """Exact multiset ratio, or an upper bound strictly below threshold."""
     total = la + lb
     if total == 0:
         return 1.0
-    if len(ca) > len(cb):
+    if la > lb:
         ca, cb = cb, ca
-    matches = 0
+        la = lb
+    # Every excess copy in the shorter sequence reduces the maximum
+    # possible intersection, even if all remaining elements match.
+    possible = la
+    target = threshold * total * 0.5
     for k, va in ca.items():
-        vb = cb.get(k)
-        if vb is not None:
-            matches += va if va < vb else vb
-    return 2.0 * matches / total
+        vb = cb.get(k, 0)
+        if va > vb:
+            possible -= va - vb
+            # Recheck with the original division to preserve rounded ties.
+            if possible < target:
+                bound = 2.0 * possible / total
+                if bound < threshold:
+                    return bound
+    return 2.0 * possible / total
 
 
 def span_overlap_ratio(a: SearchResult, b: SearchResult) -> float:
     """Char-span overlap as a fraction of the shorter span (same source only)."""
+    if a.chunk_end <= b.chunk_start or b.chunk_end <= a.chunk_start:
+        return 0.0
     lo = max(a.chunk_start, b.chunk_start)
     hi = min(a.chunk_end, b.chunk_end)
     shorter = min(a.chunk_end - a.chunk_start, b.chunk_end - b.chunk_start)
     if shorter <= 0:
         return 0.0
-    return max(0, hi - lo) / shorter
+    return (hi - lo) / shorter
+
+
+def _matching_ratio(a: str, b: str, counts: dict[str, int]) -> float:
+    """SequenceMatcher(None, a, b).ratio() for nonempty strings."""
+    la, lb = len(a), len(b)
+    # SequenceMatcher's autojunk rule excludes popular characters in b
+    # from the initial match, but allows them during extension.
+    runs = []
+    if lb >= 200:
+        cutoff = lb // 100 + 1
+        allowed = {ch for ch, n in counts.items() if n <= cutoff}
+        start = 0
+        for i, ch in enumerate(a):
+            if ch not in allowed:
+                if start < i:
+                    runs.append((start, i))
+                start = i + 1
+        if start < la:
+            runs.append((start, la))
+    else:
+        runs.append((0, la))
+
+    matches = 0
+    pending = [(0, la, 0, lb)]
+    while pending:
+        alo, ahi, blo, bhi = pending.pop()
+        ai, bj, size = alo, blo, 0
+        # Only search for improvements. Ascending starts and str.find's
+        # first occurrence break ties by earliest a, then earliest b.
+        window = b[blo:bhi]
+        width = bhi - blo
+        # The run immediately before alo may straddle it.
+        first = bisect_left(runs, (alo,)) - 1 if alo and lb >= 200 else 0
+        first = max(first, 0)
+        for index in range(first, len(runs)):
+            start, end = runs[index]
+            if start >= ahi - size or size == width:
+                break
+            if end <= alo + size:
+                continue
+            i = max(alo, start)
+            end = min(end, ahi)
+            while i + size < end:
+                # A missing suffix also rules out every subsequent start
+                # up to and including the first character of that suffix.
+                if size >= 4:
+                    mid = i + size // 2
+                    if a[mid:i + size + 1] not in window:
+                        i = mid + 1
+                        continue
+                needle = a[i:i + size + 1] if size else a[i]
+                if needle not in window:
+                    i += 1
+                else:
+                    j = blo + window.find(needle)
+                    ai, bj = i, j
+                    size += 1
+                    while i + size < end and j + size < bhi and a[i + size] == b[j + size]:
+                        size += 1
+                    if size == width:
+                        break
+        if lb >= 200:
+            while ai > alo and bj > blo and a[ai - 1] == b[bj - 1]:
+                ai -= 1
+                bj -= 1
+                size += 1
+            while ai + size < ahi and bj + size < bhi and a[ai + size] == b[bj + size]:
+                size += 1
+        if size:
+            matches += size
+            if alo < ai and blo < bj:
+                pending.append((alo, ai, blo, bj))
+            if ai + size < ahi and bj + size < bhi:
+                pending.append((ai + size, ahi, bj + size, bhi))
+    return 2.0 * matches / (la + lb)
 
 
 def _text_similarity(
-    a: SearchResult, b: SearchResult, min_ratio: float = 0.5
+    a: SearchResult,
+    b: SearchResult,
+    min_ratio: float = 0.5,
+    norms: dict[str, str] | None = None,
+    ratios: dict[tuple[str, str], float] | None = None,
+    counts: dict[str, Counter[str]] | None = None,
 ) -> float:
     """difflib ratio on normalized text; 0.0 when either side is too short to
     judge. quick_ratio bounds the real ratio from above, so use it as a cheap
     bail-out before the quadratic comparison."""
-    na, nb = _normalized(a), _normalized(b)
+    na, nb = _normalized(a, norms), _normalized(b, norms)
     la, lb = len(na), len(nb)
     if la < MIN_CLONE_CHARS or lb < MIN_CLONE_CHARS:
         return 0.0
     if na == nb:
         return 1.0
-    if 2.0 * min(la, lb) / (la + lb) < min_ratio:
+    length_ratio = 2.0 * (min(lb, la)) / (la + lb)
+    if length_ratio < min_ratio:
         return 0.0
     # On long chunks (e.g. 2000-char code/transcript slices), single-character
     # quick_ratio() is ~0.75 even for unrelated texts because the ASCII alphabet
@@ -231,29 +351,66 @@ def _text_similarity(
     # linear word time before constructing the quadratic char SequenceMatcher.
     if la + lb >= 400:
         wa, wb = _words(a), _words(b)
+        word_threshold = min_ratio * 0.65
         if (
             len(wa) >= 8
             and len(wb) >= 8
-            and _multiset_quick_ratio(_word_counts(a), len(wa), _word_counts(b), len(wb))
-            < min_ratio * 0.65
+            and _multiset_quick_ratio(
+                _word_counts(a), len(wa), _word_counts(b), len(wb), word_threshold
+            )
+            < word_threshold
         ):
             return 0.0
-    if _multiset_quick_ratio(_char_counts(a), la, _char_counts(b), lb) < min_ratio:
+    # A complete prefix attains the length bound. The earliest longest
+    # match aligns on both sides, even with autojunk. Populate both
+    # counters as usual, counting only the suffix of the longer result.
+    if la != lb:
+        if la < lb:
+            short, long, prefix, text = a, b, na, nb
+        else:
+            short, long, prefix, text = b, a, nb, na
+        if text.startswith(prefix):
+            base = _char_counts(short, counts)
+            if long._asm_char_counts is None:
+                extended = Counter(base)
+                extended.update(text[len(prefix):])
+                long._asm_char_counts = extended
+                if counts is not None:
+                    counts[text] = extended
+            return length_ratio
+    ca, cb = _char_counts(a, counts), _char_counts(b, counts)
+    if _multiset_quick_ratio(ca, la, cb, lb, min_ratio) < min_ratio:
         return 0.0
-    sm = difflib.SequenceMatcher(None, na, nb)
-    return sm.ratio()
+    # Cache only the final, directional ratio. The gates above depend on
+    # the current floor and populate the individual results' lazy fields.
+    if ratios is None:
+        return _matching_ratio(na, nb, cb)
+    pair = (na, nb)
+    ratio = ratios.get(pair)
+    if ratio is None:
+        ratio = _matching_ratio(na, nb, cb)
+        if len(ratios) < 4096:
+            ratios[pair] = ratio
+    return ratio
 
 
-def _pair_similarity_above(a: SearchResult, b: SearchResult, floor: float) -> float:
+def _pair_similarity_above(
+    a: SearchResult,
+    b: SearchResult,
+    floor: float,
+    ratios: dict[tuple[str, str], float] | None = None,
+    shingles: dict[str, frozenset[str]] | None = None,
+) -> float:
     """Same-source similarity, skipping _text_similarity work that cannot exceed `floor`."""
     sim = span_overlap_ratio(a, b)
-    if sim < SHINGLE_SIM and _shingles(a) & _shingles(b):
+    if sim < SHINGLE_SIM and not _shingles(a, shingles).isdisjoint(
+        _shingles(b, shingles)
+    ):
         sim = max(sim, SHINGLE_SIM)
-    best = sim if sim > floor else floor
+    best = max(floor, sim)
     if best < 1.0:
-        text_sim = _text_similarity(a, b, min_ratio=max(0.5, best))
-        if text_sim > sim:
-            sim = text_sim
+        text_sim = _text_similarity(a, b, min_ratio=max(0.5, best), ratios=ratios)
+        sim = max(sim, text_sim)
     return sim
 
 
@@ -280,6 +437,8 @@ def dedup_near_duplicates(
     otherwise — callers sort afterwards.
     """
     kept: list[SearchResult] = []
+    norms: dict[str, str] = {}
+    counts: dict[str, Counter[str]] = {}
     by_source: dict[tuple[str, str], list[int]] = {}
     for r in results:
         src_key = (r.corpus, r.source_id)
@@ -291,7 +450,8 @@ def dedup_near_duplicates(
                 if span_overlap_ratio(k, r) >= min_overlap:
                     dup_idx = i
                     break
-                if _text_similarity(k, r, min_ratio=clone_threshold) >= clone_threshold:
+                sim = _text_similarity(k, r, clone_threshold, norms, counts=counts)
+                if sim >= clone_threshold:
                     dup_idx = i
                     break
         if dup_idx is None:
@@ -334,6 +494,8 @@ def mmr_select(
     remaining = list(range(n))
     max_sim = [0.0] * n
     checked = [0] * n
+    ratios: dict[tuple[str, str], float] = {}
+    shingles: dict[str, frozenset[str]] = {}
     sel_by_source: dict[tuple[str, str], list[SearchResult]] = {}
     src_keys = [(r.corpus, r.source_id) for r in results]
 
@@ -366,9 +528,8 @@ def mmr_select(
                 n_sel = len(src_sel)
                 while c < n_sel:
                     if cur < 1.0:
-                        sim = _pair_similarity_above(src_sel[c], r, cur)
-                        if sim > cur:
-                            cur = sim
+                        sim = _pair_similarity_above(src_sel[c], r, cur, ratios, shingles)
+                        cur = max(cur, sim)
                     c += 1
                     if can_bound:
                         ub = rel_term - one_minus_lambda * cur
