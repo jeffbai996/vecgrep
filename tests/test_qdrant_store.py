@@ -5,15 +5,19 @@ from typing import Any, cast
 import pytest
 from qdrant_client import QdrantClient
 
-from vecgrep.backend.service import COSINE_FLOOR_MARGIN, _calibration_for, _cosine_floor
+from vecgrep.backend.service import (CALIBRATION_SLOPE, COSINE_FLOOR_MARGIN,
+                                     _calibration_for, _cosine_floor)
 from vecgrep.backend.store.qdrant_store import QdrantStore, StoredHit
 
 # ── test_cosine_floor ──
 
-def test_floor_is_center_minus_margin():
+def test_floor_is_center_minus_the_slope_scaled_margin():
+    # fdaa707 scales the margin by CALIBRATION_SLOPE / slope, so every model
+    # cuts at the same calibrated percentage rather than the same raw cosine.
     for model in ("bge-m3", "nomic-embed-text", "mxbai-embed-large", None, "unknown"):
-        center, _ = _calibration_for(model)
-        assert abs(_cosine_floor(model) - max(0.0, center - COSINE_FLOOR_MARGIN)) < 1e-9
+        center, slope = _calibration_for(model)
+        expected = max(0.0, center - COSINE_FLOOR_MARGIN * CALIBRATION_SLOPE / slope)
+        assert abs(_cosine_floor(model) - expected) < 1e-9
 
 
 def test_floor_never_negative():
