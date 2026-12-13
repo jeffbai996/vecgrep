@@ -220,6 +220,96 @@ def test_queries_still_use_only_the_primary() -> None:
     assert seen["a"] == seen["b"] == 0
 
 
+# ── queries on the overflow pool (opt-in) ────────────────────────────────
+
+def _query_pool(monkeypatch, handlers, *, timeout_s=None, clock=None):
+    monkeypatch.setenv("VECGREP_EMBED_QUERY_OVERFLOW", "1")
+    if timeout_s is None:
+        monkeypatch.delenv("VECGREP_EMBED_QUERY_OVERFLOW_TIMEOUT_S", raising=False)
+    else:
+        monkeypatch.setenv("VECGREP_EMBED_QUERY_OVERFLOW_TIMEOUT_S", str(timeout_s))
+    return _pool(handlers, clock=clock)
+
+
+def test_query_flag_off_by_default(monkeypatch) -> None:
+    monkeypatch.delenv("VECGREP_EMBED_QUERY_OVERFLOW", raising=False)
+    b, seen = _pool({"a": lambda req: _answer(req, 1.0)})
+    assert b.embed_one("a query")[1] == 0.0
+    assert seen["a"] == 0 and seen["primary"] == 1
+
+
+def test_query_goes_to_the_overflow_when_enabled(monkeypatch) -> None:
+    b, seen = _query_pool(monkeypatch, {"a": lambda req: _answer(req, 1.0)})
+    assert b.embed_one("a query") == _vec("a query", 1.0)
+    assert seen["a"] == 1 and seen["primary"] == 0
+    assert b._overflows[0].in_flight == 0
+
+
+def test_query_on_the_overflow_uses_the_short_timeout(monkeypatch) -> None:
+    timeouts = []
+
+    def handler(req):
+        timeouts.append(req.extensions["timeout"])
+        return _answer(req, 1.0)
+
+    b, _ = _query_pool(monkeypatch, {"a": handler}, timeout_s=0.75)
+    b.embed_one("a query")
+    assert timeouts[0]["read"] == 0.75
+    assert timeouts[0]["connect"] <= 0.75
+
+
+def test_query_skips_a_busy_endpoint_for_an_idle_one(monkeypatch) -> None:
+    b, seen = _query_pool(monkeypatch, {"a": lambda req: _answer(req, 1.0),
+                                        "b": lambda req: _answer(req, 2.0)})
+    b._overflows[0].in_flight = 1
+    assert b.embed_one("a query")[1] == 2.0
+    assert seen["a"] == 0
+
+
+def test_refused_query_falls_back_to_the_primary_and_benches(monkeypatch) -> None:
+    clock = Clock()
+    b, seen = _query_pool(monkeypatch, {"a": lambda req: httpx.Response(503)},
+                          clock=clock)
+    assert b.embed_one("a query")[1] == 0.0
+    assert seen["a"] == 1 and seen["primary"] == 1
+    b.embed_one("another query")
+    assert seen["a"] == 1, "a benched endpoint is not asked again"
+    assert seen["primary"] == 2
+    clock.now += b.overflow_cooldown_s + 1
+    b.embed_one("a third query")
+    assert seen["a"] == 2
+
+
+def test_slow_query_falls_back_to_the_primary(monkeypatch) -> None:
+    def slow(req):
+        raise httpx.ReadTimeout("slow", request=req)
+
+    b, seen = _query_pool(monkeypatch, {"a": slow})
+    assert b.embed_one("a query") == _vec("a query", 0.0)
+    assert seen["primary"] == 1
+    assert b._overflows[0].in_flight == 0
+
+
+def test_query_over_the_context_falls_back_without_benching(monkeypatch) -> None:
+    clock = Clock()
+    b, _ = _query_pool(
+        monkeypatch,
+        {"a": lambda req: httpx.Response(
+            400, text="the input length exceeds the context length")},
+        clock=clock)
+    assert b.embed_one("a query")[1] == 0.0
+    assert b._overflows[0].benched_until <= clock.now
+
+
+def test_query_flag_without_overflow_endpoints_uses_the_primary(monkeypatch) -> None:
+    monkeypatch.setenv("VECGREP_EMBED_QUERY_OVERFLOW", "1")
+    b = OllamaBackend(base_url="http://primary", model="bge-m3", clock=Clock())
+    b.dim = DIM
+    b._client = httpx.Client(transport=httpx.MockTransport(
+        lambda req: _answer(req, 0.0)))
+    assert b.embed_one("a query")[1] == 0.0
+
+
 # ── configuration ─────────────────────────────────────────────────────────
 
 def test_a_list_of_overflow_urls_validates() -> None:

@@ -8,6 +8,12 @@ patch = fixes). The version is a single source of truth in
 ## [Unreleased]
 
 ### Added
+- `VECGREP_EMBED_QUERY_OVERFLOW=1` sends query embeds to the least busy
+  overflow endpoint before the primary. Off by default. A query there gets
+  `VECGREP_EMBED_QUERY_OVERFLOW_TIMEOUT_S` (default 1 second, connect at most
+  0.5) before the primary embeds it instead; a refusal or timeout benches that
+  endpoint for the usual cooldown. Use it when the overflow host has a GPU and
+  the primary is a CPU: a long query costs hundreds of milliseconds on a CPU.
 - `VECGREP_RERANK_SLOTS` gives each `VECGREP_RERANK_URL` endpoint the number
   of requests it scores at once (comma-separated, in the same order; default
   1). Routing ranks endpoints by requests in flight over slots, so a host that

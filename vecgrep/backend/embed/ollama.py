@@ -41,6 +41,25 @@ _MIN_CLIP_CHARS = 64
 # request; without a cooldown each batch would pay that round trip first.
 _OVERFLOW_COOLDOWN_S = 120.0
 
+# A query on the overflow pool gets this long before the primary takes it. The
+# pool host's GPU embeds a long query in well under 100 ms where a CPU primary
+# needs hundreds, but a query has a caller waiting, so a slow or asleep pool
+# host must cost little: the fallback is the same embed the primary would
+# have done anyway.
+_QUERY_OVERFLOW_TIMEOUT_S = 1.0
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_seconds(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
 
 def parse_overflow_urls(value: str | None) -> list[str]:
     """The overflow endpoints named by a comma-separated setting, in order."""
@@ -146,6 +165,12 @@ class OllamaBackend(EmbedBackend):
         self._clock = clock
         self._pool_lock = threading.Lock()
         self._overflows = [_Overflow(u, self._make_client(read=timeout)) for u in urls]
+        # Opt-in: queries try the pool before the primary. Off by default
+        # because the primary is usually the faster host for one short text.
+        self.query_overflow = _env_flag("VECGREP_EMBED_QUERY_OVERFLOW")
+        query_s = _env_seconds("VECGREP_EMBED_QUERY_OVERFLOW_TIMEOUT_S",
+                               _QUERY_OVERFLOW_TIMEOUT_S)
+        self._query_timeout = httpx.Timeout(query_s, connect=min(query_s, 0.5))
         # Phase-split timeout: a SHORT connect timeout so an unreachable host
         # (asleep / no service) fails over fast instead of hanging the full
         # read budget, but a LONG read timeout so a slow-but-alive embed (big
@@ -185,6 +210,15 @@ class OllamaBackend(EmbedBackend):
         return make_http_client(timeout=httpx.Timeout(read, connect=connect))
 
     def embed_one(self, text: str) -> list[float]:
+        if self.query_overflow and self._overflows:
+            endpoint = self._claim_overflow()
+            if endpoint is not None:
+                try:
+                    rows = self._embed_overflow(endpoint, [text], timeout=self._query_timeout)
+                finally:
+                    self._release_overflow(endpoint)
+                if rows:
+                    return rows[0]
         return self._embed_one_resilient(text, allow_zero=False)
 
     def _probe_dim(self) -> int:
@@ -286,7 +320,12 @@ class OllamaBackend(EmbedBackend):
             t.join()
         return results
 
-    def _embed_overflow(self, endpoint: _Overflow, texts: list[str]) -> list[list[float]] | None:
+    def _embed_overflow(
+        self,
+        endpoint: _Overflow,
+        texts: list[str],
+        timeout: httpx.Timeout | None = None,
+    ) -> list[list[float]] | None:
         """The window from one overflow endpoint, or None to use the primary.
 
         Only a clean, correctly-sized, all-finite answer counts. Everything
@@ -300,6 +339,7 @@ class OllamaBackend(EmbedBackend):
             r = endpoint.client.post(
                 f"{endpoint.url}/api/embed",
                 json=self._request_payload(texts),
+                timeout=timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT,
             )
             if r.status_code == 200:
                 data = r.json()
