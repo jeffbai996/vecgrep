@@ -16,8 +16,9 @@ patch = fixes). The version is a single source of truth in
   the primary is a CPU: a long query costs hundreds of milliseconds on a CPU.
 - `VECGREP_RERANK_SLOTS` gives each `VECGREP_RERANK_URL` endpoint the number
   of requests it scores at once (comma-separated, in the same order; default
-  1). Routing ranks endpoints by requests in flight over slots, so a host that
-  batches several requests takes the overlap from a single-slot one.
+  1). A request goes to the first listed endpoint with a free slot, so list
+  the fastest host first; when every endpoint is full, to the one with the
+  fewest requests in flight per slot.
 - `POST /api/search` accepts `rerank_pool`, the most candidates the
   cross-encoder scores for that request. It can only lower the server limit
   (`VECGREP_RERANK_POOL_MAX`); candidates past it come back below the scored

@@ -242,6 +242,15 @@ def test_a_remote_with_free_slots_takes_the_overlap(monkeypatch):
     assert _hold_then_route(monkeypatch, first, 1, 3) == [second, second, second]
 
 
+def test_first_listed_remote_keeps_requests_while_it_has_a_free_slot(monkeypatch):
+    """List order is preference order. A fast first remote that holds four
+    takes the overlap until it is full; an idle single-slot remote listed
+    after it only gets the request that would not fit."""
+    first, second = _two_remotes(monkeypatch)
+    monkeypatch.setattr(R, "RERANK_REMOTE_SLOTS", [4, 1])
+    assert _hold_then_route(monkeypatch, first, 1, 4) == [first, first, first, second]
+
+
 def test_remotes_at_capacity_share_further_requests_by_how_full_they_are(monkeypatch):
     first, second = _two_remotes(monkeypatch)
     monkeypatch.setattr(R, "RERANK_REMOTE_SLOTS", [1, 2])

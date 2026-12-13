@@ -347,14 +347,21 @@ def _remote_slots(url: str) -> int:
 
 
 def _remotes_least_busy_first() -> list[str]:
-    """Live remotes, the least full first: requests in flight over slots.
+    """Live remotes in the order to try them.
 
-    The sort is stable, so remotes that are equally full keep their configured
-    order and an idle first remote still takes every request.
+    Remotes with a free slot come first, in configured order, so the first
+    listed remote keeps every request it has room for. Ranking by how full
+    each remote is instead sent the second of two overlapping requests to an
+    idle slower remote (0/1 beats 1/4), which took four times as long there.
+    Once every remote is full, the least full goes first: requests in flight
+    over slots, configured order on a tie.
     """
     live = _live_remotes()
     with _remote_lock:
-        return sorted(live, key=lambda url: _remote_in_flight.get(url, 0) / _remote_slots(url))
+        def key(url: str) -> tuple[bool, float]:
+            in_flight, slots = _remote_in_flight.get(url, 0), _remote_slots(url)
+            return (in_flight >= slots, 0.0 if in_flight < slots else in_flight / slots)
+        return sorted(live, key=key)
 
 
 def remote_available() -> bool:
