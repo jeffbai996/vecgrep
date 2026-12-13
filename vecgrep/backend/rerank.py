@@ -184,6 +184,23 @@ RERANK_REMOTE_URLS = [
     for url in os.environ.get("VECGREP_RERANK_URL", "").split(",")
     if url.strip()
 ]
+
+
+def _parse_slots(raw: str) -> list[int]:
+    out = []
+    for part in raw.split(","):
+        try:
+            out.append(max(1, int(part.strip())))
+        except ValueError:
+            out.append(1)
+    return out if raw.strip() else []
+
+
+# How many requests each VECGREP_RERANK_URL entry scores at once, in the same
+# order (comma-separated; a missing or invalid entry means 1). Routing compares
+# remotes by how full they are, so a server that batches several requests
+# takes the overlap from a single-slot one instead of alternating with it.
+RERANK_REMOTE_SLOTS = _parse_slots(os.environ.get("VECGREP_RERANK_SLOTS", ""))
 RERANK_REMOTE_TOKEN = os.environ.get("VECGREP_RERANK_TOKEN", "")
 RERANK_REMOTE_CONNECT_S = float(os.environ.get("VECGREP_RERANK_CONNECT_S", "0.5"))
 RERANK_REMOTE_TIMEOUT_S = float(os.environ.get("VECGREP_RERANK_REMOTE_TIMEOUT_S", "4"))
@@ -320,15 +337,24 @@ def _live_remotes() -> list[str]:
         return [url for url in RERANK_REMOTE_URLS if now >= _remote_down_until.get(url, 0.0)]
 
 
-def _remotes_least_busy_first() -> list[str]:
-    """Live remotes, the ones with fewer requests in flight first.
+def _remote_slots(url: str) -> int:
+    """Requests `url` scores at once (VECGREP_RERANK_SLOTS), 1 when unset."""
+    try:
+        index = RERANK_REMOTE_URLS.index(url)
+    except ValueError:
+        return 1
+    return RERANK_REMOTE_SLOTS[index] if index < len(RERANK_REMOTE_SLOTS) else 1
 
-    The sort is stable, so remotes that are equally busy keep their configured
+
+def _remotes_least_busy_first() -> list[str]:
+    """Live remotes, the least full first: requests in flight over slots.
+
+    The sort is stable, so remotes that are equally full keep their configured
     order and an idle first remote still takes every request.
     """
     live = _live_remotes()
     with _remote_lock:
-        return sorted(live, key=lambda url: _remote_in_flight.get(url, 0))
+        return sorted(live, key=lambda url: _remote_in_flight.get(url, 0) / _remote_slots(url))
 
 
 def remote_available() -> bool:

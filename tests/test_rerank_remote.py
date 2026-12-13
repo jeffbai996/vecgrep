@@ -32,6 +32,7 @@ def _isolated(monkeypatch):
     monkeypatch.setattr(R, "RERANK_WORKER_ENABLED", False)
     monkeypatch.setattr(R, "_remote_down_until", {})
     monkeypatch.setattr(R, "_remote_in_flight", {}, raising=False)
+    monkeypatch.setattr(R, "RERANK_REMOTE_SLOTS", [], raising=False)
     monkeypatch.setattr(R, "_cache", {})
     R.clear_score_cache()
     yield
@@ -198,6 +199,58 @@ def test_a_finished_request_no_longer_counts_as_busy(monkeypatch):
     R._remote_predict("ok", ["t"], MODEL)
     R._remote_predict("fails", ["t"], MODEL)
     assert not any(R._remote_in_flight.values())
+
+
+def _hold_then_route(monkeypatch, first, held_on_first, arrivals):
+    """Hold `held_on_first` requests open on the first remote, then send
+    `arrivals` more one at a time, each held open too. Returns where the
+    arrivals went."""
+    import threading
+
+    release = threading.Event()
+    started = threading.Semaphore(0)
+    routed: list[str] = []
+
+    def post(url, payload=None, headers=None, timeout=None):
+        routed.append(url.rsplit("/", 1)[0])
+        started.release()
+        assert release.wait(5)
+        return httpx.Response(200, json={"scores": [1.0]}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(R, "_post_remote_rerank", post)
+    threads = []
+    try:
+        for i in range(held_on_first + arrivals):
+            t = threading.Thread(target=lambda i=i: R._remote_predict(f"q{i}", ["t"], MODEL))
+            t.start()
+            threads.append(t)
+            assert started.acquire(timeout=5)
+    finally:
+        release.set()
+        for t in threads:
+            t.join(5)
+    assert routed[:held_on_first] == [first] * held_on_first
+    return routed[held_on_first:]
+
+
+def test_a_remote_with_free_slots_takes_the_overlap(monkeypatch):
+    """Remotes differ in how much they score at once. One told to hold four
+    takes every request that overlaps a busy single-slot remote, not every
+    other one."""
+    first, second = _two_remotes(monkeypatch)
+    monkeypatch.setattr(R, "RERANK_REMOTE_SLOTS", [1, 4])
+    assert _hold_then_route(monkeypatch, first, 1, 3) == [second, second, second]
+
+
+def test_remotes_at_capacity_share_further_requests_by_how_full_they_are(monkeypatch):
+    first, second = _two_remotes(monkeypatch)
+    monkeypatch.setattr(R, "RERANK_REMOTE_SLOTS", [1, 2])
+    # first 1/1, then second 1/2 and 2/2; both full, first is 1.0 and second 1.0: listed order
+    assert _hold_then_route(monkeypatch, first, 1, 4) == [second, second, first, second]
+
+
+def test_slots_default_to_one_per_remote():
+    assert R._remote_slots("http://unlisted.test:9000") == 1
 
 
 def test_pooled_remote_retries_once_on_stale_keepalive_without_cooldown(monkeypatch):
