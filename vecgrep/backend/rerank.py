@@ -172,10 +172,13 @@ RERANK_WORKER_PRESSURE_LEVELS = frozenset(
 
 # Rerankers on other machines (`vecgrep rerank-serve` there), for a host whose
 # own memory cannot keep a cross-encoder resident. VECGREP_RERANK_URL is a
-# comma-separated list tried in order. When every remote fails, this process's
-# own reranker answers if it is already loaded, and otherwise the search keeps
-# fusion order. A failed remote is skipped for a cooldown, so a sleeping host
-# costs one short timeout, not one per search.
+# comma-separated list tried in order, except that a remote already scoring
+# for this process is tried after the ones that are not: a single-slot server
+# answers one request at a time, so a request sent behind another waits out
+# the whole of it while the next host sits idle. When every remote fails, this
+# process's own reranker answers if it is already loaded, and otherwise the
+# search keeps fusion order. A failed remote is skipped for a cooldown, so a
+# sleeping host costs one short timeout, not one per search.
 RERANK_REMOTE_URLS = [
     url.strip().rstrip("/")
     for url in os.environ.get("VECGREP_RERANK_URL", "").split(",")
@@ -186,6 +189,7 @@ RERANK_REMOTE_CONNECT_S = float(os.environ.get("VECGREP_RERANK_CONNECT_S", "0.5"
 RERANK_REMOTE_TIMEOUT_S = float(os.environ.get("VECGREP_RERANK_REMOTE_TIMEOUT_S", "4"))
 RERANK_REMOTE_COOLDOWN_S = float(os.environ.get("VECGREP_RERANK_REMOTE_COOLDOWN_S", "120"))
 _remote_down_until: dict[str, float] = {}
+_remote_in_flight: dict[str, int] = {}
 _remote_lock = threading.Lock()
 _REMOTE_CLIENT_POOL_MAX = 4
 _REMOTE_ENV_KEYS = (
@@ -316,6 +320,17 @@ def _live_remotes() -> list[str]:
         return [url for url in RERANK_REMOTE_URLS if now >= _remote_down_until.get(url, 0.0)]
 
 
+def _remotes_least_busy_first() -> list[str]:
+    """Live remotes, the ones with fewer requests in flight first.
+
+    The sort is stable, so remotes that are equally busy keep their configured
+    order and an idle first remote still takes every request.
+    """
+    live = _live_remotes()
+    with _remote_lock:
+        return sorted(live, key=lambda url: _remote_in_flight.get(url, 0))
+
+
 def remote_available() -> bool:
     """At least one configured remote is outside its post-failure cooldown."""
     return bool(_live_remotes())
@@ -324,14 +339,20 @@ def remote_available() -> bool:
 def _remote_predict(query: str, texts: list[str], model_name: str) -> list[float] | None:
     """Raw scores from the first remote that answers, or None to go local."""
     headers = {"Authorization": f"Bearer {RERANK_REMOTE_TOKEN}"} if RERANK_REMOTE_TOKEN else {}
-    for url in _live_remotes():
+    for url in _remotes_least_busy_first():
+        with _remote_lock:
+            _remote_in_flight[url] = _remote_in_flight.get(url, 0) + 1
         try:
-            response = _post_remote_rerank(
-                f"{url}/rerank",
-                {"model": model_name, "query": query, "texts": texts},
-                headers,
-                httpx.Timeout(RERANK_REMOTE_TIMEOUT_S, connect=RERANK_REMOTE_CONNECT_S),
-            )
+            try:
+                response = _post_remote_rerank(
+                    f"{url}/rerank",
+                    {"model": model_name, "query": query, "texts": texts},
+                    headers,
+                    httpx.Timeout(RERANK_REMOTE_TIMEOUT_S, connect=RERANK_REMOTE_CONNECT_S),
+                )
+            finally:
+                with _remote_lock:
+                    _remote_in_flight[url] -= 1
             if response.status_code == 409:
                 # This remote serves a different model. The host is fine, so
                 # it stays live for requests that name its model.

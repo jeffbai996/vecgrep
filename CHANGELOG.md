@@ -27,6 +27,12 @@ patch = fixes). The version is a single source of truth in
   multi-window batches.
 
 ### Changed
+- With several `VECGREP_RERANK_URL` endpoints, a rerank goes to the one with
+  the fewest requests already in flight from this process, in listed order on
+  a tie. Before, every request went to the first live endpoint and the rest
+  were used only after a failure, so concurrent searches queued on a
+  single-slot server while the next host sat idle. An idle first endpoint
+  still takes every request.
 - New document ids use a base36 suffix (`notes-dmm8idahfncw`) instead of the
   19-digit epoch-nanosecond suffix. Existing ids stay valid; the suffix still
   matches the id rule and equal-length suffixes still sort by time.

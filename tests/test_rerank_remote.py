@@ -31,6 +31,7 @@ def _isolated(monkeypatch):
     monkeypatch.setattr(R, "RERANK_REMOTE_TOKEN", "")
     monkeypatch.setattr(R, "RERANK_WORKER_ENABLED", False)
     monkeypatch.setattr(R, "_remote_down_until", {})
+    monkeypatch.setattr(R, "_remote_in_flight", {}, raising=False)
     monkeypatch.setattr(R, "_cache", {})
     R.clear_score_cache()
     yield
@@ -106,6 +107,97 @@ def test_remotes_are_tried_in_order_and_a_down_one_is_skipped_next_time(monkeypa
     R.rerank("alpha", [("t", "a")], MODEL)
     R.rerank("beta", [("u", "b")], MODEL)
     assert seen == [f"{first}/rerank", f"{second}/rerank", f"{second}/rerank"]
+
+
+def _two_remotes(monkeypatch):
+    first, second = "http://first.test:9000", "http://second.test:9000"
+    monkeypatch.setattr(R, "RERANK_REMOTE_URLS", [first, second])
+    return first, second
+
+
+def test_a_second_request_goes_to_the_next_remote_while_the_first_is_busy(monkeypatch):
+    """A remote with one scoring slot answers requests one after another, so a
+    request sent behind another waits out the whole of it. The next remote in
+    the list is idle and can answer now."""
+    import threading
+
+    first, second = _two_remotes(monkeypatch)
+    first_busy, release = threading.Event(), threading.Event()
+    called: list[str] = []
+
+    def post(url, payload=None, headers=None, timeout=None):
+        called.append(url)
+        if url.startswith(first):
+            first_busy.set()
+            assert release.wait(5)
+        return httpx.Response(200, json={"scores": [1.0]}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(R, "_post_remote_rerank", post)
+    held = threading.Thread(target=lambda: R._remote_predict("held", ["t"], MODEL))
+    held.start()
+    try:
+        assert first_busy.wait(5)
+        assert R._remote_predict("waiting", ["t"], MODEL) == [1.0]
+    finally:
+        release.set()
+        held.join(5)
+    assert called == [f"{first}/rerank", f"{second}/rerank"]
+
+
+def test_an_idle_first_remote_keeps_answering(monkeypatch):
+    first, _second = _two_remotes(monkeypatch)
+    called: list[str] = []
+
+    def post(url, payload=None, headers=None, timeout=None):
+        called.append(url)
+        return httpx.Response(200, json={"scores": [1.0]}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(R, "_post_remote_rerank", post)
+    for _ in range(3):
+        R._remote_predict("q", ["t"], MODEL)
+    assert called == [f"{first}/rerank"] * 3
+
+
+def test_a_busy_first_remote_still_answers_when_the_next_one_is_down(monkeypatch):
+    import threading
+
+    first, second = _two_remotes(monkeypatch)
+    first_busy, release = threading.Event(), threading.Event()
+    called: list[str] = []
+
+    def post(url, payload=None, headers=None, timeout=None):
+        called.append(url)
+        if url.startswith(second):
+            raise httpx.ConnectError("no route to host")
+        if not first_busy.is_set():
+            first_busy.set()
+            assert release.wait(5)
+        return httpx.Response(200, json={"scores": [2.0]}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(R, "_post_remote_rerank", post)
+    held = threading.Thread(target=lambda: R._remote_predict("held", ["t"], MODEL))
+    held.start()
+    try:
+        assert first_busy.wait(5)
+        assert R._remote_predict("waiting", ["t"], MODEL) == [2.0]
+    finally:
+        release.set()
+        held.join(5)
+    assert called == [f"{first}/rerank", f"{second}/rerank", f"{first}/rerank"]
+
+
+def test_a_finished_request_no_longer_counts_as_busy(monkeypatch):
+    _two_remotes(monkeypatch)
+
+    def post(url, payload=None, headers=None, timeout=None):
+        if payload["query"] == "fails":
+            raise httpx.ConnectError("no route to host")
+        return httpx.Response(200, json={"scores": [1.0]}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(R, "_post_remote_rerank", post)
+    R._remote_predict("ok", ["t"], MODEL)
+    R._remote_predict("fails", ["t"], MODEL)
+    assert not any(R._remote_in_flight.values())
 
 
 def test_pooled_remote_retries_once_on_stale_keepalive_without_cooldown(monkeypatch):
