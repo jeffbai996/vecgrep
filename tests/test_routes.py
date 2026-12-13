@@ -144,6 +144,48 @@ def test_the_rest_search_response_carries_the_timings(svc, make_doc, monkeypatch
     assert STAGES <= set(body.timings_ms)
 
 
+def test_a_search_can_bound_how_many_candidates_the_reranker_scores(
+        svc, make_doc, monkeypatch) -> None:
+    for i in range(4):
+        svc.index(str(make_doc(f"n{i}.md", f"alpha beta gamma number {i}. delta epsilon.")), "notes")
+    scored: list[int] = []
+
+    def fake_rerank(query, pairs, model):
+        scored.append(len(pairs))
+        return [(0.9, p[1]) for p in pairs]
+
+    monkeypatch.setattr(svc, "_rerank_ready", lambda model=None: True)
+    monkeypatch.setattr("vecgrep.backend.rerank.rerank", fake_rerank)
+
+    svc.search("alpha beta", corpus_name="notes", rerank=True)
+    svc.search("alpha beta", corpus_name="notes", rerank=True, rerank_pool=2)
+    assert scored[0] > 2
+    assert scored[1] == 2
+
+
+def test_the_search_route_passes_the_rerank_pool_only_when_asked(monkeypatch) -> None:
+    calls: list[dict] = []
+
+    class FakeService:
+        def search_with_diagnostics(self, query, corpus, top_k, **kwargs):
+            calls.append(kwargs)
+            return type("Outcome", (), {"results": [], "warnings": [], "timings_ms": {}})()
+
+        def calibration(self, corpus):
+            return {"cosine_center": 0.5, "cosine_slope": 10.0, "bm25_top": 5.0, "bm25_floor": 0.0}
+
+    monkeypatch.setattr(routes, "_SERVICE", FakeService())
+    routes.search(SearchRequest(query="needle", corpus="notes", rerank=True, rerank_pool=16))
+    routes.search(SearchRequest(query="needle", corpus="notes", rerank=True))
+    assert calls[0]["rerank_pool"] == 16
+    assert "rerank_pool" not in calls[1]
+
+
+def test_a_rerank_pool_must_be_a_positive_count() -> None:
+    with pytest.raises(ValidationError):
+        SearchRequest(query="needle", rerank_pool=0)
+
+
 def test_per_request_http_client_logging_is_quiet() -> None:
     """httpx logs every qdrant call at INFO: ~18k journal lines per 6 h."""
     from vecgrep.backend import main  # noqa: F401 -- importing applies the level

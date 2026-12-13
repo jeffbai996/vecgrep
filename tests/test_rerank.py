@@ -43,7 +43,7 @@ def test_a_working_reranker_is_untouched(svc, make_doc, monkeypatch):
     monkeypatch.setattr(svc, "_rerank_ready", lambda name: True)
     seen = {}
 
-    def _ok(query, candidates, top_k, model_name, explain=False):
+    def _ok(query, candidates, top_k, model_name, explain=False, pool=None):
         seen["called"] = True
         return candidates[:top_k]
 
@@ -569,6 +569,42 @@ def test_a_zero_or_negative_cap_disables_truncation(svc, candidates, monkeypatch
     monkeypatch.setattr("vecgrep.backend.rerank.rerank", fake_rerank)
     svc._apply_rerank("q", list(candidates), 10, None)
     assert seen == [120]
+
+def _pool_sizes(svc, candidates, monkeypatch, *, cap, pool):
+    seen: list[list[str]] = []
+
+    def fake_rerank(query, pairs, model):
+        seen.append([p[1].chunk_id for p in pairs])
+        return [(float(i), p[1]) for i, p in enumerate(pairs)]
+
+    monkeypatch.setattr(svc_mod, "RERANK_POOL_MAX", cap)
+    monkeypatch.setattr("vecgrep.backend.rerank.rerank", fake_rerank)
+    out = svc._apply_rerank("q", list(candidates), 10, None, pool=pool)
+    return seen[0], out
+
+
+def test_a_request_can_ask_for_a_smaller_pool(svc, candidates, monkeypatch):
+    """A caller that wants one answer inside a deadline should not pay for
+    fifty scored pairs."""
+    scored, _ = _pool_sizes(svc, candidates, monkeypatch, cap=50, pool=16)
+    assert set(scored) == {f"c{i}" for i in range(16)}
+
+
+def test_a_request_cannot_raise_the_pool_above_the_cap(svc, candidates, monkeypatch):
+    scored, _ = _pool_sizes(svc, candidates, monkeypatch, cap=50, pool=90)
+    assert len(scored) == 50
+
+
+def test_a_requested_pool_holds_when_the_cap_is_off(svc, candidates, monkeypatch):
+    scored, _ = _pool_sizes(svc, candidates, monkeypatch, cap=0, pool=16)
+    assert len(scored) == 16
+
+
+def test_a_smaller_pool_still_returns_the_asked_for_results(svc, candidates, monkeypatch):
+    _, out = _pool_sizes(svc, candidates, monkeypatch, cap=50, pool=4)
+    assert len(out) == 10
+    assert ["rerank" in r.matched_by for r in out] == [True] * 4 + [False] * 6
+
 
 # ── test_rerank_score_cache ──
 

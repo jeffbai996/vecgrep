@@ -295,6 +295,8 @@ def search(req: SearchRequest) -> SearchResponse:
         "filters": req.filters or None,
         "explain": req.explain,
     }
+    if req.rerank_pool is not None:
+        common["rerank_pool"] = req.rerank_pool
     try:
         if req.budget:
             # Breadth mode: full head + one-line stub tail. Expand a stub via

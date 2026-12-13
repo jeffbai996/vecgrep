@@ -8,6 +8,12 @@ patch = fixes). The version is a single source of truth in
 ## [Unreleased]
 
 ### Added
+- `POST /api/search` accepts `rerank_pool`, the most candidates the
+  cross-encoder scores for that request. It can only lower the server limit
+  (`VECGREP_RERANK_POOL_MAX`); candidates past it come back below the scored
+  ones, unmarked, as they already do past the server limit. Scoring time grows
+  with each pair, so a caller that keeps one result under a deadline can ask
+  for a short pool.
 - `ollama_overflow_url` / `VECGREP_OLLAMA_OVERFLOW_URL` accepts several
   endpoints, comma-separated, each serving the primary's model. A bulk batch
   that spans several 64-text windows is embedded on every endpoint that is up

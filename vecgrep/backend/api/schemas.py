@@ -38,6 +38,9 @@ class SearchRequest(BaseModel):
     mode: str = "hybrid"
     rerank: bool = False  # opt-in: benchmark showed +127ms tax + quality wash on default-on
     rerank_model: str | None = None
+    # Score at most this many candidates. The server's own limit still applies;
+    # a request can only ask for fewer.
+    rerank_pool: int | None = Field(None, ge=1)
     filters: list[str] = []
     explain: bool = False
     # Breadth mode: top full_k hits keep context; the rest degrade to

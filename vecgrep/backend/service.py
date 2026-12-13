@@ -457,6 +457,21 @@ SLOW_WRITE_HOLD_S = 1.0
 # cap (score everything), which is the pre-2026-09-10 behaviour.
 RERANK_POOL_MAX = int(os.environ.get("VECGREP_RERANK_POOL_MAX", CANDIDATE_POOL))
 
+
+def _rerank_pool_limit(requested: int | None) -> int:
+    """How many candidates one search may send to the cross-encoder.
+
+    RERANK_POOL_MAX is the operator's ceiling. A request may ask for fewer:
+    scoring time grows with every pair, so a caller that keeps one result
+    under a deadline should not wait on the whole pool. A request
+    never raises the ceiling. 0 means no limit.
+    """
+    if requested is None or requested <= 0:
+        return RERANK_POOL_MAX
+    if RERANK_POOL_MAX <= 0:
+        return requested
+    return min(requested, RERANK_POOL_MAX)
+
 # Vector noise floor. The vector retriever returns a full top-50 even when
 # nothing matches semantically -- those sub-noise hits then flood RRF. Drop any
 # vector hit whose cosine sits MARGIN below the model's calibration center,
@@ -1768,6 +1783,7 @@ class VecgrepService:
         include_superseded: bool = False,
         expand_aliases: bool = True,
         corpus_names: list[str] | None = None,
+        rerank_pool: int | None = None,
     ) -> SearchOutcome:
         started = time.monotonic()
         _validate_search_mode(mode)
@@ -1975,7 +1991,8 @@ class VecgrepService:
             try:
                 with timer.measure("rerank"):
                     results = self._apply_rerank(
-                        raw_query, results, top_k, rerank_model, explain=explain)
+                        raw_query, results, top_k, rerank_model, explain=explain,
+                        pool=rerank_pool)
                 reranked = True
             except Exception as exc:  # noqa: BLE001 -- Provider failures are propagated or reported here without stranding concurrent corpus work.
                 # Readiness only proves the model LOADED. predict() can still
@@ -2034,6 +2051,7 @@ class VecgrepService:
         include_superseded: bool = False,
         expand_aliases: bool = True,
         corpus_names: list[str] | None = None,
+        rerank_pool: int | None = None,
     ) -> list[SearchResult]:
         """Backward-compatible search result list without diagnostics."""
         return self.search_with_diagnostics(
@@ -2048,6 +2066,7 @@ class VecgrepService:
             include_superseded=include_superseded,
             expand_aliases=expand_aliases,
             corpus_names=corpus_names,
+            rerank_pool=rerank_pool,
         ).results
 
     def search_budgeted(
@@ -2973,6 +2992,7 @@ class VecgrepService:
         top_k: int,
         model_name: str | None,
         explain: bool = False,
+        pool: int | None = None,
     ) -> list[SearchResult]:
         from .rerank import DEFAULT_RERANKER
         from .rerank import rerank as _rerank
@@ -2987,13 +3007,14 @@ class VecgrepService:
         # score at this point; _apply_rerank overwrites it below, which is
         # precisely why the tail has to be split off BEFORE that happens.
         tail: list[SearchResult] = []
-        if 0 < RERANK_POOL_MAX < len(candidates):
+        limit = _rerank_pool_limit(pool)
+        if 0 < limit < len(candidates):
             ordered = sorted(
                 candidates,
                 key=lambda r: (r.score, r.similarity_pct),
                 reverse=True,
             )
-            candidates, tail = ordered[:RERANK_POOL_MAX], ordered[RERANK_POOL_MAX:]
+            candidates, tail = ordered[:limit], ordered[limit:]
         # rerank() takes (text, payload-ish) pairs. We pass each candidate's
         # text + a dict that lets us reconstruct the SearchResult. In a
         # contextualized corpus that text is the stored search_text (an
