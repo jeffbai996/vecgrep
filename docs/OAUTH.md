@@ -161,6 +161,9 @@ at execution. The write path stays
 propose → **human confirm**; confirm is never grantable via OAuth — an
 authenticated client still cannot commit writes by itself.
 
+Owner decision: one Approve grants `read` and `propose` together (e758f52).
+Do not split it into separate approvals without the owner's agreement.
+
 ## What it does NOT change
 
 - OAuth gates `/mcp` on the public listener unconditionally. Keep that listener
@@ -221,6 +224,8 @@ are the three failure modes that ate the first attempt:
 | Local client gets 401 | Confirm it dials the direct loopback listener and no local proxy injects forwarding headers; check `VECGREP_OAUTH_LOOPBACK_BYPASS` |
 | Tailnet client gets 401 | Use Tailscale Serve from a user-owned node; tagged nodes have no user identity header and need OAuth or a loopback SSH tunnel |
 | Flow works locally, fails via funnel | `VECGREP_OAUTH_ISSUER_URL` must be the PUBLIC url, not localhost — issuer mismatch fails validation |
+| Loopback callback fails on a second device | A loopback redirect URI points at the localhost of the device that opened it; finish the flow on the client's own device |
+| Public endpoint answers without OAuth when tested on the host | An on-host request can inherit tailnet identity; check public anonymity from outside the tailnet |
 
 ## Porting the pattern
 
