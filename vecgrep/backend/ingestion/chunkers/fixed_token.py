@@ -13,8 +13,8 @@ from .base import Chunk, Chunker
 
 class FixedTokenChunker(Chunker):
     def __init__(self, tokens: int = 256, overlap: int = 32, encoding: str = "cl100k_base") -> None:
-        if overlap >= tokens:
-            raise ValueError("overlap must be smaller than tokens")
+        if tokens <= 0 or overlap < 0 or overlap >= tokens:
+            raise ValueError("Need tokens > 0 and 0 <= overlap < tokens")
         self.tokens = tokens
         self.overlap = overlap
         self._enc = tiktoken.get_encoding(encoding)
@@ -22,7 +22,11 @@ class FixedTokenChunker(Chunker):
     def chunk(self, text: str) -> list[Chunk]:
         if not text.strip():
             return []
-        ids = self._enc.encode(text)
+        # Documents quote the tokenizer's own control strings ("<|endoftext|>"
+        # in a prompt template, a chat log of one). tiktoken refuses those by
+        # default; treat them as literal text so any chunk encodes and the
+        # byte offsets below still line up with the source.
+        ids = self._enc.encode(text, disallowed_special=())
         if not ids:
             return []
 
