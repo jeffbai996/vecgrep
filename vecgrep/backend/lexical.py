@@ -331,6 +331,12 @@ def _min_covering_span(doc_tokens: list[str], target: set[str]) -> int | None:
     return best
 
 
+@functools.lru_cache(maxsize=4096)
+def _bounded_code_pattern(code: str) -> re.Pattern[str]:
+    """Compiled matcher for a lowercased code bounded by non-alphanumerics."""
+    return re.compile(rf"(?<![a-z0-9]){re.escape(code.lower())}(?![a-z0-9])")
+
+
 def proximity_boost(
     codes: tuple[str, ...],
     q_tokens: list[str],
@@ -349,7 +355,9 @@ def proximity_boost(
     boost = 1.0
 
     if codes:
-        code_hits = sum(1 for code in codes if code in raw_text_lower)
+        code_hits = sum(
+            1 for code in codes if _bounded_code_pattern(code).search(raw_text_lower)
+        )
         if code_hits:
             boost += EXACT_CODE_BOOST * (code_hits / len(codes))
 
