@@ -49,12 +49,16 @@ class TurnWindowChunker(Chunker):
                  max_chars: int = 4000) -> None:
         if stride <= 0 or turns <= 0 or stride > turns:
             raise ValueError("Need 0 < stride <= turns")
+        if max_chars <= 0:
+            raise ValueError("Need max_chars > 0")
         self.turns = turns
         self.stride = stride
         self.min_chars = min_chars
         self.max_chars = max_chars
-        # Used verbatim when a document carries no turn markers at all.
-        self._fallback = SentenceWindowChunker(min_chars=min_chars)
+        # Used verbatim when a document carries no turn markers at all, and
+        # for windows that overflow max_chars, so it must honor that bound too.
+        self._fallback = SentenceWindowChunker(min_chars=min_chars,
+                                               max_chars=max_chars)
 
     def _turn_spans(self, text: str) -> list[tuple[int, int]]:
         """(start, end) char offsets of each message, header included."""
