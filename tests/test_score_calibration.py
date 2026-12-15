@@ -237,3 +237,124 @@ def test_min_should_match_and_query_code_guard() -> None:
     assert not _has_query_code(("in-0142",), {"text": "Unrelated summary"})
     assert not _has_query_code((), {"text": "anything"})
 
+
+def test_is_literal_query_distinguishes_prose_from_literals() -> None:
+    from vecgrep.backend.service import _is_literal_query
+
+    for prose in (
+        "how do we rotate backup batteries before winter",
+        "why did the greenhouse sensor stop reporting overnight",
+        "budget overview for 2026",
+    ):
+        assert not _is_literal_query(prose, (), ()), prose
+
+    for literal in (
+        '"exact phrase match"',
+        "`inline_code`",
+        "check err_code_42 in logs",
+        "find VecgrepService initialization",
+        "camelCaseHelper failure",
+        "inspect backend/service.py",
+    ):
+        assert _is_literal_query(literal, (), ()), literal
+
+    assert _is_literal_query("plain text", ("SymbolName",), ())
+    assert _is_literal_query("plain text", (), ("ab-1042",))
+
+
+def test_dense_gated_bm25_demotes_lexical_traps_but_keeps_literals(
+    svc, make_doc, monkeypatch
+) -> None:
+    from vecgrep.backend.service import _chunk_id, _cosine_floor
+    from vecgrep.backend.store.qdrant_store import StoredHit
+
+    trap_doc = make_doc(
+        "trap.md",
+        "greenhouse pump heater valve greenhouse pump heater valve status",
+    )
+    sem_doc = make_doc(
+        "semantic.md",
+        "Winter botanical glasshouse thermal circulation relies on dual hydronic loops.",
+    )
+    weak_doc = make_doc(
+        "weak.md",
+        "greenhouse pump heater valve notes from unrelated garden shed inventory",
+    )
+    svc.index(str(trap_doc), "notes")
+    svc.index(str(sem_doc), "notes")
+    svc.index(str(weak_doc), "notes")
+    corpus = svc.registry.get("notes")
+    corpus.embed_model = "bge-m3"
+    svc.registry.upsert(corpus)
+
+    floor = _cosine_floor("bge-m3")
+    sem_src = str(sem_doc.resolve())
+    weak_src = str(weak_doc.resolve())
+    sem_text = sem_doc.read_text()
+    weak_text = weak_doc.read_text()
+
+    def fake_store_search(*_args, **_kwargs):
+        return [
+            StoredHit(
+                score=0.76,
+                chunk_text=sem_text,
+                source_id=sem_src,
+                source_text=sem_text,
+                chunk_start=0,
+                chunk_end=len(sem_text),
+                chunk_index=0,
+                metadata={},
+                corpus="notes",
+            ),
+            StoredHit(
+                score=floor + 0.03,
+                chunk_text=weak_text,
+                source_id=weak_src,
+                source_text=weak_text,
+                chunk_start=0,
+                chunk_end=len(weak_text),
+                chunk_index=0,
+                metadata={},
+                corpus="notes",
+            ),
+        ]
+
+    monkeypatch.setattr(svc, "_embed_query_with_failover", lambda c, _q: [0.25] * c.dim)
+    monkeypatch.setattr(svc.store, "search", fake_store_search)
+
+    # Natural-language query: dense-gated BM25 lets the semantic leader outrank
+    # both the BM25-only keyword trap and the weaker dense keyword look-alike.
+    nl_hits = svc.search(
+        "greenhouse pump heater valve", "notes", mode="hybrid", rerank=False, top_k=5
+    )
+    assert nl_hits
+    assert nl_hits[0].source_id == sem_src
+    nl_scores = {h.source_id: h.score for h in nl_hits}
+
+    # Literal (quoted) query keeps full lexical weight: the lexically matching
+    # look-alike regains its full BM25 boost and beats the semantic-only doc,
+    # and the BM25-only trap is no longer suppressed by LEXICAL_GATE_FLOOR.
+    lit_hits = svc.search(
+        '"greenhouse pump heater valve"', "notes", mode="hybrid", rerank=False, top_k=5
+    )
+    assert lit_hits
+    assert lit_hits[0].source_id == weak_src
+    lit_scores = {h.source_id: h.score for h in lit_hits}
+    assert lit_scores[str(trap_doc.resolve())] > nl_scores[str(trap_doc.resolve())] * 10
+
+    # When the dense channel fails, hybrid falls back to ungated BM25 cleanly.
+    from vecgrep.backend.embed.base import EmbedBackendError
+
+    monkeypatch.setattr(
+        svc,
+        "_embed_query_with_failover",
+        lambda *_a, **_k: (_ for _ in ()).throw(EmbedBackendError("embed down")),
+    )
+    fallback_hits = svc.search(
+        "greenhouse pump heater valve", "notes", mode="hybrid", rerank=False, top_k=5
+    )
+    assert fallback_hits
+    assert fallback_hits[0].chunk_id == _chunk_id("notes", str(trap_doc.resolve()), 0)
+    assert fallback_hits[0].score > nl_scores[str(trap_doc.resolve())] * 10
+
+

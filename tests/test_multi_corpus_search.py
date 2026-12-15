@@ -381,3 +381,95 @@ def test_concurrent_cold_backend_resolution_builds_one_client(
         assert getattr(first_backend, "_inner", first_backend) is backend
 
     assert calls == 1
+
+
+def test_multi_corpus_hybrid_defers_abstention_and_applies_floor_slack(
+    svc, make_doc, monkeypatch
+) -> None:
+    from vecgrep.backend.service import (
+        MERGED_SCOPE_FLOOR_SLACK,
+        _cosine_floor,
+    )
+    from vecgrep.backend.store.qdrant_store import StoredHit
+
+    sem_doc = make_doc(
+        "target.md",
+        "Subsurface drainage tiles redirect spring runoff away from the apple grove.",
+    )
+    trap_doc = make_doc(
+        "trap.md",
+        "orchard floodwater control checklist orchard floodwater control notes",
+    )
+    svc.index(str(sem_doc), "a")
+    svc.index(str(trap_doc), "b")
+    for name in ("a", "b"):
+        corpus = svc.registry.get(name)
+        corpus.embed_model = "bge-m3"
+        svc.registry.upsert(corpus)
+
+    base_floor = _cosine_floor("bge-m3")
+    slack_floor = _cosine_floor("bge-m3", MERGED_SCOPE_FLOOR_SLACK)
+    assert 0.0 < slack_floor < base_floor
+    assert _cosine_floor("bge-m3", 10.0) == 0.0
+
+    # Place corpus `a`'s semantic hit inside the merged-scope slack band:
+    # rejected alone, admitted and rescued across corpora when corpus `b`
+    # does not abstain.
+    near_floor_cos = (base_floor + slack_floor) / 2.0
+    sem_src = str(sem_doc.resolve())
+    sem_text = sem_doc.read_text()
+
+    def fake_store_search(collection, *_args, **_kwargs):
+        if collection.endswith("__a"):
+            return [
+                StoredHit(
+                    score=near_floor_cos,
+                    chunk_text=sem_text,
+                    source_id=sem_src,
+                    source_text=sem_text,
+                    chunk_start=0,
+                    chunk_end=len(sem_text),
+                    chunk_index=0,
+                    metadata={},
+                    corpus="a",
+                )
+            ]
+        return []
+
+    monkeypatch.setattr(svc, "_embed_query_with_failover", lambda c, _q: [0.25] * c.dim)
+    monkeypatch.setattr(svc.store, "search", fake_store_search)
+
+    # Single-corpus search still enforces the strict floor and abstains.
+    assert (
+        svc.search(
+            "orchard floodwater control", "a", mode="hybrid", rerank=False, top_k=5
+        )
+        == []
+    )
+
+    # Multi-corpus hybrid search defers abstention and admits the slack band,
+    # letting `a`'s semantic hit outrank `b`'s gated lexical trap.
+    merged = svc.search(
+        "orchard floodwater control",
+        corpus_names=["a", "b"],
+        mode="hybrid",
+        rerank=False,
+        top_k=5,
+    )
+    assert merged
+    assert merged[0].corpus == "a"
+    assert merged[0].source_id == sem_src
+
+    # When every corpus in the scope abstains (no lexical or strong dense
+    # evidence anywhere), the merged search still returns empty.
+    assert (
+        svc.search(
+            "unrelated alpine telemetry question",
+            corpus_names=["a", "b"],
+            mode="hybrid",
+            rerank=False,
+            top_k=5,
+        )
+        == []
+    )
+

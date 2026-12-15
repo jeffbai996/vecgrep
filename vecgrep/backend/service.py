@@ -182,6 +182,15 @@ class _StageTimer:
         self.user_filters: list[str] | None = None
         self.effective_filters: list[str] | None = None
         self.raw_query: str | None = None
+        # Merged (multi-corpus) searches decide cross-channel abstention for
+        # the whole scope: corpora that would abstain alone are recorded here
+        # and their weak candidates kept only if another corpus answered.
+        self.defer_abstention = False
+        self.abstained: set[str] = set()
+
+    def mark_abstained(self, corpus_name: str) -> None:
+        with self._lock:
+            self.abstained.add(corpus_name)
 
     def add(self, stage: str, seconds: float) -> None:
         with self._lock:
@@ -405,6 +414,26 @@ def _bm25_store(home: Path | None, backend: str) -> BM25Store | BM25SqliteStore:
 # separate strong matches from weak single-term or near-floor hits.
 RRF_VECTOR_FLOOR = 0.30
 RRF_BM25_REL_FLOOR = 0.25
+# Residual BM25 weight for a non-literal query's lexical hit that the dense
+# channel rated as noise; the rest scales with (dense confidence)^2.
+LEXICAL_GATE_FLOOR = 0.03
+# Width (calibrated-pct points) of the lexical gate's decay below the best dense hit.
+LEXICAL_GATE_TAU = 5.0
+# Extra cosine-floor margin (COSINE_FLOOR_MARGIN units) for merged-scope
+# natural-language searches.
+MERGED_SCOPE_FLOOR_SLACK = 0.04
+
+_LITERAL_TOKEN_RE = re.compile(
+    r"[\"`]|\b\w*(?:[0-9_]\w*[A-Za-z]|[A-Za-z]\w*[0-9_])\w*\b|\b[a-z]+[A-Z]\w*|\b[A-Z][a-z0-9]+[A-Z]\w*|\w[.:/]\w"
+)
+
+
+def _is_literal_query(raw_query: str, symbols, structured_codes) -> bool:
+    """True when the query names literals (codes, identifiers, quoted
+    phrases, paths) whose exact lexical match is the primary evidence."""
+    if symbols or structured_codes:
+        return True
+    return bool(_LITERAL_TOKEN_RE.search(raw_query or ""))
 
 # Reciprocal Rank Fusion constant. 60 is the canonical value from the
 # original RRF paper; we expose it here as a single knob.
@@ -1841,6 +1870,7 @@ class VecgrepService:
         timer.user_filters = user_filters
         timer.effective_filters = effective_filters
         timer.raw_query = raw_query
+        timer.defer_abstention = len(corpora) > 1 and mode == "hybrid"
         if user_filters and _has_invalid_filter(user_filters):
             return SearchOutcome(
                 [],
@@ -1965,6 +1995,13 @@ class VecgrepService:
             r for r in results
             if not opt_in_hidden(r.metadata, r.source_id, user_filters)
         ]
+
+        if timer.abstained and not any(
+            r.corpus not in timer.abstained for r in results
+        ):
+            # Every corpus that produced candidates abstained on its own:
+            # the scope as a whole has no credible evidence.
+            results = []
 
         # Collapse near-duplicate chunks from the same source before selecting,
         # so adjacent sentence-windows and repeated messages (bot alert spam,
@@ -3257,6 +3294,19 @@ class VecgrepService:
         unique_q = list(dict.fromkeys(q_toks))
         q_set = set(unique_q)
         structured_codes = extract_structured_codes(raw_query)
+        symbols = extract_query_symbols(raw_query)
+        literal_query = _is_literal_query(raw_query, symbols, structured_codes)
+        # Merged natural-language searches judge dense noise at scope level
+        # (see _StageTimer.defer_abstention): a hard per-corpus cosine cliff
+        # would hide a near-floor semantic match in one corpus while keyword
+        # look-alikes in others still surface lexically. Admit a narrow band
+        # below the floor; they compete on calibrated confidence, and the
+        # scope-level abstention still drops everything when all are weak.
+        floor_slack = (
+            MERGED_SCOPE_FLOOR_SLACK
+            if mode == "hybrid" and timer.defer_abstention and not literal_query
+            else 0.0
+        )
         chunk_words: dict[str, list[str]] = {}
 
         def _chunk_words(cid: str, payload: dict) -> list[str]:
@@ -3388,7 +3438,7 @@ class VecgrepService:
                         )
                 # Drop sub-noise vector hits before they reach fusion (see
                 # COSINE_FLOOR_MARGIN). Gentle by default; keeps the real signal band.
-                floor = _cosine_floor(corpus.embed_model)
+                floor = _cosine_floor(corpus.embed_model, floor_slack)
                 if floor > 0.0:
                     hits_local = [h for h in hits_local if h.score >= floor]
                 hits_local = [
@@ -3437,7 +3487,6 @@ class VecgrepService:
         half_life = corpus.decay_half_life_days
         weight = getattr(corpus, "rank_weight", 1.0) or 1.0
         now = time.time()
-        symbols = extract_query_symbols(raw_query)
 
         if mode == "vector":
             scored_vec: list[tuple[float, int, StoredHit]] = []
@@ -3503,6 +3552,7 @@ class VecgrepService:
 
         cal_center, cal_slope = _calibration_for(corpus.embed_model)
         max_vec_pct = 0.0
+        vec_pct_by_id: dict[str, float] = {}
         for rank, hit in enumerate(vector_hits):
             cid = _id_for(hit)
             if not cid:
@@ -3510,6 +3560,7 @@ class VecgrepService:
             vec_pct = _cosine_to_pct(hit.score, center=cal_center, slope=cal_slope)
             if vec_pct > max_vec_pct:
                 max_vec_pct = vec_pct
+            vec_pct_by_id[cid] = vec_pct
             p_vec = vec_pct / 100.0
             vec_strength = RRF_VECTOR_FLOOR + (1.0 - RRF_VECTOR_FLOOR) * p_vec
             rrf[cid] = rrf.get(cid, 0.0) + vec_strength / (RRF_K + rank + 1)
@@ -3520,6 +3571,18 @@ class VecgrepService:
 
         max_bm25 = max((score for _, score, _ in bm25_hits), default=0.0)
         bm25_w = _bm25_fusion_weight(corpus)
+        # Dense-gated lexical evidence: for natural-language (non-literal)
+        # queries with a healthy, calibrated dense channel, a BM25 hit counts
+        # in proportion to how semantically plausible the dense channel finds
+        # the same chunk. Keyword-stuffed chunks the embedder rates as noise
+        # can no longer outvote a confident semantic match (within a corpus
+        # or across corpora). Literal queries (codes, identifiers, quoted
+        # phrases) keep full lexical weight.
+        gate_lexical = (
+            not vector_failed
+            and _cosine_floor(corpus.embed_model) > 0.0
+            and not literal_query
+        )
         # A lexical hit the (healthy) dense channel did not return above its
         # noise floor must match a minimum share of a long query's terms, or
         # carry one of its literal codes; otherwise it is incidental overlap.
@@ -3545,6 +3608,16 @@ class VecgrepService:
                 )
             else:
                 bm25_quality = RRF_BM25_REL_FLOOR * eff_cov
+            if gate_lexical:
+                p_dense = vec_pct_by_id.get(cid, 0.0) / 100.0
+                gate = LEXICAL_GATE_FLOOR + (1.0 - LEXICAL_GATE_FLOOR) * p_dense * p_dense
+                if p_dense > 0.0 and LEXICAL_GATE_TAU > 0.0:
+                    # Lexical credit also decays with the chunk's distance
+                    # below the best dense hit: a keyword look-alike clearly
+                    # less similar than the semantic leader must not borrow
+                    # the leader's rank.
+                    gate *= math.exp(-(max_vec_pct - p_dense * 100.0) / LEXICAL_GATE_TAU)
+                bm25_quality *= gate
             rrf[cid] = rrf.get(cid, 0.0) + (bm25_w * bm25_quality) / (RRF_K + rank + 1)
             sources.setdefault(cid, []).append("bm25")
             payloads_by_id.setdefault(cid, payload)
@@ -3568,7 +3641,9 @@ class VecgrepService:
                 )
             )
         ):
-            return []
+            if not timer.defer_abstention:
+                return []
+            timer.mark_abstained(corpus.name)
 
         # Recency decay: multiply each candidate's RRF score by its decay
         # factor BEFORE truncating to top_k, so a fresh chunk just outside the
@@ -5103,8 +5178,11 @@ def _calibration_for(model: str | None) -> tuple[float, float]:
     return CALIBRATION_CENTER, CALIBRATION_SLOPE
 
 
-def _cosine_floor(model: str | None) -> float:
+def _cosine_floor(model: str | None, slack: float = 0.0) -> float:
     """The minimum cosine a vector hit must clear to enter fusion.
+
+    `slack` widens the margin (same standardized units) for callers that
+    make the noise decision later with more context (merged-scope search).
 
     Applies COSINE_FLOOR_MARGIN in calibration-standardized units
     (scaled by CALIBRATION_SLOPE / slope) so models with narrower cosine
@@ -5115,7 +5193,7 @@ def _cosine_floor(model: str | None) -> float:
         return 0.0
     center, slope = _calibration_for(model)
     scale = (CALIBRATION_SLOPE / slope) if slope > 0 else 1.0
-    return max(0.0, center - COSINE_FLOOR_MARGIN * scale)
+    return max(0.0, center - (COSINE_FLOOR_MARGIN + slack) * scale)
 
 
 def _cosine_to_pct(
