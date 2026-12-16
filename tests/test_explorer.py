@@ -15,6 +15,32 @@ def _index(svc, path: Path, corpus: str = "library") -> None:
     svc.index(str(path), corpus)
 
 
+def test_explorer_cache_keeps_only_the_most_recent_corpora(svc, monkeypatch):
+    from vecgrep.backend import service
+    from vecgrep.backend.store.corpora import Corpus
+
+    monkeypatch.setattr(service, "_EXPLORER_CACHE_MAX_ENTRIES", 2)
+    builds = []
+
+    def records(name):
+        builds.append(name)
+        return []
+
+    monkeypatch.setattr(svc, "_discovery_records", records)
+    for name in ("a", "b", "c"):
+        svc.registry.upsert(Corpus(name, "stub", "stub-1", 16))
+    svc.explore("a")
+    svc.explore("b")
+    svc.explore("a")
+    svc.explore("c")
+
+    assert list(svc._explorer_cache) == ["a", "c"]
+    assert builds == ["a", "b", "c"]
+    svc.explore("b")
+    assert list(svc._explorer_cache) == ["c", "b"]
+    assert builds == ["a", "b", "c", "b"]
+
+
 def test_paged_leaf_results_preserve_ties_and_isolate_facets() -> None:
     from vecgrep.backend.explorer import build_catalog, list_catalog
 

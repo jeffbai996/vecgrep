@@ -311,6 +311,22 @@ def test_large_sqlite_mutations_checkpoint_without_changing_ranking(
     assert after_checkpoint == before_checkpoint
 
 
+def test_single_source_writes_use_autocheckpoint(tmp_path, monkeypatch):
+    lite = BM25SqliteStore(tmp_path)
+    checkpoint = []
+    monkeypatch.setattr(lite, "_checkpoint", lambda corpus, conn: checkpoint.append(corpus))
+    try:
+        lite.upsert("c", ["a"], ["alpha token"], [{"source_id": "/a"}])
+        lite.upsert("c", ["b"], ["beta token"], [{"source_id": "/b"}])
+        lite.delete_by_source("c", "/a")
+
+        with sqlite3.connect(tmp_path / "c.db") as reader:
+            assert reader.execute("SELECT cid FROM chunks").fetchall() == [("b",)]
+        assert checkpoint == []
+    finally:
+        lite.close_all()
+
+
 def test_sqlite_search_filter_clauses_handles_iso_and_numeric_timestamps(tmp_path):
     lite = BM25SqliteStore(tmp_path / "db")
     lite.upsert(
@@ -663,6 +679,6 @@ def test_bm25_sqlite_enables_mmap_on_disk(tmp_path):
     try:
         conn = lite._conn("c")
         mmap_size = int(conn.execute("PRAGMA mmap_size").fetchone()[0])
-        assert mmap_size >= 64 * 1024 * 1024
+        assert mmap_size == 32 * 1024 * 1024
     finally:
         lite.close_all()

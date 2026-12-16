@@ -107,6 +107,8 @@ def test_embedded_backup_restore_rebuilds_searchable_state(svc, make_doc, vg_hom
     svc.set_corpus_context(
         "notes", "Durable notes", ["facts"], ["live state"]
     )
+    original = svc.registry.get("notes")
+    assert original.sources and original.source_hashes
     svc.store.client.close()
 
     manager = BackupManager(Settings(home=vg_home))
@@ -125,6 +127,8 @@ def test_embedded_backup_restore_rebuilds_searchable_state(svc, make_doc, vg_hom
     assert metadata.description == "Durable notes"
     assert metadata.use_for == ["facts"]
     assert metadata.avoid_for == ["live state"]
+    assert metadata.sources == original.sources
+    assert metadata.source_hashes == original.source_hashes
     assert result["issues"] == []
     restored.store.client.close()
 

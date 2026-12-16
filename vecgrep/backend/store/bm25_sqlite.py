@@ -56,7 +56,7 @@ WAL_JOURNAL_SIZE_LIMIT_BYTES = max(
 )
 BM25_MMAP_SIZE_BYTES = max(
     0,
-    int(os.environ.get("VECGREP_BM25_MMAP_MB", "256")) * 1024 * 1024,
+    int(os.environ.get("VECGREP_BM25_MMAP_MB", "32")) * 1024 * 1024,
 )
 
 # FTS5 ranks with bm25(), which returns a NEGATIVE number where more negative
@@ -488,8 +488,7 @@ class BM25SqliteStore:
                 c.execute("PRAGMA synchronous=NORMAL")
                 c.execute(f"PRAGMA wal_autocheckpoint={WAL_AUTOCHECKPOINT_PAGES}")
                 c.execute(f"PRAGMA journal_size_limit={WAL_JOURNAL_SIZE_LIMIT_BYTES}")
-                if BM25_MMAP_SIZE_BYTES > 0:
-                    c.execute(f"PRAGMA mmap_size={BM25_MMAP_SIZE_BYTES}")
+                c.execute(f"PRAGMA mmap_size={BM25_MMAP_SIZE_BYTES}")
             c.execute("PRAGMA busy_timeout=10000")
             # Keep SQLite's own page cache small. The point of this backend is
             # that the index does NOT live in the process; a large cache here
@@ -634,7 +633,7 @@ class BM25SqliteStore:
         """Compatibility no-op for the pickle store's marker protocol."""
 
     @contextmanager
-    def bulk(self, corpus: str):
+    def bulk(self, corpus: str, *, checkpoint: bool = True):
         """Commit a multi-source update once, or roll it back as a unit."""
         with self._corpus_lock(corpus):
             conn = self._conn(corpus)
@@ -660,7 +659,8 @@ class BM25SqliteStore:
                 yield
                 conn.commit()
                 self._counts.pop(corpus, None)
-                self._checkpoint(corpus, conn)
+                if checkpoint:
+                    self._checkpoint(corpus, conn)
             except BaseException:
                 conn.rollback()
                 self._counts.pop(corpus, None)
@@ -844,7 +844,8 @@ class BM25SqliteStore:
                payloads: list[dict]) -> None:
         if not ids:
             return
-        with self.bulk(corpus):
+        # Routine source commits use SQLite's page-based WAL autocheckpoint.
+        with self.bulk(corpus, checkpoint=False):
             conn = self._conn(corpus)
             pos = self._next_pos(conn)
 
@@ -926,7 +927,6 @@ class BM25SqliteStore:
             conn.execute("DELETE FROM chunks WHERE source_id = ?", (source_id,))
             if corpus not in self._bulk:
                 conn.commit()
-                self._checkpoint(corpus, conn)
             self._counts.pop(corpus, None)
 
     def delete_ids(self, corpus: str, cids: list[str]) -> None:

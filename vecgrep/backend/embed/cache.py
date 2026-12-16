@@ -45,13 +45,15 @@ _CAP_WARN_FRACTION = 0.9
 # Buffering bounds the loss from an unclean exit to this interval's reads, which
 # costs nothing worse than a slightly stale victim choice.
 _TOUCH_FLUSH_SECONDS = float(os.environ.get("VECGREP_EMBED_CACHE_TOUCH_FLUSH_SECONDS", "300"))
+_TOUCH_FLUSH_FRACTION = 0.8
+_TOUCH_BUFFER_LIMIT_BELOW_THRESHOLD = 4096
 EMBED_CACHE_MMAP_SIZE_BYTES = max(
     0,
-    int(os.environ.get("VECGREP_EMBED_CACHE_MMAP_MB", "512")) * 1024 * 1024,
+    int(os.environ.get("VECGREP_EMBED_CACHE_MMAP_MB", "32")) * 1024 * 1024,
 )
 EMBED_CACHE_SIZE_KB = max(
     2000,
-    int(os.environ.get("VECGREP_EMBED_CACHE_SIZE_KB", "32768")),
+    int(os.environ.get("VECGREP_EMBED_CACHE_SIZE_KB", "8192")),
 )
 
 
@@ -148,8 +150,7 @@ class EmbedCache:
             self._conn.execute("PRAGMA busy_timeout=10000")
             self._conn.execute("PRAGMA temp_store=MEMORY")
             self._conn.execute(f"PRAGMA cache_size=-{EMBED_CACHE_SIZE_KB}")
-            if EMBED_CACHE_MMAP_SIZE_BYTES > 0:
-                self._conn.execute(f"PRAGMA mmap_size={EMBED_CACHE_MMAP_SIZE_BYTES}")
+            self._conn.execute(f"PRAGMA mmap_size={EMBED_CACHE_MMAP_SIZE_BYTES}")
         else:
             db_path.parent.mkdir(parents=True, exist_ok=True)
             # check_same_thread=False because the FastAPI server may serve
@@ -168,8 +169,7 @@ class EmbedCache:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA temp_store=MEMORY")
             self._conn.execute(f"PRAGMA cache_size=-{EMBED_CACHE_SIZE_KB}")
-            if EMBED_CACHE_MMAP_SIZE_BYTES > 0:
-                self._conn.execute(f"PRAGMA mmap_size={EMBED_CACHE_MMAP_SIZE_BYTES}")
+            self._conn.execute(f"PRAGMA mmap_size={EMBED_CACHE_MMAP_SIZE_BYTES}")
             self._conn.executescript(_SCHEMA)
             self._migrate_last_used()
             self._conn.execute(_LRU_INDEX)
@@ -182,7 +182,7 @@ class EmbedCache:
         self._cap_warned = False
         # Deferred LRU bookkeeping. See _TOUCH_FLUSH_SECONDS: hits accumulate
         # here and reach sqlite on a timer instead of one COMMIT per lookup.
-        self._pending_touch: dict[tuple[str, str], int] = {}
+        self._pending_touch: OrderedDict[tuple[str, str], int] = OrderedDict()
         self._last_flush = time.monotonic()
         # Bounded in-memory hot LRU keyed strictly by (identity, sha256_hex).
         # Never retains raw text; validated against SQLite (inode, data_version)
@@ -313,10 +313,34 @@ class EmbedCache:
                 # timer below flush; see _TOUCH_FLUSH_SECONDS.
                 now = self._now()
                 for sha in out:
-                    self._pending_touch[(identity, sha)] = now
-                if time.monotonic() - self._last_flush >= _TOUCH_FLUSH_SECONDS:
-                    self._flush_touches_locked()
+                    key = (identity, sha)
+                    self._pending_touch[key] = now
+                    self._pending_touch.move_to_end(key)
+                self._maybe_flush_touches_locked()
         return out
+
+    def _maybe_flush_touches_locked(self) -> None:
+        now = time.monotonic()
+        due = now - self._last_flush >= _TOUCH_FLUSH_SECONDS
+        if due and self._max_rows > 0 and self._approx_rows is None:
+            # A read-only workload can reach this point before its first put,
+            # or after a different process invalidates the row estimate.
+            try:
+                self._approx_rows = self._count_rows_locked()
+            except sqlite3.Error:
+                pass
+        if (self._max_rows > 0 and self._approx_rows is not None
+                and self._approx_rows >= self._max_rows * _TOUCH_FLUSH_FRACTION):
+            if due:
+                self._flush_touches_locked()
+            return
+
+        # Keep recent hits for explicit flushes or a sudden jump to eviction.
+        # Below the threshold the buffer otherwise has no periodic drain.
+        while len(self._pending_touch) > _TOUCH_BUFFER_LIMIT_BELOW_THRESHOLD:
+            self._pending_touch.popitem(last=False)
+        if due:
+            self._last_flush = now
 
     def _flush_touches_locked(self) -> None:
         """Persist buffered last_used stamps. Caller must hold self._lock.
@@ -331,7 +355,7 @@ class EmbedCache:
         if not self._pending_touch or self._read_only:
             self._pending_touch.clear()
             return
-        pending, self._pending_touch = self._pending_touch, {}
+        pending, self._pending_touch = self._pending_touch, OrderedDict()
         try:
             by_identity: dict[str, list[str]] = {}
             max_stamp: dict[str, int] = {}
@@ -464,7 +488,7 @@ class EmbedCache:
         if self._max_rows <= 0:
             return 0
         if self._approx_rows is None:
-            self._approx_rows = int(self._conn.execute("SELECT COUNT(*) FROM embed_cache").fetchone()[0])
+            self._approx_rows = self._count_rows_locked()
 
         threshold = self._max_rows * _CAP_WARN_FRACTION
         if self._approx_rows >= threshold:
@@ -489,7 +513,7 @@ class EmbedCache:
         # a victim, or eviction ranks by a stale last_used and drops exactly
         # the entries the deferral was meant to keep.
         self._flush_touches_locked()
-        total = int(self._conn.execute("SELECT COUNT(*) FROM embed_cache").fetchone()[0])
+        total = self._count_rows_locked()
         self._approx_rows = total
         if total <= self._max_rows:
             return 0
@@ -511,6 +535,9 @@ class EmbedCache:
         deleted = cur.rowcount if cur.rowcount != -1 else to_evict
         self._approx_rows = total - deleted
         return deleted
+
+    def _count_rows_locked(self) -> int:
+        return int(self._conn.execute("SELECT COUNT(*) FROM embed_cache").fetchone()[0])
 
     def stats(self) -> dict:
         with self._lock:

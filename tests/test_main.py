@@ -1,11 +1,64 @@
 from __future__ import annotations
 
+import os
+import threading
+
 import anyio.to_thread
 import pytest
 from fastapi.testclient import TestClient
 
 from vecgrep.backend import config as cfg_mod
-from vecgrep.backend.main import create_app
+from vecgrep.backend.main import _backup_loop, create_app
+
+
+def test_backup_loop_reloads_settings_only_when_config_changes(vg_home, monkeypatch):
+    from vecgrep.backend.backup import BackupScheduler
+
+    config = cfg_mod.get_settings().config_file
+    polls = []
+    reads = []
+    load_json = cfg_mod._load_json
+
+    def track_read(path):
+        reads.append(path)
+        return load_json(path)
+
+    def record_poll(scheduler):
+        polls.append((scheduler.enabled, scheduler.local_time))
+
+    def create_config():
+        config.write_text('{"backup_enabled":true,"backup_time":"04:00"}')
+
+    def replace_config():
+        replacement = config.with_suffix(".tmp")
+        replacement.write_text('{"backup_enabled":true,"backup_time":"05:00"}')
+        stat = config.stat()
+        os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        replacement.replace(config)
+
+    steps = iter((None, None, create_config, None, replace_config, config.unlink))
+    stop = threading.Event()
+
+    def wait(timeout):
+        assert timeout == 30
+        try:
+            step = next(steps)
+        except StopIteration:
+            return True
+        if step is not None:
+            step()
+        return False
+
+    monkeypatch.setattr(stop, "wait", wait)
+    monkeypatch.setattr(cfg_mod, "_load_json", track_read)
+    monkeypatch.setattr(BackupScheduler, "run_if_due", record_poll)
+    _backup_loop(stop, config)
+
+    assert reads == [config] * 4
+    assert polls == [
+        (False, "03:00"), (False, "03:00"), (True, "04:00"),
+        (True, "04:00"), (True, "05:00"), (False, "03:00"),
+    ]
 
 # ── test_cors_boundary ──
 

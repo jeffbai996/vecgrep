@@ -21,6 +21,7 @@ import time
 import uuid
 import zipfile
 from collections.abc import Callable, Iterator
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
@@ -35,6 +36,7 @@ from .config import (
     _load_json,
 )
 from .service import VecgrepService, _collection_for
+from .store.corpora import CorpusRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -259,8 +261,9 @@ class BackupManager:
 
         with tempfile.TemporaryDirectory(dir=self.settings.home, prefix=".backup-") as tmp:
             staging = Path(tmp)
-            corpora_raw = _load_json(self.settings.corpora_file)
-            _atomic_write_json(staging / "corpora.json", corpora_raw)
+            corpora = CorpusRegistry(self.settings.corpora_file).list()
+            # Keep the archive self-contained and readable by older restores.
+            _atomic_write_json(staging / "corpora.json", {c.name: asdict(c) for c in corpora})
             raw_config = _load_json(self.settings.config_file)
             safe_config = {key: value for key, value in raw_config.items() if key in EDITABLE_FIELDS}
             _atomic_write_json(staging / "config.json", safe_config)
@@ -271,12 +274,12 @@ class BackupManager:
 
             corpus_entries = []
             service = None
-            if corpora_raw:
+            if corpora:
                 service = self.service_factory()
                 snapshotter = QdrantSnapshots(self.settings, service)
                 snapshot_dir = staging / "snapshots"
                 snapshot_dir.mkdir()
-                for corpus in service.registry.list():
+                for corpus in corpora:
                     snapshot_format, snapshot_path = snapshotter.create(corpus.name, snapshot_dir)
                     corpus_entries.append({
                         "name": corpus.name,
@@ -415,7 +418,9 @@ class BackupManager:
                 if secret in current_config:
                     restored_config[secret] = current_config[secret]
             _atomic_write_json(self.settings.config_file, restored_config)
-            _atomic_write_json(self.settings.corpora_file, _load_json(staging / "corpora.json"))
+            CorpusRegistry(self.settings.corpora_file).restore_inline(
+                _load_json(staging / "corpora.json")
+            )
             aliases = staging / "aliases.json"
             if aliases.exists():
                 os.replace(aliases, self.settings.home / "aliases.json")
@@ -437,7 +442,8 @@ class BackupManager:
 
             service = self.service_factory()
             if hasattr(service, "_explorer_cache"):
-                service._explorer_cache.clear()
+                with service._explorer_cache_lock:
+                    service._explorer_cache.clear()
 
             snapshotter = QdrantSnapshots(self.settings, service)
             all_corpora = manifest.get("corpora", [])

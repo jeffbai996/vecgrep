@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import multiprocessing
-from dataclasses import asdict
+import os
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -228,6 +229,89 @@ def test_a_new_corpus_is_written_even_on_a_fresh_registry(tmp_path):
     reg.upsert(_corpus())
     assert path.exists()
     assert CorpusRegistry(path, in_memory=False).has("c")
+
+
+def test_legacy_sources_migrate_to_compact_sidecars(tmp_path, monkeypatch):
+    path = tmp_path / "corpora.json"
+    sources = [f"/archive/session-{i:04}.md" for i in range(2000)]
+    first = _corpus("first", sources=sources, source_hashes={sid: "a" * 64 for sid in sources})
+    second = _corpus("second", sources=["/different.md"], source_hashes={"/different.md": "b"})
+    legacy = json.dumps({c.name: asdict(c) for c in (first, second)}, indent=2)
+    path.write_text(legacy)
+
+    writer = CorpusRegistry(path)
+    assert writer.get("first") == first
+    assert path.read_text() == legacy
+    writer.upsert(first)  # A legacy registry migrates on its first save.
+
+    assert path.stat().st_size < len(legacy) * 0.05
+    metadata = json.loads(path.read_text())
+    assert all("sources" not in c and "source_hashes" not in c for c in metadata.values())
+    sidecars = {
+        name: tmp_path / "corpora_sources" / f"{entry['source_ref']}.json"
+        for name, entry in metadata.items()
+    }
+    first_text = sidecars["first"].read_text()
+    assert first_text == json.dumps(json.loads(first_text), separators=(",", ":"))
+
+    reads = []
+    original_read = Path.read_text
+
+    def track_read(file, *args, **kwargs):
+        reads.append(file)
+        return original_read(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", track_read)
+    reader = CorpusRegistry(path)
+    assert reader.list(include_sources=False)[0].sources == []
+    assert reads == [path]
+    assert reader.get("second") == second
+    assert reads == [path, sidecars["second"]]
+
+    registry_inode = path.stat().st_ino
+    writer.upsert(first)
+    assert path.stat().st_ino == registry_inode
+    assert reads == [path, sidecars["second"]]
+
+    writer.upsert(replace(first, description="new context"))
+    assert sorted((tmp_path / "corpora_sources").iterdir()) == sorted(sidecars.values())
+    neighbour_inode = sidecars["second"].stat().st_ino
+    changed = replace(first, description="new context", source_hashes={sources[0]: "c"})
+    writer.upsert(changed)
+    assert not sidecars["first"].exists()
+    assert sidecars["second"].stat().st_ino == neighbour_inode
+    assert reader.get("first") == changed
+    assert reader.get("second") == second
+    assert reads.count(sidecars["second"]) == 1
+
+    writer.delete("first")
+    assert not reader.has("first")
+    assert list((tmp_path / "corpora_sources").iterdir()) == [sidecars["second"]]
+
+
+def test_sidecar_commit_failure_leaves_old_generation_readable(tmp_path, monkeypatch):
+    path = tmp_path / "corpora.json"
+    before = _corpus(sources=["before"], source_hashes={"before": "old"})
+    after = _corpus(sources=["after"], source_hashes={"after": "new"})
+    registry = CorpusRegistry(path)
+    registry.upsert(before)
+    previous_files = set((tmp_path / "corpora_sources").iterdir())
+    real_replace = os.replace
+
+    def fail_registry_replace(src, dst):
+        if dst == path:
+            raise OSError("cannot publish registry")
+        real_replace(src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", fail_registry_replace)
+        with pytest.raises(OSError, match="cannot publish registry"):
+            registry.upsert(after)
+
+    assert set((tmp_path / "corpora_sources").iterdir()) == previous_files
+    assert registry.get("c") == CorpusRegistry(path).get("c") == before
+    registry.upsert(after)
+    assert CorpusRegistry(path).get("c") == after
 
 
 def test_reload_if_needed_skips_lock_when_stat_matches(tmp_path):

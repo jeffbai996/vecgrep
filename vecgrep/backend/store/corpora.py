@@ -12,7 +12,9 @@ import os
 import re
 import tempfile
 import threading
-from dataclasses import asdict, dataclass, field, fields
+import uuid
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from ..mutation import CorpusLocks
@@ -107,142 +109,208 @@ def _copy_corpus(c: Corpus, *, include_sources: bool = True) -> Corpus:
     )
 
 
+_CORPUS_FIELDS = {f.name for f in fields(Corpus)}
+_SOURCE_FIELDS = {"sources", "source_hashes"}
+_METADATA_FIELDS = tuple(f.name for f in fields(Corpus) if f.name not in _SOURCE_FIELDS)
+_SOURCE_REF = "source_ref"
+_SOURCE_VERSION = re.compile(r"[0-9a-f]{32}")
+
+
+def _sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            json.dump(data, handle, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+        _sync_directory(path.parent)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name)
+
+
 class CorpusRegistry:
     def __init__(self, path: Path, locks: CorpusLocks | None = None,
                  *, in_memory: bool = False) -> None:
         self.path = path
-        self._path_str = str(path)
         self.in_memory = in_memory
         self.locks = locks or CorpusLocks(path.parent / "locks")
-        # corpus name -> pending entry while deferred_saves() is open
+        self.sources_dir = path.parent / "corpora_sources"
         self._deferred: dict[str, Corpus | None] = {}
+        self._pending_save: dict[str, Corpus | None] = {}
         self._corpora: dict[str, Corpus] = {}
+        self._legacy_inline: set[str] = set()
+        self._source_refs: dict[str, str] = {}
+        self._source_cache: dict[str, tuple[list[str], dict[str, str]]] = {}
         self._cache_lock = threading.RLock()
         self._loaded_stat: tuple[int, int, int] | None = None
-        self._loaded: bool = False
+        self._loaded = False
         if not in_memory:
             with self.locks.registry_read():
-                self._load()
-                self._loaded = True
-                self._loaded_stat = self._file_stat()
+                self._refresh_locked()
 
     def _file_stat(self) -> tuple[int, int, int] | None:
         try:
-            st = os.stat(self._path_str)
-            return (st.st_mtime_ns, st.st_size, st.st_ino)
-        except OSError:
+            st = self.path.stat()
+        except FileNotFoundError:
             return None
+        return st.st_mtime_ns, st.st_size, st.st_ino
 
-    def _load(self) -> None:
-        if not self.path.exists():
-            return
-        try:
-            data = json.loads(self.path.read_text())
-        except json.JSONDecodeError as exc:
-            # The file exists but is unparseable — almost always a torn read of a
-            # concurrent (previously non-atomic) write. DO NOT fall back to {}:
-            # an empty load here would let the next upsert save an empty registry
-            # over good data, silently dropping every corpus. Raise so the caller
-            # aborts the mutation and the on-disk registry stays intact. Paired
-            # with the atomic _save below, a torn read is now transient, not fatal.
-            raise CorpusError(
-                f"corpus registry at {self.path} is unreadable ({exc}); "
-                "refusing to load an empty registry over it"
-            ) from exc
-        known = {f.name for f in fields(Corpus)}
-        for name, payload in data.items():
-            self._corpora[name] = Corpus(
-                **{k: v for k, v in payload.items() if k in known}
-            )
-        self._loaded_stat = self._file_stat()
+    def _load(self, stat: tuple[int, int, int] | None) -> None:
+        corpora, refs, legacy = {}, {}, set()
+        if stat is not None:
+            try:
+                data = json.loads(self.path.read_text())
+            except json.JSONDecodeError as exc:
+                # An empty fallback could erase every corpus on the next upsert.
+                raise CorpusError(
+                    f"corpus registry at {self.path} is unreadable ({exc}); "
+                    "refusing to load an empty registry over it"
+                ) from exc
+            for name, payload in data.items():
+                corpus = Corpus(**{k: v for k, v in payload.items() if k in _CORPUS_FIELDS})
+                corpora[name] = corpus
+                if _SOURCE_REF in payload:
+                    ref = payload[_SOURCE_REF]
+                    if not isinstance(ref, str) or not _SOURCE_VERSION.fullmatch(ref):
+                        raise CorpusError(f"invalid source reference for corpus {name!r}")
+                    refs[name] = ref
+                elif _SOURCE_FIELDS.intersection(payload):
+                    legacy.add(name)
+        self._corpora = corpora
+        self._legacy_inline = legacy
+        self._source_refs = refs
+        self._retain_referenced_sources()
+        self._loaded_stat = stat
+        self._loaded = True
 
-    def _reload_if_needed(self) -> None:
+    def _refresh_locked(self) -> None:
+        stat = self._file_stat()
+        if not self._loaded or stat != self._loaded_stat:
+            self._load(stat)
+
+    def _retain_referenced_sources(self) -> None:
+        self._source_cache = {
+            ref: self._source_cache[ref]
+            for ref in self._source_refs.values() if ref in self._source_cache
+        }
+
+    def _sources_for(self, name: str) -> tuple[list[str], dict[str, str]]:
+        ref = self._source_refs.get(name)
+        if ref is None:
+            corpus = self._corpora[name]
+            return corpus.sources, corpus.source_hashes
+        if ref not in self._source_cache:
+            path = self.sources_dir / f"{ref}.json"
+            try:
+                data = json.loads(path.read_text())
+                sources, hashes = data["sources"], data["source_hashes"]
+                if not isinstance(sources, list) or not isinstance(hashes, dict):
+                    raise TypeError("invalid source fields")
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise CorpusError(f"source data for corpus {name!r} is unreadable ({exc})") from exc
+            self._source_cache[ref] = sources, hashes
+        return self._source_cache[ref]
+
+    @contextlib.contextmanager
+    def _read_state(
+        self, *, include_sources: bool = False, name: str | None = None
+    ) -> Iterator[None]:
         with self._cache_lock:
-            if self.in_memory:
+            refs: Iterable[str] = self._source_refs.values()
+            if name is not None:
+                ref = self._source_refs.get(name)
+                refs = (ref,) if ref is not None else ()
+            if self.in_memory or (
+                self._loaded and self._file_stat() == self._loaded_stat
+                and (not include_sources or all(ref in self._source_cache for ref in refs))
+            ):
+                yield
                 return
-            stat = self._file_stat()
-            if self._loaded and stat == self._loaded_stat:
-                return
+        # A cold sidecar read holds the registry generation in place so a
+        # concurrent writer cannot retire the referenced file mid-read.
         with self.locks.registry_read(), self._cache_lock:
-            stat = self._file_stat()
-            if not self._loaded or stat != self._loaded_stat:
-                self._corpora = {}
-                self._load()
-                self._loaded = True
-                self._loaded_stat = self._file_stat()
-
-    def _reload(self, *, force: bool = False) -> None:
-        """Replace in-memory state with the current on-disk state.
-
-        Called right before a mutation so a long-lived process (e.g. the search
-        server) doesn't clobber another writer's changes (e.g. a CLI index) with
-        a stale in-memory copy. This was a real bug: migrate/index writes done
-        by the CLI were silently reverted when the running server next saved.
-        """
-        if force:
-            with self.locks.registry_read(), self._cache_lock:
-                self._corpora = {}
-                self._load()
-                self._loaded = True
-                self._loaded_stat = self._file_stat()
-        else:
-            self._reload_if_needed()
-
-    def _on_disk_text(self) -> str | None:
-        """Current file contents, or None if unreadable for any reason.
-
-        None always means "write it": a missing, truncated or permission-denied
-        file must never be mistaken for "already up to date".
-        """
-        try:
-            return self.path.read_text()
-        except OSError:
-            return None
+            self._refresh_locked()
+            yield
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._cache_lock:
-            payload = {name: asdict(c) for name, c in self._corpora.items()}
-        # Atomic write: serialize to a temp file in the same dir, fsync, then
-        # os.replace (atomic on POSIX). A crashed/half-finished save can no
-        # longer leave a truncated corpora.json for the next reader to choke on
-        # — the root of the recurring "corpora vanished" losses. Mirrors
-        # config._atomic_write_json, which this used to lack.
-        text = json.dumps(payload, indent=2, sort_keys=True)
-        # Skip a byte-identical rewrite. The registry is saved once per indexed
-        # source so each journal record has a full recovery boundary, and a
-        # no-op re-ingest walks every source without changing any of them --
-        # which used to cost the whole file (2.2 MB on a real install) plus two
-        # fsyncs per source, for zero new information. Comparing first is one
-        # read of a file the OS already has cached.
-        if self._on_disk_text() == text:
-            with self._cache_lock:
-                self._loaded_stat = self._file_stat()
+        """Publish changed sidecars before atomically committing their references."""
+        corpora = self._corpora.copy()
+        refs = self._source_refs.copy()
+        updates = {name: corpora[name] for name in self._legacy_inline} | self._pending_save
+        sidecars = {}
+        for name, corpus in updates.items():
+            if corpus is None:
+                corpora.pop(name, None)
+                refs.pop(name, None)
+                continue
+
+            corpora[name] = _copy_corpus(corpus, include_sources=False)
+            source_data = corpus.sources, corpus.source_hashes
+            if not any(source_data):
+                refs.pop(name, None)
+            elif name not in refs or self._sources_for(name) != source_data:
+                ref = uuid.uuid4().hex
+                refs[name] = ref
+                sidecars[ref] = list(corpus.sources), dict(corpus.source_hashes)
+
+        if (self._loaded_stat is not None and not self._legacy_inline
+                and refs == self._source_refs and corpora == self._corpora):
             return
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(self.path.parent), prefix=self.path.name + ".", suffix=".tmp"
-        )
+
+        payload = {}
+        for name, corpus in corpora.items():
+            metadata = {key: getattr(corpus, key) for key in _METADATA_FIELDS}
+            if name in refs:
+                metadata[_SOURCE_REF] = refs[name]
+            payload[name] = metadata
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with os.fdopen(fd, "w") as handle:
-                handle.write(text)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_name, self.path)
-            # Persist the directory entry as well as the file contents. This is
-            # the difference between atomic visibility and crash durability.
-            dir_fd = os.open(self.path.parent, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-            with self._cache_lock:
-                self._loaded_stat = self._file_stat()
+            if sidecars and not self.sources_dir.is_dir():
+                self.sources_dir.mkdir(mode=0o700)
+                _sync_directory(self.path.parent)
+            for ref, (sources, hashes) in sidecars.items():
+                _atomic_write_json(
+                    self.sources_dir / f"{ref}.json", {"sources": sources, "source_hashes": hashes}
+                )
+            _atomic_write_json(self.path, payload)
         except BaseException:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+            # If the commit did not become visible, its staged sidecars can
+            # be removed. After a replace followed by an fsync error, keep
+            # both generations for recovery and refresh from disk on retry.
+            if self._file_stat() == self._loaded_stat:
+                self._remove_sidecars(sidecars)
             raise
+
+        retired = set(self._source_refs.values()) - set(refs.values())
+        self._corpora = corpora
+        self._legacy_inline.clear()
+        self._source_refs = refs
+        self._source_cache.update(sidecars)
+        self._retain_referenced_sources()
+        self._loaded_stat = self._file_stat()
+        self._remove_sidecars(retired)
+
+    def _remove_sidecars(self, refs: Iterable[str]) -> None:
+        for ref in refs:
+            with contextlib.suppress(OSError):
+                (self.sources_dir / f"{ref}.json").unlink(missing_ok=True)
+
+    def _apply(self, changes: dict[str, Corpus | None]) -> None:
+        self._pending_save = changes
+        try:
+            self._save()
+        finally:
+            self._pending_save = {}
 
     @staticmethod
     def validate_user_name(name: object) -> None:
@@ -259,118 +327,71 @@ class CorpusRegistry:
             return
         CorpusRegistry.validate_user_name(name)
 
+    def _copy_entry(self, name: str, *, include_sources: bool) -> Corpus:
+        pending = self._deferred.get(name)
+        if pending is not None:
+            return _copy_corpus(pending, include_sources=include_sources)
+        if name not in self._corpora:
+            raise CorpusError(f"No such corpus: {name}")
+        corpus = _copy_corpus(self._corpora[name], include_sources=False)
+        if include_sources:
+            sources, hashes = self._sources_for(name)
+            corpus.sources = list(sources)
+            corpus.source_hashes = dict(hashes)
+        return corpus
+
     def list(self, *, include_sources: bool = True) -> list[Corpus]:
-        if self.in_memory:
-            with self._cache_lock:
-                return sorted(
-                    (_copy_corpus(c, include_sources=include_sources) for c in self._corpora.values()),
-                    key=lambda c: c.name,
-                )
-        with self._cache_lock:
-            if self._loaded and self._file_stat() == self._loaded_stat:
-                return sorted(
-                    (_copy_corpus(c, include_sources=include_sources) for c in self._corpora.values()),
-                    key=lambda c: c.name,
-                )
-        self._reload_if_needed()
-        with self._cache_lock:
+        with self._read_state(include_sources=include_sources):
+            names = self._corpora.keys() | {
+                name for name, corpus in self._deferred.items() if corpus is not None
+            }
             return sorted(
-                (_copy_corpus(c, include_sources=include_sources) for c in self._corpora.values()),
+                (self._copy_entry(name, include_sources=include_sources) for name in names),
                 key=lambda c: c.name,
             )
 
     def get(self, name: str, *, include_sources: bool = True) -> Corpus:
-        if self.in_memory:
-            with self._cache_lock:
-                if name not in self._corpora:
-                    raise CorpusError(f"No such corpus: {name}")
-                return _copy_corpus(self._corpora[name], include_sources=include_sources)
-        # A deferred entry is the truth for this process until it lands; the
-        # file only lags it. Readers in this process (the journal-retire check
-        # that compares BM25 rows to chunk_count) must see the live one.
-        with self._cache_lock:
-            pending = self._deferred.get(name)
-            if pending is not None:
-                return _copy_corpus(pending, include_sources=include_sources)
-            if self._loaded and self._file_stat() == self._loaded_stat:
-                if name not in self._corpora:
-                    raise CorpusError(f"No such corpus: {name}")
-                return _copy_corpus(self._corpora[name], include_sources=include_sources)
-        self._reload_if_needed()
-        with self._cache_lock:
-            pending = self._deferred.get(name)
-            if pending is not None:
-                return _copy_corpus(pending, include_sources=include_sources)
-            if name not in self._corpora:
-                raise CorpusError(f"No such corpus: {name}")
-            return _copy_corpus(self._corpora[name], include_sources=include_sources)
+        with self._read_state(include_sources=include_sources, name=name):
+            return self._copy_entry(name, include_sources=include_sources)
 
     def has(self, name: str) -> bool:
-        if self.in_memory:
-            with self._cache_lock:
-                return name in self._corpora
-        with self._cache_lock:
-            if self._deferred.get(name) is not None:
-                return True
-            if self._loaded and self._file_stat() == self._loaded_stat:
-                return name in self._corpora
-        self._reload_if_needed()
-        with self._cache_lock:
+        with self._read_state():
             return self._deferred.get(name) is not None or name in self._corpora
 
     @contextlib.contextmanager
-    def deferred_saves(self, name: str):
-        """Hold this corpus's upserts in memory and write corpora.json once.
+    def deferred_saves(self, name: str) -> Iterator[None]:
+        """Persist this corpus's pending upserts once at the end of an index run.
 
-        An index run upserts the registry after every source, and each save
-        rewrites the whole file with two fsyncs: on a real install that was
-        2.4 MB per source, 15% of everything an index run put on disk
-        (2026-09-13). The caller holds the corpus write lock for the whole
-        run, so nothing else can move this entry meanwhile, and a crash loses
-        only hashes that recovery rebuilds from Qdrant anyway. Other corpora
-        keep saving immediately. The pending entry lands on exit, exception
-        or not, so partial progress is never thrown away.
+        The caller holds the corpus write lock. Other corpora keep saving
+        immediately. Partial progress is saved even on an exceptional exit.
         """
-        if self.in_memory or name in self._deferred:
+        with self._cache_lock:
+            defer_here = not self.in_memory and name not in self._deferred
+            if defer_here:
+                self._deferred[name] = None
+        if not defer_here:
             yield
             return
-        with self._cache_lock:
-            self._deferred[name] = None
         try:
             yield
         finally:
             with self._cache_lock:
                 pending = self._deferred.pop(name, None)
             if pending is not None:
-                with self.locks.registry_write():
-                    self._reload(force=True)
-                    with self._cache_lock:
-                        self._corpora[name] = pending
-                    self._save()
-                    with self._cache_lock:
-                        self._loaded_stat = self._file_stat()
+                self.upsert(pending)
 
     def upsert(self, c: Corpus) -> None:
         self.validate_name(c.name)
-        if self.in_memory:
-            with self._cache_lock:
-                self._corpora[c.name] = _copy_corpus(c)
-            return
         with self._cache_lock:
-            if c.name in self._deferred:
-                self._deferred[c.name] = _copy_corpus(c)
+            if self.in_memory:
                 self._corpora[c.name] = _copy_corpus(c)
                 return
-        # The lock spans reload -> modify -> replace. Atomic replace alone kept
-        # readers from seeing torn JSON but still allowed two writers to reload
-        # the same generation and silently clobber one another.
-        with self.locks.registry_write():
-            self._reload(force=True)
-            with self._cache_lock:
-                self._corpora[c.name] = _copy_corpus(c)
-            self._save()
-            with self._cache_lock:
-                self._loaded_stat = self._file_stat()
+            if c.name in self._deferred:
+                self._deferred[c.name] = _copy_corpus(c)
+                return
+        with self.locks.registry_write(), self._cache_lock:
+            self._refresh_locked()
+            self._apply({c.name: c})
 
     def delete(self, name: str) -> None:
         if self.in_memory:
@@ -379,16 +400,20 @@ class CorpusRegistry:
                     raise CorpusError(f"No such corpus: {name}")
                 del self._corpora[name]
             return
-        with self.locks.registry_write():
-            self._reload(force=True)
-            with self._cache_lock:
-                if name not in self._corpora:
-                    raise CorpusError(f"No such corpus: {name}")
-                del self._corpora[name]
-            self._save()
-            with self._cache_lock:
-                self._loaded_stat = self._file_stat()
+        with self.locks.registry_write(), self._cache_lock:
+            self._refresh_locked()
+            if name not in self._corpora:
+                raise CorpusError(f"No such corpus: {name}")
+            self._apply({name: None})
 
-    # Aliases
+    def restore_inline(self, data: dict) -> None:
+        """Restore a self-contained backup, replacing the active registry."""
+        with self.locks.registry_write(), self._cache_lock:
+            self._refresh_locked()
+            changes: dict[str, Corpus | None] = dict.fromkeys(self._corpora)
+            for name, payload in data.items():
+                changes[name] = Corpus(**{k: v for k, v in payload.items() if k in _CORPUS_FIELDS})
+            self._apply(changes)
+
     _write = _save
     save = upsert

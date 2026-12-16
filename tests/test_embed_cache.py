@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import os
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, cast
 
@@ -562,25 +565,60 @@ def test_touches_flush_once_the_interval_elapses(tmp_path, monkeypatch, clock_st
     now = clock_start
     monkeypatch.setattr(cache_module.time, "monotonic", lambda: now)
     monkeypatch.setattr(cache_module, "_TOUCH_FLUSH_SECONDS", 300.0)
-    cache = EmbedCache(tmp_path / "embed.db")
-    cache.put_many("id", ["warm"], [[1.0]])
-    cache._conn.execute("UPDATE embed_cache SET last_used = 0")
+    cache = EmbedCache(tmp_path / "embed.db", max_rows=5)
+    cache.put_many("id", ["warm", "a", "b", "c"], [[1.0]] * 4)
+    cache._conn.execute("UPDATE embed_cache SET last_used = 0 WHERE text_sha = ?",
+                        (EmbedCache._sha("warm"),))
     cache._conn.commit()
 
     cache.get_many("id", ["warm"])
-    (stored,) = cache._conn.execute("SELECT last_used FROM embed_cache").fetchone()
+    def stamp():
+        return cache._conn.execute("SELECT last_used FROM embed_cache WHERE text_sha = ?",
+                                   (EmbedCache._sha("warm"),)).fetchone()[0]
+
+    stored = stamp()
     assert stored == 0  # still buffered
 
     now = clock_start + 299.0
     cache.get_many("id", ["warm"])
-    (stored,) = cache._conn.execute("SELECT last_used FROM embed_cache").fetchone()
+    stored = stamp()
     assert stored == 0  # do not flush before the interval
 
     now = clock_start + 300.0
     cache.get_many("id", ["warm"])
 
-    (stored,) = cache._conn.execute("SELECT last_used FROM embed_cache").fetchone()
+    stored = stamp()
     assert stored > 0
+
+
+def test_periodic_touches_skip_low_capacity_after_reopen(tmp_path, monkeypatch):
+    from vecgrep.backend.embed import cache as cache_module
+
+    db = tmp_path / "embed.db"
+    writer = EmbedCache(db, max_rows=5)
+    writer.put_many("id", ["warm", "a", "b"], [[1.0]] * 3)
+    writer._conn.execute("UPDATE embed_cache SET last_used = 0")
+    writer._conn.commit()
+    now = 0.0
+    monkeypatch.setattr(cache_module.time, "monotonic", lambda: now)
+    monkeypatch.setattr(cache_module, "_TOUCH_FLUSH_SECONDS", 300.0)
+    cache = EmbedCache(db, max_rows=5)
+    statements = []
+    cache._conn.set_trace_callback(statements.append)
+    try:
+        now = 300.0
+        assert cache.get_many("id", ["warm"])
+        assert cache._approx_rows == 3
+        assert not any("UPDATE embed_cache" in sql for sql in statements)
+
+        writer.put_many("id", ["c"], [[1.0]])
+        now = 600.0
+        assert cache.get_many("id", ["warm"])
+        assert cache._approx_rows == 4
+        assert any("UPDATE embed_cache" in sql for sql in statements)
+    finally:
+        cache.close()
+        writer.close()
 
 
 def test_put_many_refuses_all_zero_vectors(tmp_path):
@@ -876,8 +914,32 @@ def test_embed_cache_enables_mmap_and_cache_size(tmp_path):
     ro = EmbedCache(db_path, read_only=True)
     try:
         for conn in (rw._conn, ro._conn):
-            assert int(conn.execute("PRAGMA mmap_size").fetchone()[0]) >= 64 * 1024 * 1024
-            assert int(conn.execute("PRAGMA cache_size").fetchone()[0]) <= -16000
+            assert int(conn.execute("PRAGMA mmap_size").fetchone()[0]) == 32 * 1024 * 1024
+            assert int(conn.execute("PRAGMA cache_size").fetchone()[0]) == -8192
     finally:
         ro.close()
         rw.close()
+
+
+def test_sqlite_mmap_and_embed_cache_size_environment_overrides(tmp_path):
+    script = """
+import sys
+from pathlib import Path
+from vecgrep.backend.embed.cache import EmbedCache
+from vecgrep.backend.store.bm25_sqlite import BM25SqliteStore
+
+root = Path(sys.argv[1])
+cache = EmbedCache(root / 'embed.db')
+bm25 = BM25SqliteStore(root / 'bm25')
+assert cache._conn.execute('PRAGMA mmap_size').fetchone()[0] == 0
+assert cache._conn.execute('PRAGMA cache_size').fetchone()[0] == -4096
+assert bm25._conn('c').execute('PRAGMA mmap_size').fetchone()[0] == 4 * 1024 * 1024
+cache.close()
+bm25.close_all()
+"""
+    subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        env={**os.environ, "VECGREP_EMBED_CACHE_MMAP_MB": "0", "VECGREP_EMBED_CACHE_SIZE_KB": "4096",
+             "VECGREP_BM25_MMAP_MB": "4"},
+        check=True,
+    )

@@ -18,6 +18,7 @@ import time
 import uuid
 import weakref
 from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -521,6 +522,7 @@ _SECONDS_PER_DAY = 86400.0
 # Texts gathered across documents before one prewarm embed call: eight
 # 64-text windows, enough to keep two or three overflow hosts busy at once.
 _PREWARM_BATCH = 512
+_EXPLORER_CACHE_MAX_ENTRIES = 16
 
 # Lowest multiplier recency decay may apply (1.0 disables decay's effect,
 # 0.0 restores the pre-2026-08 unfloored curve). 0.5 measured best on the
@@ -680,9 +682,10 @@ class VecgrepService:
         # Source-level explorer catalogs live in a compact, disposable SQLite
         # sidecar. Cache their rendered tree by corpus generation; canonical
         # search data remains Qdrant + BM25.
-        self._explorer_cache: dict[
-            str, tuple[tuple[float, int, int], ExplorerCatalog]
-        ] = {}
+        self._explorer_cache: OrderedDict[str, tuple[CatalogGeneration, ExplorerCatalog]] = (
+            OrderedDict()
+        )
+        self._explorer_cache_lock = threading.Lock()
         # Embedding cache lives on disk except in ephemeral mode. Wrapping
         # is opt-in per backend in _backend_for() so tests / mocks can
         # bypass it by sticking a backend directly into _backend_cache.
@@ -1016,7 +1019,7 @@ class VecgrepService:
             chunker = self.chunker(chunker_name)
             context_store = (contextualize.ContextStore.default()
                              if corpus_name in contextualize.enabled_corpora() else None)
-            docs = _expand(source, adapter, include=include)
+            docs = _expand(source, adapter, include=include, exclude_dir=self.registry.sources_dir)
             recorded_hashes = corpus.source_hashes if corpus is not None else {}
             max_rows = getattr(self._embed_cache, "_max_rows", 0)
             # Texts from several documents share one embed call, so a backlog
@@ -1375,7 +1378,7 @@ class VecgrepService:
             total_docs = 0
             total_chunks = 0
             skipped = 0
-            docs = _expand(source, adapter, include=include)
+            docs = _expand(source, adapter, include=include, exclude_dir=self.registry.sources_dir)
             # A multi-source index (a directory) defers the BM25 sidecar write to
             # the end of the batch: persisting per source re-pickled the whole
             # growing index N times (O(N^2) bytes -- see BM25Store.bulk).
@@ -2477,13 +2480,19 @@ class VecgrepService:
     def _explorer_catalog_for(self, corpus_name: str) -> ExplorerCatalog:
         corpus = self.registry.get(corpus_name, include_sources=False)
         generation = self._explorer_generation(corpus)
-        cached = self._explorer_cache.get(corpus.name)
-        if cached is not None and cached[0] == generation:
-            return cached[1]
+        with self._explorer_cache_lock:
+            cached = self._explorer_cache.get(corpus.name)
+            if cached is not None and cached[0] == generation:
+                self._explorer_cache.move_to_end(corpus.name)
+                return cached[1]
 
         records = self._discovery_records(corpus.name)
         catalog = build_catalog(records)
-        self._explorer_cache[corpus.name] = (generation, catalog)
+        with self._explorer_cache_lock:
+            self._explorer_cache[corpus.name] = (generation, catalog)
+            self._explorer_cache.move_to_end(corpus.name)
+            if len(self._explorer_cache) > _EXPLORER_CACHE_MAX_ENTRIES:
+                self._explorer_cache.popitem(last=False)
         return catalog
 
     @staticmethod
@@ -2491,7 +2500,8 @@ class VecgrepService:
         return corpus.updated_at, corpus.doc_count, corpus.chunk_count
 
     def _drop_explorer_catalog(self, corpus_name: str) -> None:
-        self._explorer_cache.pop(corpus_name, None)
+        with self._explorer_cache_lock:
+            self._explorer_cache.pop(corpus_name, None)
         try:
             self.explorer_store.drop(corpus_name)
         except Exception as exc:  # noqa: BLE001 -- Provider failures are propagated or reported here without stranding concurrent corpus work.
@@ -3993,7 +4003,8 @@ class VecgrepService:
                     corpus_name,
                     exc,
                 )
-            self._explorer_cache.pop(corpus.name, None)
+            with self._explorer_cache_lock:
+                self._explorer_cache.pop(corpus.name, None)
             record["phase"] = "bm25_done"
             self.mutations.write(record)
             target.doc_count = len(target.sources)
@@ -5073,7 +5084,9 @@ _IGNORED_WALK_DIRS = frozenset({
 })
 
 
-def _expand(source: str, adapter, include: str | None = None) -> list[Document]:
+def _expand(
+    source: str, adapter, include: str | None = None, *, exclude_dir: Path | None = None
+) -> list[Document]:
     """Adapters yield one or more docs. For directories, walk and re-detect.
 
     A directory path: walk recursively, dispatch each file through detect_adapter
@@ -5085,9 +5098,15 @@ def _expand(source: str, adapter, include: str | None = None) -> list[Document]:
     if p and p.is_dir():
         docs: list[Document] = []
         candidates: list[Path] = []
+        excluded = None
+        if exclude_dir is not None:
+            walk_root = p.resolve()
+            exclude_dir = exclude_dir.resolve()
+            if exclude_dir.is_relative_to(walk_root):
+                excluded = p / exclude_dir.relative_to(walk_root)
         for root, dirs, files in os.walk(p):
-            dirs[:] = sorted(d for d in dirs if d not in _IGNORED_WALK_DIRS)
             root_path = Path(root)
+            dirs[:] = sorted(d for d in dirs if d not in _IGNORED_WALK_DIRS and root_path / d != excluded)
             for fname in sorted(files):
                 if include and not fnmatch.fnmatch(fname, include):
                     continue

@@ -113,6 +113,35 @@ class _McpBareDelegate:
         await self._app(scope, receive, send)
 
 
+def _backup_loop(stop: threading.Event, config_file: Path) -> None:
+    from .backup import BackupManager, BackupScheduler
+    from .config import load_settings
+
+    settings = None
+    config_version = None
+    while not stop.wait(30):
+        try:
+            try:
+                stat = config_file.stat()
+                version = (stat.st_mtime_ns, stat.st_ino)
+            except FileNotFoundError:
+                version = None
+            if settings is None or version != config_version:
+                settings = load_settings()
+                config_version = version
+            scheduler = BackupScheduler(
+                BackupManager(settings),
+                enabled=settings.backup_enabled,
+                frequency=settings.backup_frequency,
+                local_time=settings.backup_time,
+                weekday=settings.backup_weekday,
+                retention=settings.backup_retention,
+            )
+            scheduler.run_if_due()
+        except Exception as exc:  # noqa: BLE001 -- A failed poll can retry on the next tick.
+            logger.error("scheduled backup failed: %s", exc)
+
+
 def create_app() -> FastAPI:
     mcp_http_app = _try_build_mcp_http_app()
 
@@ -129,13 +158,12 @@ def create_app() -> FastAPI:
         # needs. Must be set here, inside the running loop: the limiter is a
         # contextvar-scoped object that doesn't exist until a loop is active,
         # so setting it from serve() before uvicorn starts has no effect.
-        import anyio
+        from anyio.to_thread import current_default_thread_limiter
 
         from .config import get_settings as _get_settings
 
-        anyio.to_thread.current_default_thread_limiter().total_tokens = (
-            _get_settings().thread_pool_size
-        )
+        settings = _get_settings()
+        current_default_thread_limiter().total_tokens = settings.thread_pool_size
 
         # Start loading the cross-encoder now, in the background, so the
         # first search that wants it does not pay the load inside a
@@ -155,27 +183,12 @@ def create_app() -> FastAPI:
             logger.warning("reranker warm-up could not start: %s", exc)
 
         stop = threading.Event()
-
-        def _backup_loop() -> None:
-            from .backup import BackupManager, BackupScheduler
-            from .config import get_settings
-
-            while not stop.wait(30):
-                settings = get_settings()
-                scheduler = BackupScheduler(
-                    BackupManager(settings),
-                    enabled=settings.backup_enabled,
-                    frequency=settings.backup_frequency,
-                    local_time=settings.backup_time,
-                    weekday=settings.backup_weekday,
-                    retention=settings.backup_retention,
-                )
-                try:
-                    scheduler.run_if_due()
-                except Exception as exc:  # noqa: BLE001 -- Optional transport, warm-up and background cleanup failures are reported without stopping the app.
-                    logger.error("scheduled backup failed: %s", exc)
-
-        backup_thread = threading.Thread(target=_backup_loop, name="vecgrep-backups", daemon=True)
+        backup_thread = threading.Thread(
+            target=_backup_loop,
+            args=(stop, settings.config_file),
+            name="vecgrep-backups",
+            daemon=True,
+        )
         backup_thread.start()
         try:
             if mcp_http_app is not None:

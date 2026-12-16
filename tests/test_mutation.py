@@ -495,6 +495,8 @@ def test_registry_is_saved_once_per_index_run_not_once_per_source(svc, make_doc,
     # (updated_at moves); it must not go back to once per source
     _, _, skipped = svc.index(str(folder), "notes")
     assert skipped == docs and saves["n"] <= 2
+    sidecars = svc.registry.sources_dir
+    assert not any(Path(sid).is_relative_to(sidecars) for sid in svc.registry.get("notes").sources)
 
 # ── test_search_lock_timeout ──
 
