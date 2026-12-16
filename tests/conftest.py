@@ -6,11 +6,18 @@ tmp_path, isolated from any real ~/.vecgrep on the dev box.
 """
 from __future__ import annotations
 
+import hashlib
 import os
+import shutil
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+
+# NumPy is imported by the service. One BLAS thread per worker also leaves
+# room for tests that start a fresh interpreter under xdist.
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
 from vecgrep.backend import config as cfg_mod
 from vecgrep.backend.embed.base import EmbedBackend
@@ -48,7 +55,7 @@ class StubEmbed(EmbedBackend):
 
 
 @pytest.fixture(autouse=True)
-def _fresh_rerank_score_cache() -> Iterator[None]:
+def _isolated_reranker(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """The cross-encoder score cache is module state and outlives a test.
 
     Left alone, one test that scores ("q", five chunks) makes the next test
@@ -58,6 +65,9 @@ def _fresh_rerank_score_cache() -> Iterator[None]:
     scored. Every test starts with an empty cache.
     """
     from vecgrep.backend import rerank
+
+    # HTTP lifespan tests must not load model weights into shared caches.
+    monkeypatch.setattr(rerank, "warm_at_boot", lambda: False)
     rerank.clear_score_cache()
     yield
     rerank.clear_score_cache()
@@ -76,6 +86,25 @@ PINNED_GOOGLE_REDIRECTS = [
 @pytest.fixture(autouse=True)
 def _pinned_google_connector(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OAUTH_GOOGLE_REDIRECT_URIS", " ".join(PINNED_GOOGLE_REDIRECTS))
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _tokenizer_cache(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Give each worker its own writable tiktoken cache."""
+    cache = tmp_path_factory.mktemp("tiktoken")
+    default_cache = str(Path(tempfile.gettempdir()) / "data-gym-cache")
+    existing = os.environ.get("TIKTOKEN_CACHE_DIR", os.environ.get("DATA_GYM_CACHE_DIR", default_cache))
+    if existing:
+        # Reuse the public vocabulary when cached. Tiktoken verifies its hash
+        # and handles any replacement inside the worker's directory.
+        url = b"https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+        key = hashlib.sha1(url, usedforsecurity=False).hexdigest()
+        source = Path(existing) / key
+        if source.is_file():
+            shutil.copyfile(source, cache / key)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TIKTOKEN_CACHE_DIR", str(cache))
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -113,19 +142,27 @@ def stub_backend() -> StubEmbed:
 
 @pytest.fixture
 def svc(vg_home: Path, stub_backend: StubEmbed) -> Iterator[VecgrepService]:
-    """A VecgrepService with the stub embedding pre-injected."""
+    """An in-memory service for tests that exercise one service instance."""
+    service = VecgrepService(ephemeral=True)
+    service._backend_cache["auto"] = stub_backend
+    try:
+        yield service
+    finally:
+        service.store.client.close()
+
+
+@pytest.fixture
+def persistent_svc(vg_home: Path, stub_backend: StubEmbed) -> Iterator[VecgrepService]:
+    """A disk-backed service for persistence, recovery and embedding cache tests."""
     from vecgrep.backend.embed.cache import CachedBackend
 
     s = VecgrepService(ephemeral=False)
     assert s._embed_cache is not None
     s._backend_cache["auto"] = CachedBackend(stub_backend, s._embed_cache)
-    yield s
-    # Best-effort qdrant cleanup so the next test's fixture doesn't trip
-    # the single-process lock when running in the same pytest session.
     try:
+        yield s
+    finally:
         s.store.client.close()
-    except Exception:  # noqa: BLE001, S110 -- Teardown must not mask the test result if a backend close fails.
-        pass
 
 
 @pytest.fixture

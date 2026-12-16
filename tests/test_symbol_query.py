@@ -118,11 +118,11 @@ def test_a_bm25_rebuild_keeps_qualified_names_searchable(svc, tmp_path) -> None:
     assert _hits(svc) == before
 
 
-def test_journal_recovery_keeps_qualified_names_searchable(svc, tmp_path, monkeypatch) -> None:
-    src = _index_orders(svc, tmp_path)
-    before = _hits(svc)
-    assert _definition(svc) in before
-    real = svc.bm25.upsert
+def test_journal_recovery_keeps_qualified_names_searchable(persistent_svc, tmp_path, monkeypatch) -> None:
+    src = _index_orders(persistent_svc, tmp_path)
+    before = _hits(persistent_svc)
+    assert _definition(persistent_svc) in before
+    real = persistent_svc.bm25.upsert
     calls: list[int] = []
 
     def fails_once(*args, **kwargs):
@@ -133,23 +133,23 @@ def test_journal_recovery_keeps_qualified_names_searchable(svc, tmp_path, monkey
 
     # Qdrant accepts the next source and the BM25 half fails, leaving the
     # journal at qdrant_done for recovery to finish.
-    monkeypatch.setattr(svc.bm25, "upsert", fails_once)
+    monkeypatch.setattr(persistent_svc.bm25, "upsert", fails_once)
     (src / "extra.py").write_text("VALUE = 1\n", encoding="utf-8")
     try:
-        svc.index(str(src), "code", chunker_name="code_symbol")
+        persistent_svc.index(str(src), "code", chunker_name="code_symbol")
     except Exception:  # noqa: BLE001, S110 -- The following assertions verify recovery after the injected indexing failure.
         pass
-    monkeypatch.setattr(svc.bm25, "upsert", real)
+    monkeypatch.setattr(persistent_svc.bm25, "upsert", real)
     assert calls, "the simulated failure never ran"
-    assert "code" in svc.recover_pending_mutations()
-    assert set(before) <= set(_hits(svc))
+    assert "code" in persistent_svc.recover_pending_mutations()
+    assert set(before) <= set(_hits(persistent_svc))
 
 
-def test_a_cache_sweep_keeps_the_vectors_code_chunks_were_embedded_with(svc, tmp_path) -> None:
-    src = _index_orders(svc, tmp_path)
-    stub = svc._backend_cache["auto"]._inner
-    svc.cache_sweep()
+def test_a_cache_sweep_keeps_the_vectors_code_chunks_were_embedded_with(persistent_svc, tmp_path) -> None:
+    src = _index_orders(persistent_svc, tmp_path)
+    stub = persistent_svc._backend_cache["auto"]._inner
+    persistent_svc.cache_sweep()
     calls = type(stub).calls
-    svc.delete_corpus("code")
-    svc.index(str(src), "code", chunker_name="code_symbol")
+    persistent_svc.delete_corpus("code")
+    persistent_svc.index(str(src), "code", chunker_name="code_symbol")
     assert type(stub).calls == calls, "the sweep deleted vectors the re-index needed"

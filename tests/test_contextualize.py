@@ -414,7 +414,7 @@ def test_reindex_ready_batches_sources_by_corpus_and_chunker(store):
     assert store.counts() == {"contexts": 6}
 
 
-def test_index_many_writes_corpora_json_once_per_batch(svc, make_doc, monkeypatch):
+def test_index_many_writes_corpora_json_once_per_batch(persistent_svc, make_doc, monkeypatch):
     from vecgrep.backend.store.corpora import CorpusRegistry
 
     files = [
@@ -431,7 +431,7 @@ def test_index_many_writes_corpora_json_once_per_batch(svc, make_doc, monkeypatc
         return orig_save(self)
 
     monkeypatch.setattr(CorpusRegistry, "_save", counting_save)
-    docs, chunks, skipped = svc.index_many(files, "notes", force=True)
+    docs, chunks, skipped = persistent_svc.index_many(files, "notes", force=True)
     assert docs == 3
     assert chunks >= 3
     assert skipped == 0
@@ -518,30 +518,30 @@ def _finish_contexts(text="Streaming on the media PC."):
 
 
 def test_a_context_refresh_embeds_before_it_takes_the_write_lock(
-        svc, stub_backend, make_doc, monkeypatch):
+        persistent_svc, stub_backend, make_doc, monkeypatch):
     monkeypatch.setenv("VECGREP_CONTEXT_CORPORA", "c")
     path = make_doc("d.md", "The encoder stalled on the box.")
-    svc.index(str(path), "c")
+    persistent_svc.index(str(path), "c")
     _finish_contexts()
-    calls = _embeds_with_lock_state(svc, stub_backend)
-    assert svc.index(str(path), "c", refresh=True)[2] == 0
+    calls = _embeds_with_lock_state(persistent_svc, stub_backend)
+    assert persistent_svc.index(str(path), "c", refresh=True)[2] == 0
     assert calls and not any(writing for _, writing in calls)
-    payloads = [p for _, p in svc.store.iter_payloads(_collection_for("c"))]
+    payloads = [p for _, p in persistent_svc.store.iter_payloads(_collection_for("c"))]
     assert payloads and all(p["search_text"].startswith("Streaming on the media PC.\n\n")
                             for p in payloads)
 
 
 def test_a_batch_refresh_embeds_before_it_takes_the_write_lock(
-        svc, stub_backend, make_doc, monkeypatch):
+        persistent_svc, stub_backend, make_doc, monkeypatch):
     monkeypatch.setenv("VECGREP_CONTEXT_CORPORA", "c")
     paths = [str(make_doc(f"d{i}.md", f"The encoder stalled on box {i}.")) for i in range(3)]
-    svc.index_many(paths, "c")
+    persistent_svc.index_many(paths, "c")
     _finish_contexts()
-    calls = _embeds_with_lock_state(svc, stub_backend)
-    docs, _chunks, skipped = svc.index_many(paths, "c", refresh=True)
+    calls = _embeds_with_lock_state(persistent_svc, stub_backend)
+    docs, _chunks, skipped = persistent_svc.index_many(paths, "c", refresh=True)
     assert (docs, skipped) == (3, 0)
     assert calls and not any(writing for _, writing in calls)
-    payloads = [p for _, p in svc.store.iter_payloads(_collection_for("c"))]
+    payloads = [p for _, p in persistent_svc.store.iter_payloads(_collection_for("c"))]
     assert len(payloads) >= 3 and all(
         p["search_text"].startswith("Streaming on the media PC.\n\n") for p in payloads)
 

@@ -8,6 +8,7 @@ from typing import Any, cast
 import pytest
 
 from vecgrep.backend import rerank as rr
+from vecgrep.backend.rerank import warm_at_boot
 
 
 class _Connection:
@@ -349,13 +350,13 @@ def test_idle_zero_disables_retirement(monkeypatch):
 def test_boot_warm_is_skipped_when_worker_is_lazy(monkeypatch):
     monkeypatch.setattr(rr, "RERANK_WORKER_ENABLED", True)
     monkeypatch.setattr(rr, "RERANK_WORKER_IDLE_S", 600.0)
-    assert rr.warm_at_boot() is False
+    assert warm_at_boot() is False
 
     monkeypatch.setattr(rr, "RERANK_WORKER_IDLE_S", 0.0)
-    assert rr.warm_at_boot() is True     # a worker that never retires is worth pre-warming
+    assert warm_at_boot() is True     # a worker that never retires is worth pre-warming
 
     monkeypatch.setattr(rr, "RERANK_WORKER_ENABLED", False)
-    assert rr.warm_at_boot() is True     # in-process model: boot warm stays as it was
+    assert warm_at_boot() is True     # in-process model: boot warm stays as it was
 
 
 def test_fresh_pressure_signal_is_fail_open_for_missing_stale_or_bad_data(

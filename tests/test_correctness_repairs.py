@@ -93,12 +93,12 @@ def test_embedder_initialization_failure_reports_keyword_fallback(svc, make_doc,
     assert outcome.results and outcome.warnings[0].code == 'vector_unavailable'
 
 
-def test_cached_zero_ingestion_vector_is_not_a_query(svc, monkeypatch):
+def test_cached_zero_ingestion_vector_is_not_a_query(persistent_svc, monkeypatch):
     from vecgrep.backend.embed.base import EmbedBackendError
-    inner = svc._backend_cache['auto']._inner
+    inner = persistent_svc._backend_cache['auto']._inner
     monkeypatch.setattr(inner, 'embed_one', lambda text: [0.0] * inner.dim)
     with pytest.raises(EmbedBackendError):
-        svc._backend_cache['auto'].embed_one('query')
+        persistent_svc._backend_cache['auto'].embed_one('query')
 
 
 def test_http_dependency_error_does_not_expose_exception_detail(svc, make_doc, monkeypatch):
@@ -130,7 +130,7 @@ def test_http_dependency_error_does_not_expose_exception_detail(svc, make_doc, m
 
 @pytest.mark.parametrize('backend', ['pickle', 'sqlite'])
 def test_incremental_transcript_keeps_short_corrections_without_duplicates(tmp_path, backend):
-    from tests.test_retrieval_fixture import FixtureEmbedder
+    from tests.retrieval_fixture import FixtureEmbedder
     from vecgrep.backend.config import Settings
     from vecgrep.backend.service import VecgrepService
     svc = VecgrepService(Settings(home=tmp_path/'state', qdrant_url=None, bm25_backend=backend))

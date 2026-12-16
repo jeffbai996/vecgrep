@@ -175,14 +175,14 @@ def test_incremental_index_cannot_mark_a_partial_legacy_catalog_complete(
     ]
 
 
-def test_source_catalog_tracks_reindex_and_delete(svc, tmp_path) -> None:
+def test_source_catalog_tracks_reindex_and_delete(persistent_svc, tmp_path) -> None:
     source = tmp_path / "record.md"
     source.write_text(
         "---\nsource_kind: memory\ntitle: First title\ntags: [ops]\n---\n\nShort.",
         encoding="utf-8",
     )
-    svc.index(str(source), "library", chunker_name="fixed_token")
-    before = svc.explore("library", path=["Memories"])["documents"][0]
+    persistent_svc.index(str(source), "library", chunker_name="fixed_token")
+    before = persistent_svc.explore("library", path=["Memories"])["documents"][0]
     assert before["name"] == "First title"
     assert before["tags"] == ["ops"]
 
@@ -191,16 +191,16 @@ def test_source_catalog_tracks_reindex_and_delete(svc, tmp_path) -> None:
         + "expanded content " * 2_000,
         encoding="utf-8",
     )
-    svc.index(str(source), "library", chunker_name="fixed_token", force=True)
-    svc._explorer_cache.clear()
-    after = svc.explore("library", path=["Memories"])["documents"][0]
+    persistent_svc.index(str(source), "library", chunker_name="fixed_token", force=True)
+    persistent_svc._explorer_cache.clear()
+    after = persistent_svc.explore("library", path=["Memories"])["documents"][0]
     assert after["name"] == "Second title"
     assert after["tags"] == ["design"]
     assert after["chunk_count"] > before["chunk_count"]
 
-    svc.delete_source("library", str(source))
-    svc._explorer_cache.clear()
-    assert svc.explore("library")["recent_documents"] == []
+    persistent_svc.delete_source("library", str(source))
+    persistent_svc._explorer_cache.clear()
+    assert persistent_svc.explore("library")["recent_documents"] == []
 
 
 def test_explorer_organizes_channel_corpora_by_channel_and_month(svc, tmp_path) -> None:

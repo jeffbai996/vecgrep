@@ -814,25 +814,25 @@ def _seed(tmp_path: Path) -> Path:
     return root
 
 
-def test_cache_sweep_keeps_every_live_chunk_and_drops_the_rest(svc, tmp_path: Path) -> None:
+def test_cache_sweep_keeps_every_live_chunk_and_drops_the_rest(persistent_svc, tmp_path: Path) -> None:
     root = _seed(tmp_path)
-    svc.index(str(root), "docs")
-    cache: EmbedCache = svc._embed_cache
-    identity = svc._backend_cache["auto"]._inner.identity
+    persistent_svc.index(str(root), "docs")
+    cache: EmbedCache = persistent_svc._embed_cache
+    identity = persistent_svc._backend_cache["auto"]._inner.identity
     before = sum(cache.stats().values())
     assert before > 0
     # an orphan under the live identity and a whole identity no corpus uses
     cache.put_many(identity, ["orphaned chunk text"], [[1.0] * 16])
     cache.put_many("ollama:retired-model", ["anything"], [[1.0] * 16])
-    plan = svc.cache_sweep(dry_run=True)
+    plan = persistent_svc.cache_sweep(dry_run=True)
     assert plan["deleted"] == {identity: 1, "ollama:retired-model": 1}
     assert plan["kept"][identity] == before
     assert sum(cache.stats().values()) == before + 2, "dry run deletes nothing"
-    done = svc.cache_sweep()
+    done = persistent_svc.cache_sweep()
     assert done["deleted"] == {identity: 1, "ollama:retired-model": 1}
     assert cache.stats() == {identity: before}
     # every live chunk text is still a hit
-    texts = [pl["text"] for _pid, pl in svc.store.iter_payloads("vecgrep__docs", include_payload_fields={"text"})]
+    texts = [pl["text"] for _pid, pl in persistent_svc.store.iter_payloads("vecgrep__docs", include_payload_fields={"text"})]
     assert texts and len(cache.get_many(identity, texts)) == len(set(texts))
 
 # ── test_embed_cache_shutdown_flush ──

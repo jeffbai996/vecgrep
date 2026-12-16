@@ -65,20 +65,20 @@ def test_doctor_reports_aliases_even_without_a_registered_canonical_path(svc, tm
     }]
 
 
-def test_fix_does_not_choose_or_delete_an_alias(svc, tmp_path, stub_backend):
-    _move_to_symlink(svc, tmp_path)
-    before = svc.registry.get("fixture")
-    vectors = svc.store.source_counts("vecgrep__fixture")
-    lexical = list(svc.bm25.iter_sources("fixture"))
+def test_fix_does_not_choose_or_delete_an_alias(persistent_svc, tmp_path, stub_backend):
+    _move_to_symlink(persistent_svc, tmp_path)
+    before = persistent_svc.registry.get("fixture")
+    vectors = persistent_svc.store.source_counts("vecgrep__fixture")
+    lexical = list(persistent_svc.bm25.iter_sources("fixture"))
     calls = stub_backend.calls
 
-    actions = svc.reconcile(reindex=True, corpora={"fixture"})
+    actions = persistent_svc.reconcile(reindex=True, corpora={"fixture"})
 
     assert actions == [{"corpus": "fixture", "kind": "source_path_aliases",
                         "action": "needs_source_deduplication"}]
-    assert svc.registry.get("fixture") == before
-    assert svc.store.source_counts("vecgrep__fixture") == vectors
-    assert list(svc.bm25.iter_sources("fixture")) == lexical
+    assert persistent_svc.registry.get("fixture") == before
+    assert persistent_svc.store.source_counts("vecgrep__fixture") == vectors
+    assert list(persistent_svc.bm25.iter_sources("fixture")) == lexical
     assert stub_backend.calls == calls
 
 
@@ -164,10 +164,10 @@ def run_in_process(monkeypatch):
     pytest.param(False, False, id="real-process"),
     pytest.param(True, True, id="in-process-with-fix"),
 ])
-def test_cli_reports_aliases_and_refuses_a_healthy_exit(svc, tmp_path, request, fix, in_process):
+def test_cli_reports_aliases_and_refuses_a_healthy_exit(persistent_svc, tmp_path, request, fix, in_process):
     run = request.getfixturevalue("run_in_process") if in_process else _run_in_subprocess
-    _move_to_symlink(svc, tmp_path)
-    svc.store.client.close()
+    _move_to_symlink(persistent_svc, tmp_path)
+    persistent_svc.store.client.close()
     args = ["doctor", "--corpus", "fixture", "--require-healthy"]
     if fix:
         args.append("--fix")

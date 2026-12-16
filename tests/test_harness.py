@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from tests import eval_harness as eh
+from tests.retrieval_fixture import evaluate
 from vecgrep.eval import harness
 from vecgrep.eval.gold import GoldCase, load_gold
 from vecgrep.eval.metrics import score_case, summarize
@@ -52,6 +53,13 @@ def test_entry_id_patterns_match_whole_stem_only() -> None:
 
 def _hit(sid: str, pct: float) -> dict:
     return {"source_id": sid, "similarity_pct": pct}
+
+
+def test_representative_search_fixture(tmp_path):
+    for row in evaluate(tmp_path).values():
+        assert row['hit@1'] == 100.0
+        assert row['mrr'] == 1.0
+        assert row['neg_fp_rate'] == 0.0
 
 
 def test_scoring_is_source_level_and_dedups_chunks() -> None:
@@ -142,16 +150,16 @@ def test_run_config_maps_logical_corpus_and_reports(svc, tmp_path: Path) -> None
     assert md.startswith("| config |") and "| t |" in md
 
 
-def test_drop_only_touches_eval_corpora(svc, tmp_path: Path) -> None:
+def test_drop_only_touches_eval_corpora(persistent_svc, tmp_path: Path) -> None:
     root = _seed(tmp_path)
-    svc.index(str(root), "chats")
-    harness.build_side_by_side(svc, "chats", "eval-chats-a")
-    harness.build_side_by_side(svc, "chats", "eval-chats-b")
-    dropped = harness.drop_eval_corpora(svc, ["eval-chats-b"])
+    persistent_svc.index(str(root), "chats")
+    harness.build_side_by_side(persistent_svc, "chats", "eval-chats-a")
+    harness.build_side_by_side(persistent_svc, "chats", "eval-chats-b")
+    dropped = harness.drop_eval_corpora(persistent_svc, ["eval-chats-b"])
     assert dropped == ["eval-chats-b"]
-    assert svc.registry.has("eval-chats-a") and svc.registry.has("chats")
-    assert harness.drop_eval_corpora(svc) == ["eval-chats-a"]
-    assert svc.registry.has("chats")
+    assert persistent_svc.registry.has("eval-chats-a") and persistent_svc.registry.has("chats")
+    assert harness.drop_eval_corpora(persistent_svc) == ["eval-chats-a"]
+    assert persistent_svc.registry.has("chats")
 
 
 # ── store options the harness can build with ────────────────────────────────

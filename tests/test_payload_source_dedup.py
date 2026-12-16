@@ -292,16 +292,16 @@ def test_bm25_payload_without_source_text_still_yields_context(svc, make_doc) ->
     assert any(r.context_before or r.context_after for r in results)
 
 
-def test_recovery_rebuild_preserves_source_hashes(svc, make_doc) -> None:
+def test_recovery_rebuild_preserves_source_hashes(persistent_svc, make_doc) -> None:
     """Recovery hashes each source from its full text. With one carrier per
     source that still has to resolve -- a hash over a truncated doc would
     make every source look changed and force a full re-index."""
-    src = _index(svc, make_doc)
+    src = _index(persistent_svc, make_doc)
     import hashlib
 
     expected = hashlib.sha256(TRANSCRIPT.encode("utf-8")).hexdigest()
-    svc._recover_corpus_locked("dedup")
-    corpus = svc.registry.get("dedup")
+    persistent_svc._recover_corpus_locked("dedup")
+    corpus = persistent_svc.registry.get("dedup")
     assert corpus.source_hashes.get(src) == expected
 
 

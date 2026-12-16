@@ -101,15 +101,15 @@ def test_scheduler_disabled_and_deduplicates_same_slot(vg_home: Path) -> None:
     assert second is None
 
 
-def test_embedded_backup_restore_rebuilds_searchable_state(svc, make_doc, vg_home: Path) -> None:
+def test_embedded_backup_restore_rebuilds_searchable_state(persistent_svc, make_doc, vg_home: Path) -> None:
     source = make_doc("notes.txt", "alpha recovery marker")
-    svc.index(str(source), "notes")
-    svc.set_corpus_context(
+    persistent_svc.index(str(source), "notes")
+    persistent_svc.set_corpus_context(
         "notes", "Durable notes", ["facts"], ["live state"]
     )
-    original = svc.registry.get("notes")
+    original = persistent_svc.registry.get("notes")
     assert original.sources and original.source_hashes
-    svc.store.client.close()
+    persistent_svc.store.client.close()
 
     manager = BackupManager(Settings(home=vg_home))
     archive = manager.create()

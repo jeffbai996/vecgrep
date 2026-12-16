@@ -46,13 +46,6 @@ def evaluate(root: Path) -> dict:
     return rows
 
 
-def test_representative_search_fixture(tmp_path):
-    for row in evaluate(tmp_path).values():
-        assert row['hit@1'] == 100.0
-        assert row['mrr'] == 1.0
-        assert row['neg_fp_rate'] == 0.0
-
-
 if __name__ == '__main__':
     import json
     import tempfile

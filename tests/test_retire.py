@@ -25,11 +25,11 @@ NOW = datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc)
 
 
 @pytest.fixture
-def direct(svc, vg_home, monkeypatch):
+def direct(persistent_svc, vg_home, monkeypatch):
     pytest.importorskip("mcp")
     from vecgrep.mcp import server as S
     monkeypatch.setenv("VECGREP_DIRECT_WRITE_CORPUS", "external")
-    monkeypatch.setattr(S, "_svc", lambda: svc)
+    monkeypatch.setattr(S, "_svc", lambda: persistent_svc)
     return S
 
 
@@ -87,15 +87,15 @@ def test_retire_is_off_without_a_direct_write_corpus(direct, monkeypatch):
     assert "status: active" in _path(doc_id).read_text()
 
 
-def test_retired_doc_leaves_search_and_keeps_its_body(direct, svc):
+def test_retired_doc_leaves_search_and_keeps_its_body(direct, persistent_svc):
     doc_id = _seed(direct, "heron nesting site west pier")
-    assert _found(svc, "heron nesting site", doc_id)
+    assert _found(persistent_svc, "heron nesting site", doc_id)
 
     r = json.loads(direct._run_retire(doc_id, "the herons moved",
                                       superseded_by="external-9"))
 
     assert r["retired"] is True, r
-    assert not _found(svc, "heron nesting site", doc_id)
+    assert not _found(persistent_svc, "heron nesting site", doc_id)
     text = _path(doc_id).read_text()
     assert "heron nesting site west pier" in text
     assert "status: retired" in text
@@ -103,14 +103,14 @@ def test_retired_doc_leaves_search_and_keeps_its_body(direct, svc):
     assert "superseded_by: external-9" in text
 
 
-def test_unretire_returns_the_doc_to_search(direct, svc):
+def test_unretire_returns_the_doc_to_search(direct, persistent_svc):
     doc_id = _seed(direct, "heron nesting site west pier")
     direct._run_retire(doc_id, "wrong call")
 
     r = json.loads(direct._run_unretire(doc_id))
 
     assert r["unretired"] is True, r
-    assert _found(svc, "heron nesting site", doc_id)
+    assert _found(persistent_svc, "heron nesting site", doc_id)
     assert "retired_" not in _path(doc_id).read_text()
 
 
@@ -170,21 +170,21 @@ def test_retire_sweeps_old_retirements_first(direct, vg_home):
 
 # ── the sweep ────────────────────────────────────────────────────────────────
 
-def test_sweep_purges_only_docs_retired_past_retention(svc, vg_home, monkeypatch):
+def test_sweep_purges_only_docs_retired_past_retention(persistent_svc, vg_home, monkeypatch):
     monkeypatch.setenv("VECGREP_DIRECT_WRITE_CORPUS", "external")
     wdir = vg_home / "write" / "external"
     old = _retired_doc(wdir / "external-1.md", "egret roost old", NOW - timedelta(days=31))
     recent = _retired_doc(wdir / "external-2.md", "egret roost recent", NOW - timedelta(days=5))
     live = _retired_doc(wdir / "external-3.md", "egret roost live", None)
     for p in (old, recent, live):
-        svc.index(str(p), "external")
+        persistent_svc.index(str(p), "external")
 
-    removed = R.sweep_retired(svc, wdir, now=NOW)
+    removed = R.sweep_retired(persistent_svc, wdir, now=NOW)
 
     assert removed == ["external-1"]
     assert not old.exists() and recent.exists() and live.exists()
     assert list(wdir.glob("external-1.md.bak-*"))
-    sources = svc.registry.get("external").sources
+    sources = persistent_svc.registry.get("external").sources
     assert str(old.resolve()) not in sources
     assert str(recent.resolve()) in sources
 

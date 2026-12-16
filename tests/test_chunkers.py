@@ -68,6 +68,48 @@ def test_falls_back_to_sentence_windows_without_turn_markers():
 
 # ── test_markdown_section_chunker ──
 
+def test_turn_window_rejects_nonpositive_max_chars() -> None:
+    with pytest.raises(ValueError):
+        TurnWindowChunker(max_chars=0)
+    with pytest.raises(ValueError):
+        TurnWindowChunker(max_chars=-50)
+
+
+def test_fallback_honors_max_chars_for_non_turn_document() -> None:
+    sentences = [
+        f"Sentence number {i} discusses indexing pipelines and retrieval latency in detail."
+        for i in range(1, 12)
+    ]
+    text = " ".join(sentences)
+    assert len(text) > 500
+
+    chunker = TurnWindowChunker(min_chars=20, max_chars=200)
+    chunks = chunker.chunk(text)
+
+    assert len(chunks) >= 3
+    for chunk in chunks:
+        assert len(chunk.text) <= 200
+        assert text[chunk.start : chunk.end] == chunk.text
+
+
+def test_oversized_turn_uses_sentence_fallback_within_max_chars() -> None:
+    sentences = [
+        f"Detail {i} explains how the scheduler handles retry queues cleanly."
+        for i in range(1, 8)
+    ]
+    text = "**Alice** · 10:00\n" + " ".join(sentences)
+    chunker = TurnWindowChunker(turns=2, stride=1, min_chars=20, max_chars=180)
+    chunks = chunker.chunk(text)
+
+    assert len(chunks) >= 3
+    for chunk in chunks:
+        assert len(chunk.text) <= 180
+        assert text[chunk.start : chunk.end] == chunk.text
+        # Sentence-window splitting should not chop inside a word boundary.
+        if chunk.end < len(text) and not text[chunk.end].isspace():
+            assert not chunk.text[-1].isalnum(), f"mid-word split: {chunk.text!r}"
+
+
 def test_no_chunk_spans_a_heading():
     doc = (
         "# Alpha\n\nalphaword one. alphaword two. alphaword three.\n\n"
@@ -104,6 +146,55 @@ def test_heading_travels_with_its_section():
     chunks = MarkdownSectionChunker().chunk(doc)
     # the first chunk of the section carries the heading text for topical context
     assert any("Title One" in c.text for c in chunks)
+
+
+def test_markdown_section_chunker_ignores_hash_comments_inside_backtick_fences():
+    doc = (
+        "# Setup\n"
+        "Run the script below to initialize the local index cleanly.\n\n"
+        "```python\n"
+        "# Initialize the client with default timeout\n"
+        "client = make_client()\n"
+        "## Configure retry backoff\n"
+        "client.connect()\n"
+        "```\n\n"
+        "# Verification\n"
+        "Check that the status endpoint returns ok after startup.\n"
+    )
+    chunker = MarkdownSectionChunker(window=10, stride=5, min_chars=10)
+    sections = chunker._sections(doc)
+    assert len(sections) == 2, (
+        f"expected 2 sections (# Setup and # Verification), got {len(sections)}: "
+        f"{[s[0].splitlines()[0] for s in sections]}"
+    )
+    assert sections[0][0].startswith("# Setup")
+    assert "# Initialize the client" in sections[0][0]
+    assert "## Configure retry backoff" in sections[0][0]
+    assert sections[1][0].startswith("# Verification")
+
+    chunks = chunker.chunk(doc)
+    for c in chunks:
+        assert doc[c.start:c.end] == c.text
+
+
+def test_markdown_section_chunker_ignores_hash_comments_inside_tilde_fences():
+    doc = (
+        "## Deploy\n"
+        "Execute the shell commands carefully.\n\n"
+        "~~~bash\n"
+        "# Restart the worker\n"
+        "systemctl restart worker\n"
+        "~~~\n\n"
+        "## Rollback\n"
+        "Revert to the previous release tag if health checks fail.\n"
+    )
+    chunker = MarkdownSectionChunker(window=10, stride=5, min_chars=10)
+    sections = chunker._sections(doc)
+    assert len(sections) == 2, (
+        f"expected 2 sections (## Deploy and ## Rollback), got {len(sections)}"
+    )
+    assert "# Restart the worker" in sections[0][0]
+    assert sections[1][0].startswith("## Rollback")
 
 
 def test_registered_in_service_chunkers():
@@ -305,6 +396,33 @@ def test_f_chunk_04_fixed_token_splits_multibyte_utf8_and_corrupts_offsets():
         assert "\ufffd" not in c.text
     # Offsets should advance monotonically across non-overlapping chunks.
     assert chunks[1].start > chunks[0].start
+
+
+def test_fixed_token_chunker_handles_tiktoken_special_tokens():
+    chunker = FixedTokenChunker(tokens=32, overlap=4)
+    text = (
+        "Prompt template header.\n"
+        "Model separator <|endoftext|> and fill marker <|fim_prefix|> inside docs.\n"
+        "Trailing text after <|endofprompt|>."
+    )
+    chunks = chunker.chunk(text)
+    assert len(chunks) >= 1
+    combined = " ".join(c.text for c in chunks)
+    assert "<|endoftext|>" in combined
+    assert "<|endofprompt|>" in combined
+    for c in chunks:
+        assert text[c.start:c.end] == c.text
+
+
+def test_fixed_token_chunker_rejects_non_positive_tokens_or_negative_overlap():
+    with pytest.raises(ValueError):
+        FixedTokenChunker(tokens=0, overlap=0)
+    with pytest.raises(ValueError):
+        FixedTokenChunker(tokens=-10, overlap=0)
+    with pytest.raises(ValueError):
+        FixedTokenChunker(tokens=32, overlap=-1)
+    with pytest.raises(ValueError):
+        FixedTokenChunker(tokens=32, overlap=32)
 
 
 def test_f_chunk_01_sentence_window_preserves_short_multi_sentence_doc():

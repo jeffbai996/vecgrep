@@ -27,40 +27,40 @@ class _WriteOnUnpickle:
         return _write_unpickle_marker, (str(self.path),)
 
 
-def test_export_import_round_trip(svc, make_doc, tmp_path):
+def test_export_import_round_trip(persistent_svc, make_doc, tmp_path):
     p = make_doc("doc.md", "Cats sit on mats. Dogs chase squirrels.")
-    svc.index(str(p), "test")
+    persistent_svc.index(str(p), "test")
 
-    archive = svc.export_corpus("test", tmp_path / "out.tar.gz")
+    archive = persistent_svc.export_corpus("test", tmp_path / "out.tar.gz")
     assert archive.is_file()
     assert archive.stat().st_size > 0
 
-    svc.delete_corpus("test")
-    assert not svc.list_corpora()
+    persistent_svc.delete_corpus("test")
+    assert not persistent_svc.list_corpora()
 
-    restored = svc.import_corpus(archive, rename="restored")
+    restored = persistent_svc.import_corpus(archive, rename="restored")
     assert restored.name == "restored"
     assert restored.doc_count == 1
 
-    hits = svc.search("cats", "restored", top_k=2)
+    hits = persistent_svc.search("cats", "restored", top_k=2)
     assert hits
     assert hits[0].corpus == "restored" or hits[0].corpus == "test"
     # Payload still references the OLD name because we didn't rewrite it on
     # import — that's fine, the registry is what controls search routing.
 
 
-def test_import_refuses_overwrite(svc, make_doc, tmp_path):
+def test_import_refuses_overwrite(persistent_svc, make_doc, tmp_path):
     p = make_doc("doc.md", "noop")
-    svc.index(str(p), "test")
-    archive = svc.export_corpus("test", tmp_path / "out.tar.gz")
+    persistent_svc.index(str(p), "test")
+    archive = persistent_svc.export_corpus("test", tmp_path / "out.tar.gz")
 
     with pytest.raises(CorpusError):
-        svc.import_corpus(archive)  # 'test' already exists -> must refuse
+        persistent_svc.import_corpus(archive)  # 'test' already exists -> must refuse
 
 
-def test_import_missing_archive_raises(svc, tmp_path):
+def test_import_missing_archive_raises(persistent_svc, tmp_path):
     with pytest.raises(CorpusError):
-        svc.import_corpus(tmp_path / "does-not-exist.tar.gz")
+        persistent_svc.import_corpus(tmp_path / "does-not-exist.tar.gz")
 
 
 @pytest.mark.parametrize(
@@ -71,7 +71,7 @@ def test_import_missing_archive_raises(svc, tmp_path):
     ],
 )
 def test_import_rejects_archive_name_before_copying_outside_home(
-    svc, vg_home, tmp_path, unsafe_name, symlink_name
+    persistent_svc, vg_home, tmp_path, unsafe_name, symlink_name
 ):
     source = tmp_path / "malicious-archive"
     collection_root = source / "qdrant" / "collection"
@@ -98,10 +98,10 @@ def test_import_rejects_archive_name_before_copying_outside_home(
             bundle.add(child, arcname=child.name)
 
     with pytest.raises(CorpusError, match="Invalid corpus name"):
-        svc.import_corpus(archive)
+        persistent_svc.import_corpus(archive)
 
     assert not (vg_home.parent / "escaped").exists()
-    svc.store.client.get_collections()
+    persistent_svc.store.client.get_collections()
 
 
 @pytest.mark.parametrize(
@@ -110,20 +110,20 @@ def test_import_rejects_archive_name_before_copying_outside_home(
      "", "notes\n", "__ephemeral__"],
 )
 def test_import_rejects_unsafe_rename_before_copying(
-    svc, make_doc, vg_home, tmp_path, unsafe_name
+    persistent_svc, make_doc, vg_home, tmp_path, unsafe_name
 ):
-    svc.index(str(make_doc("doc.md", "alpha beta gamma")), "notes")
-    archive = svc.export_corpus("notes", tmp_path / "notes.tar.gz")
-    svc.delete_corpus("notes")
+    persistent_svc.index(str(make_doc("doc.md", "alpha beta gamma")), "notes")
+    archive = persistent_svc.export_corpus("notes", tmp_path / "notes.tar.gz")
+    persistent_svc.delete_corpus("notes")
 
     with pytest.raises(CorpusError, match="Invalid corpus name"):
-        svc.import_corpus(archive, rename=unsafe_name)
+        persistent_svc.import_corpus(archive, rename=unsafe_name)
 
     assert not (vg_home.parent / "escaped").exists()
-    svc.store.client.get_collections()
+    persistent_svc.store.client.get_collections()
 
 
-def test_import_rejects_tar_member_outside_staging(svc, tmp_path):
+def test_import_rejects_tar_member_outside_staging(persistent_svc, tmp_path):
     archive = tmp_path / "traversal.tar.gz"
     payload = b"archive-controlled"
     with tarfile.open(archive, "w:gz") as bundle:
@@ -132,13 +132,13 @@ def test_import_rejects_tar_member_outside_staging(svc, tmp_path):
         bundle.addfile(member, BytesIO(payload))
 
     with pytest.raises(tarfile.FilterError):
-        svc.import_corpus(archive)
+        persistent_svc.import_corpus(archive)
 
     assert not (tmp_path / "escaped.txt").exists()
-    svc.store.client.get_collections()
+    persistent_svc.store.client.get_collections()
 
 
-def test_import_never_loads_archive_bm25_pickle(svc, tmp_path):
+def test_import_never_loads_archive_bm25_pickle(persistent_svc, tmp_path):
     marker = tmp_path / "pickle-marker"
     source = tmp_path / "pickle-archive"
     source.mkdir()
@@ -154,7 +154,7 @@ def test_import_never_loads_archive_bm25_pickle(svc, tmp_path):
         for child in source.iterdir():
             bundle.add(child, arcname=child.name)
 
-    restored = svc.import_corpus(archive)
+    restored = persistent_svc.import_corpus(archive)
 
     assert restored.name == "restored"
     assert not marker.exists()
@@ -165,7 +165,7 @@ def test_import_never_loads_archive_bm25_pickle(svc, tmp_path):
      {"name": "notes\n"}, {"name": "__ephemeral__"}, [], None],
 )
 def test_import_rejects_invalid_metadata_before_storage_mutation(
-    svc, tmp_path, monkeypatch, metadata
+    persistent_svc, tmp_path, monkeypatch, metadata
 ):
     archive = tmp_path / "invalid-metadata.tar.gz"
     payload = json.dumps(metadata).encode()
@@ -178,8 +178,8 @@ def test_import_rejects_invalid_metadata_before_storage_mutation(
         raise AssertionError("invalid metadata must be rejected before storage closes")
 
     with monkeypatch.context() as patch:
-        patch.setattr(svc.store.client, "close", storage_must_stay_open)
+        patch.setattr(persistent_svc.store.client, "close", storage_must_stay_open)
         with pytest.raises(CorpusError, match="Invalid corpus name"):
-            svc.import_corpus(archive)
+            persistent_svc.import_corpus(archive)
 
-    svc.store.client.get_collections()
+    persistent_svc.store.client.get_collections()

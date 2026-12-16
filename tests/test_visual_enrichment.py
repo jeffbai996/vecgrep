@@ -162,23 +162,23 @@ def test_empty_pending_image_does_not_embed_and_completion_uses_existing_backend
     assert svc.registry.get('documents').embed_model == 'stub-1'
 
 
-def test_delayed_delivery_cannot_resurrect_deleted_source(svc, tmp_path, monkeypatch):
+def test_delayed_delivery_cannot_resurrect_deleted_source(persistent_svc, tmp_path, monkeypatch):
     monkeypatch.setenv('VECGREP_VISUAL_ENABLED', '1')
     source = tmp_path / 'scan.png'
     source.write_bytes(b'scan')
     seed = tmp_path / 'seed.txt'
     seed.write_text('Existing searchable document')
-    svc.index(str(seed), 'documents')
-    svc.index(str(source), 'documents')
+    persistent_svc.index(str(seed), 'documents')
+    persistent_svc.index(str(source), 'documents')
     q = VisualQueue.default()
     job = q.claim()
     assert job is not None
     q.complete(job, 'Invoice 123')
     item = q.deliveries()[0]
-    svc.delete_source('documents', str(source.resolve()))
+    persistent_svc.delete_source('documents', str(source.resolve()))
     from vecgrep.backend.store.corpora import CorpusError
     with pytest.raises(CorpusError):
-        svc.index(str(source), 'documents', visual_key=item['key'])
+        persistent_svc.index(str(source), 'documents', visual_key=item['key'])
     assert not q.deliveries()
 
 

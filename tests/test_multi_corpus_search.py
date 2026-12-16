@@ -115,11 +115,11 @@ def test_hybrid_hydrates_missing_payloads_in_one_batch(
 
 @pytest.mark.parametrize("workers", [1, 8])
 def test_multi_corpus_search_embeds_query_once_per_model(
-    svc, make_doc, monkeypatch, workers
+    persistent_svc, make_doc, monkeypatch, workers
 ) -> None:
-    _seed(svc, make_doc)
-    monkeypatch.setattr(svc.settings, "search_fanout_workers", workers)
-    inner = svc._backend_cache["auto"]._inner
+    _seed(persistent_svc, make_doc)
+    monkeypatch.setattr(persistent_svc.settings, "search_fanout_workers", workers)
+    inner = persistent_svc._backend_cache["auto"]._inner
     original = inner.embed
     calls: list[list[str]] = []
 
@@ -128,7 +128,7 @@ def test_multi_corpus_search_embeds_query_once_per_model(
         return original(texts)
 
     monkeypatch.setattr(inner, "embed", counted)
-    svc.search(
+    persistent_svc.search(
         "one-off query embedding marker",
         corpus_names=["a", "b", "c"],
         mode="vector",

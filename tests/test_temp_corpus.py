@@ -178,7 +178,7 @@ def test_result_payload_shows_time_left_only_for_temp_docs(svc, tmp_path):
     assert "expires_in" not in by_corpus["keep"]
 
 
-def test_sweep_removes_only_expired_temp_docs(svc, vg_home, monkeypatch):
+def test_sweep_removes_only_expired_temp_docs(persistent_svc, vg_home, monkeypatch):
     monkeypatch.setenv("VECGREP_TEMP_CORPUS", "temp")
     past = "2020-01-01T00:00:00+00:00"
     future = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
@@ -187,16 +187,16 @@ def test_sweep_removes_only_expired_temp_docs(svc, vg_home, monkeypatch):
     new = _doc(tdir / "temp-2.md", "walrus live fact", future)
     other = _doc(vg_home / "write" / "keep" / "keep-1.md", "walrus other corpus", past)
     for p, c in ((old, "temp"), (new, "temp"), (other, "keep")):
-        svc.index(str(p), c)
+        persistent_svc.index(str(p), c)
 
-    removed = T.sweep_expired(svc, tdir)
+    removed = T.sweep_expired(persistent_svc, tdir)
 
     assert removed == ["temp-1"]
     assert not old.exists() and new.exists() and other.exists()
-    temp_sources = svc.registry.get("temp").sources
+    temp_sources = persistent_svc.registry.get("temp").sources
     assert str(old.resolve()) not in temp_sources
     assert str(new.resolve()) in temp_sources
-    assert str(other.resolve()) in svc.registry.get("keep").sources
+    assert str(other.resolve()) in persistent_svc.registry.get("keep").sources
 
 
 def test_sweep_is_a_no_op_when_temp_is_off(svc, vg_home):

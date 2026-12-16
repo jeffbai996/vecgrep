@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from vecgrep.backend import service as sm
+from vecgrep.backend.lexical import EXACT_CODE_BOOST, proximity_boost
 from vecgrep.backend.store.bm25_sqlite import BM25SqliteStore
 from vecgrep.backend.store.bm25_store import (
     DEFAULT_CACHE_BYTES,
@@ -25,6 +26,44 @@ def test_tokenize_splits_identifiers():
     # Unicode fullwidth digits (>= U+FF10) must stay a single digit run, not CJK bigrams.
     assert tokenize("１２３４") == ["１２３４"]
     assert tokenize("价格１２３４元") == ["价格", "１２３４", "元"]
+
+
+@pytest.mark.parametrize(
+    "raw_text",
+    [
+        "failed with err-1234 in worker",
+        "saw myerr-12 during startup",
+        "code xerr-1299 logged",
+    ],
+)
+def test_proximity_boost_does_not_match_code_substrings(raw_text: str) -> None:
+    boost = proximity_boost(
+        codes=("err-12",),
+        q_tokens=["err-12"],
+        q_set={"err-12"},
+        doc_tokens=raw_text.split(),
+        raw_text_lower=raw_text,
+    )
+    assert boost == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    "raw_text",
+    [
+        "err-12 occurred at start",
+        "raised (err-12) during sync",
+        "fatal status=err-12",
+    ],
+)
+def test_proximity_boost_matches_bounded_code(raw_text: str) -> None:
+    boost = proximity_boost(
+        codes=("err-12",),
+        q_tokens=["err-12"],
+        q_set={"err-12"},
+        doc_tokens=["err-12"],
+        raw_text_lower=raw_text,
+    )
+    assert boost == pytest.approx(1.0 + EXACT_CODE_BOOST)
 
 
 def test_upsert_and_search(tmp_path):
@@ -664,7 +703,7 @@ def _seed_bm25_bulk_persist(tmp_path: Path, n: int = 6) -> Path:
     return root
 
 
-def test_directory_index_persists_bm25_once_and_stays_searchable(svc, tmp_path, monkeypatch) -> None:
+def test_directory_index_persists_bm25_once_and_stays_searchable(persistent_svc, tmp_path, monkeypatch) -> None:
     root = _seed_bm25_bulk_persist(tmp_path)
     calls = []
     real = BM25Store._persist_now
@@ -674,21 +713,21 @@ def test_directory_index_persists_bm25_once_and_stays_searchable(svc, tmp_path, 
         return real(self, corpus)
 
     monkeypatch.setattr(BM25Store, "_persist_now", counting)
-    docs, _unused_chunks, _ = svc.index(str(root), "docs")
+    docs, _unused_chunks, _ = persistent_svc.index(str(root), "docs")
     assert docs == 6
     assert calls.count("docs") == 1, f"expected ONE persist for a 6-doc directory, got {calls.count('docs')}"
-    assert not (svc.settings.home / "bm25" / "docs.pkl.dirty").exists()
+    assert not (persistent_svc.settings.home / "bm25" / "docs.pkl.dirty").exists()
     for i in range(6):
-        hits = svc.search(f"topic-{i}", "docs", mode="bm25", top_k=3)
+        hits = persistent_svc.search(f"topic-{i}", "docs", mode="bm25", top_k=3)
         assert hits and hits[0].source_id.endswith(f"doc-{i}.md")
 
 
-def test_single_source_index_still_persists_immediately(svc, tmp_path, monkeypatch) -> None:
+def test_single_source_index_still_persists_immediately(persistent_svc, tmp_path, monkeypatch) -> None:
     root = _seed_bm25_bulk_persist(tmp_path, n=1)
     calls = []
     real = BM25Store._persist_now
     monkeypatch.setattr(BM25Store, "_persist_now", lambda self, c: (calls.append(c), real(self, c))[1])
-    svc.index(str(root / "doc-0.md"), "docs")
+    persistent_svc.index(str(root / "doc-0.md"), "docs")
     assert calls.count("docs") == 1
 
 
@@ -709,17 +748,17 @@ def test_cross_corpus_access_cannot_evict_an_active_bulk_index(tmp_path) -> None
     assert set(reloaded._load("chats").ids) == {"base", "first", "second"}
 
 
-def test_interrupted_bulk_leaves_marker_and_next_service_rebuilds_from_qdrant(svc, tmp_path) -> None:
+def test_interrupted_bulk_leaves_marker_and_next_service_rebuilds_from_qdrant(persistent_svc, tmp_path) -> None:
     root = _seed_bm25_bulk_persist(tmp_path)
-    svc.index(str(root), "docs")
-    bm25_dir = svc.settings.home / "bm25"
+    persistent_svc.index(str(root), "docs")
+    bm25_dir = persistent_svc.settings.home / "bm25"
     # Simulate a crash mid-bulk: the marker is down and the on-disk pickle is
     # stale (we delete it outright -- worst case).
     (bm25_dir / "docs.pkl.dirty").write_text("crash", encoding="utf-8")
     (bm25_dir / "docs.pkl").unlink()
-    svc.bm25.evict("docs")
-    inner = svc._backend_cache["auto"]._inner
-    svc.store.client.close()   # embedded qdrant admits one process at a time
+    persistent_svc.bm25.evict("docs")
+    inner = persistent_svc._backend_cache["auto"]._inner
+    persistent_svc.store.client.close()   # embedded qdrant admits one process at a time
 
     from vecgrep.backend.embed.cache import CachedBackend
     from vecgrep.backend.service import VecgrepService
@@ -740,14 +779,14 @@ def test_interrupted_bulk_leaves_marker_and_next_service_rebuilds_from_qdrant(sv
             pass
 
 
-def test_rebuild_bm25_regenerates_sidecar_from_qdrant(svc, tmp_path) -> None:
+def test_rebuild_bm25_regenerates_sidecar_from_qdrant(persistent_svc, tmp_path) -> None:
     root = _seed_bm25_bulk_persist(tmp_path)
-    svc.index(str(root), "docs")
-    (svc.settings.home / "bm25" / "docs.pkl").unlink()
-    svc.bm25.evict("docs")
-    n = svc.rebuild_bm25("docs")
-    assert n == svc.store.count("vecgrep__docs")
-    hits = svc.search("topic-2", "docs", mode="bm25", top_k=3)
+    persistent_svc.index(str(root), "docs")
+    (persistent_svc.settings.home / "bm25" / "docs.pkl").unlink()
+    persistent_svc.bm25.evict("docs")
+    n = persistent_svc.rebuild_bm25("docs")
+    assert n == persistent_svc.store.count("vecgrep__docs")
+    hits = persistent_svc.search("topic-2", "docs", mode="bm25", top_k=3)
     assert hits and hits[0].source_id.endswith("doc-2.md")
 
 

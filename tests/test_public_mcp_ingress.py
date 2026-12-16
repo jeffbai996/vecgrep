@@ -160,27 +160,52 @@ def test_live_dual_listener_uses_socket_not_host(vg_home, reload):
     import subprocess
     import sys
     import time
+    from pathlib import Path
 
     import httpx
 
-    with socket.socket() as first, socket.socket() as second:
-        first.bind(("127.0.0.1", 0))
-        second.bind(("127.0.0.1", 0))
-        private_port = first.getsockname()[1]
-        public_port = second.getsockname()[1]
     env = os.environ | {
-        "VECGREP_OAUTH_PUBLIC_PORT": str(public_port),
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
         "VECGREP_OAUTH_ENABLED": "1",
         "VECGREP_OAUTH_ISSUER_URL": "https://example.com/mcp",
         "VECGREP_OAUTH_APPROVAL_TOKEN": "a" * 40,
+        # Ingress tests do not need the reranker, including in the reload child.
+        "VECGREP_RERANK_WORKER": "1",
+        "VECGREP_RERANK_WORKER_IDLE_S": "60",
     }
+    # Keep the OS reservations open until Uvicorn takes ownership. An xdist
+    # worker can reuse a port in the gap between close() and a subprocess bind.
+    launcher = """
+import socket
+import sys
+
+import uvicorn
+
+from vecgrep.cli.main import cli
+
+listeners = [socket.socket(fileno=int(fd)) for fd in sys.argv[1:3]]
+by_address = {listener.getsockname(): listener for listener in listeners}
+uvicorn.Config.bind_socket = lambda config: by_address.pop((config.host, config.port))
+del sys.argv[1:3]
+cli()
+"""
     log_path = vg_home.parent / "ingress-server.log"
     with log_path.open("w+") as log:
-        process = subprocess.Popen(
-            [sys.executable, "-c", "from vecgrep.cli.main import cli; cli()", "serve",
-             "--port", str(private_port)] + (["--reload"] if reload else []),
-            env=env, stdout=log, stderr=subprocess.STDOUT,
-        )
+        with socket.socket() as first, socket.socket() as second:
+            first.bind(("127.0.0.1", 0))
+            second.bind(("127.0.0.1", 0))
+            private_port = first.getsockname()[1]
+            public_port = second.getsockname()[1]
+            env["VECGREP_OAUTH_PUBLIC_PORT"] = str(public_port)
+            fds = (first.fileno(), second.fileno())
+            args = [sys.executable, "-c", launcher, *map(str, fds),
+                    "serve", "--port", str(private_port)]
+            if reload:
+                args.append("--reload")
+            process = subprocess.Popen(
+                args, cwd=vg_home.parent, env=env, pass_fds=fds,
+                stdout=log, stderr=subprocess.STDOUT,
+            )
         try:
             with httpx.Client(timeout=2, trust_env=False) as client:
                 private = f"http://127.0.0.1:{private_port}"

@@ -70,10 +70,10 @@ def test_old_registry_loads_empty_routing_context(tmp_path) -> None:
 
 
 def test_context_round_trips_clears_and_survives_export_import(
-    svc, make_doc, tmp_path
+    persistent_svc, make_doc, tmp_path
 ) -> None:
-    svc.index(str(make_doc("doc.md", "alpha beta gamma")), "notes")
-    updated = svc.set_corpus_context(
+    persistent_svc.index(str(make_doc("doc.md", "alpha beta gamma")), "notes")
+    updated = persistent_svc.set_corpus_context(
         "notes",
         "  Durable notes.  ",
         [" facts ", " project state"],
@@ -82,16 +82,16 @@ def test_context_round_trips_clears_and_survives_export_import(
     assert updated.description == "Durable notes."
     assert updated.use_for == ["facts", "project state"]
     assert updated.avoid_for == ["live prices"]
-    assert svc.list_corpora()[0].description == "Durable notes."
+    assert persistent_svc.list_corpora()[0].description == "Durable notes."
 
-    archive = svc.export_corpus("notes", tmp_path / "notes.tar.gz")
-    svc.delete_corpus("notes")
-    restored = svc.import_corpus(archive, rename="restored")
+    archive = persistent_svc.export_corpus("notes", tmp_path / "notes.tar.gz")
+    persistent_svc.delete_corpus("notes")
+    restored = persistent_svc.import_corpus(archive, rename="restored")
     assert restored.description == "Durable notes."
     assert restored.use_for == ["facts", "project state"]
     assert restored.avoid_for == ["live prices"]
 
-    cleared = svc.set_corpus_context("restored")
+    cleared = persistent_svc.set_corpus_context("restored")
     assert (cleared.description, cleared.use_for, cleared.avoid_for) == ("", [], [])
 
 

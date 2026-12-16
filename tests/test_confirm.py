@@ -380,33 +380,33 @@ def test_edit_confirm_replaces_the_doc_registered_under_its_old_spelling(
 
 
 def test_delete_confirm_removes_the_chunks_of_a_doc_under_its_old_spelling(
-        svc, store_write_source_alias, tmp_path):
-    notes = _legacy_corpus(svc, tmp_path)
+        persistent_svc, store_write_source_alias, tmp_path):
+    notes = _legacy_corpus(persistent_svc, tmp_path)
     pr = P.propose_delete(CORPUS, "notes-001", notes, meta={"origin": "bot-suggested"})
 
-    res = _confirm(svc, store_write_source_alias, pr, notes)
+    res = _confirm(persistent_svc, store_write_source_alias, pr, notes)
 
     assert res.ok, res.message
     assert not (notes / "notes-001.md").exists()
-    assert _files(svc) == [(notes / "notes-002.md").resolve()]
-    for texts in (_vector_texts(svc), _lexical_texts(svc)):
+    assert _files(persistent_svc) == [(notes / "notes-002.md").resolve()]
+    for texts in (_vector_texts(persistent_svc), _lexical_texts(persistent_svc)):
         assert not any(RETRACTED in t for t in texts)
 
 
 def test_merge_confirm_leaves_one_entry_for_the_canonical_doc_and_none_for_the_absorbed(
-        svc, store_write_source_alias, tmp_path):
-    notes = _legacy_corpus(svc, tmp_path)
+        persistent_svc, store_write_source_alias, tmp_path):
+    notes = _legacy_corpus(persistent_svc, tmp_path)
     pr = P.propose_merge(CORPUS, ["notes-001", "notes-002"],
                          "# Meeting and budget\n\nThe meeting was on July 17.",
                          notes, meta={"origin": "bot-suggested"})
 
     # The confirming CLI names the write dir by the resolved path, unlike the
     # proposing MCP server, so neither spelling can be assumed.
-    res = _confirm(svc, store_write_source_alias, pr, notes.resolve())
+    res = _confirm(persistent_svc, store_write_source_alias, pr, notes.resolve())
 
     assert res.ok, res.message
-    assert _files(svc) == [(notes / "notes-001.md").resolve()]
-    for texts in (_vector_texts(svc), _lexical_texts(svc)):
+    assert _files(persistent_svc) == [(notes / "notes-001.md").resolve()]
+    for texts in (_vector_texts(persistent_svc), _lexical_texts(persistent_svc)):
         assert not any(RETRACTED in t or "hardware" in t for t in texts)
 
 

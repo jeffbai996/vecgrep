@@ -168,11 +168,18 @@ def test_each_endpoint_has_its_own_cooldown() -> None:
         "a": lambda req: _answer(req, 1.0) if state["a_up"] else httpx.Response(503),
         "b": lambda req: _answer(req, 2.0),
     }, clock=clock)
-    b.embed(_texts(2 * _MAX_BATCH))
+    # A single window tries endpoints in order. With multiple windows the
+    # healthy endpoint can drain the batch before the other thread starts.
+    batch = _texts(2)
+    b.embed(batch)
+    assert seen["a"] == 1
+    b_before = seen["b"]
+    b.embed(batch)
+    assert seen["a"] == 1 and seen["b"] == b_before + 1
     state["a_up"] = True
     clock.now += b.overflow_cooldown_s + 1
     a_before = seen["a"]
-    b.embed(_texts(2 * _MAX_BATCH))
+    b.embed(batch)
     assert seen["a"] > a_before
 
 
@@ -337,7 +344,7 @@ def test_factory_passes_every_overflow_endpoint(monkeypatch) -> None:
 
 # ── prewarm ───────────────────────────────────────────────────────────────
 
-def test_prewarm_embeds_many_small_documents_in_shared_batches(svc, stub_backend, make_doc) -> None:
+def test_prewarm_embeds_many_small_documents_in_shared_batches(persistent_svc, stub_backend, make_doc) -> None:
     """Prewarm used to embed one document per call, so a backlog of small
     files never produced a multi-window batch for the pool to spread."""
     for i in range(6):
@@ -351,7 +358,7 @@ def test_prewarm_embeds_many_small_documents_in_shared_batches(svc, stub_backend
         return original(texts)
 
     stub_backend.embed = recording
-    svc._prewarm_index_embeddings(str(root), "notes", "sentence_window")
+    persistent_svc._prewarm_index_embeddings(str(root), "notes", "sentence_window")
     assert len(stub_backend.embed_sizes) == 1
     assert stub_backend.embed_sizes[0] >= 6
 

@@ -32,8 +32,9 @@ and deterministic embedding doubles.
 
 ## Deterministic retrieval comparison
 
-`tests/test_retrieval_fixture.py` reuses `vecgrep.eval` scoring with four synthetic
-sources (prose, a technical identifier and CJK) plus a negative query. This checks
+The representative retrieval test in `tests/test_harness.py` reuses `vecgrep.eval`
+scoring with four synthetic sources (prose, a technical identifier and CJK) plus
+a negative query. This checks
 routing, indexing and ranking contracts, not real embedding-model quality.
 
 | Store/mode | Baseline hit@1 / MRR / negative FP | Repaired hit@1 / MRR / negative FP |
