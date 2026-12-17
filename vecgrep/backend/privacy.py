@@ -1,34 +1,29 @@
-"""Opt-in-only documents stay out of every read that does not name them.
+"""Opt-in-only and retired documents stay behind the shared-audience boundary.
 
-A doc tagged `opt-in-only` or `quarantine` is private enough that a routine
-query, an ambient-recall hook or a corpus summary must never surface it. It is
-still indexed and still readable on purpose: a positive filter that names the
-doc opts in. Naming means one of
+A doc tagged `opt-in-only` or `quarantine` is private enough that a shared
+audience must never retrieve it through any read surface — neither via
+unscoped search nor by naming its title, id, source glob, `source_id` or
+`chunk_id`.
 
-  - `meta.title=<exact title>` or `meta.id=<exact id>`
-  - `source:` / `source_path:` with a glob that contains the doc's file stem
-    and matches it (`source:*external-abc123*`)
+A request from a private audience (the owner's own chat, not one shared with
+family or other people) sees active opt-in-only docs in ordinary reads. A
+request is private when its handler marks it so (`audience(private=True)`) or
+when a registered resolver says so, such as the MCP server recognising one of
+the owner's own OAuth clients. Everything else is shared.
 
-A broad glob (`source:*`), a corpus scope or a negated filter is not naming:
-otherwise any caller that scopes a search loosely would read the doc. Reads
-by id (get_source, get_chunk) already name the doc and are not gated.
-
-The gate applies to shared audiences only. A request from a private audience
-(the owner's own chat, not one shared with family or other people) sees these
-docs in ordinary reads. A request is private when its handler marks it so
-(`audience(private=True)`) or when a registered resolver says so, such as the
-MCP server recognising one of the owner's own OAuth clients. Everything else
-is shared.
+Retired docs (`status: retired`) are withheld from shared audiences
+unconditionally (even when `include_retired=True` or `meta.status=retired` is
+passed). Private audiences skip retired docs by default and can read them only
+by opting in explicitly.
 """
 from __future__ import annotations
 
-import fnmatch
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from pathlib import PurePath
 
 OPT_IN_TAGS = frozenset({"opt-in-only", "quarantine"})
+RETIRED_STATUS = "retired"
 
 _PRIVATE: ContextVar[bool | None] = ContextVar("vecgrep_private_audience", default=None)
 _RESOLVERS: list[Callable[[], bool]] = []
@@ -77,21 +72,8 @@ def is_opt_in_only(meta: dict | None) -> bool:
     return any(t.lower() in OPT_IN_TAGS for t in _tags(meta))
 
 
-def names_doc(filters: Iterable[str], source_id: str, meta: dict | None) -> bool:
-    """True when a positive filter singles out this doc."""
-    stem = PurePath(source_id).stem
-    for f in filters or ():
-        if f.startswith("-"):
-            continue
-        if f.startswith(("source:", "source_path:")):
-            pat = f.split(":", 1)[1]
-            if stem and stem in pat and fnmatch.fnmatch(source_id, pat):
-                return True
-        elif f.startswith(("meta.title=", "meta.id=")):
-            key, value = f[len("meta."):].split("=", 1)
-            if value and str((meta or {}).get(key, "")) == value:
-                return True
-    return False
+def is_retired(meta: dict | None) -> bool:
+    return str((meta or {}).get("status") or "").strip().lower() == RETIRED_STATUS
 
 
 def opt_in_withheld(meta: dict | None) -> bool:
@@ -99,8 +81,18 @@ def opt_in_withheld(meta: dict | None) -> bool:
     return is_opt_in_only(meta) and not private_audience()
 
 
-def opt_in_hidden(meta: dict | None, source_id: str,
+def is_withheld(meta: dict | None, *, include_retired: bool = False) -> bool:
+    """True when this doc must be withheld from the current audience."""
+    if opt_in_withheld(meta):
+        return True
+    return bool(is_retired(meta) and not (include_retired and private_audience()))
+
+
+def opt_in_hidden(meta: dict | None, source_id: str = "",
                   filters: Iterable[str] = ()) -> bool:
-    """True when this doc is opt-in-only, the audience is shared, and the
-    caller did not name it."""
-    return opt_in_withheld(meta) and not names_doc(filters, source_id, meta)
+    """Compatibility alias for `opt_in_withheld`.
+
+    Shared callers cannot bypass the opt-in-only gate by supplying filters that
+    name a document's title, id or source stem.
+    """
+    return opt_in_withheld(meta)

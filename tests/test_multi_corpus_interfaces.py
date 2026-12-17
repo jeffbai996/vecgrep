@@ -147,7 +147,7 @@ def test_cli_context_posts_routing_fields_and_clear(monkeypatch) -> None:
     assert calls[-1][1] == {"description": "", "use_for": [], "avoid_for": []}
 
 
-def test_mcp_success_shape_stays_list_and_partial_shape_adds_warnings(monkeypatch) -> None:
+def test_mcp_search_returns_unified_envelope_for_empty_and_partial(monkeypatch) -> None:
     class Service:
         warning = False
 
@@ -168,12 +168,23 @@ def test_mcp_success_shape_stays_list_and_partial_shape_adds_warnings(monkeypatc
         "rerank": False,
         "budget": False,
     }
-    assert json.loads(mcp_server._run_search(args)) == []
+    clean = json.loads(mcp_server._run_search(args))
+    assert clean["hits"] == []
+    assert clean["stubs"] == []
+    assert clean["warnings"] == []
+    assert clean["search_info"]["audience"] == "shared"
+    assert clean["search_info"]["vector_status"] == "ok"
+    assert clean["search_info"]["returned_results"] == 0
+    assert clean["search_info"]["truncated"] is False
+    assert "withheld_count" not in clean["search_info"]
+    assert "retired_excluded" not in clean["search_info"]
 
     service.warning = True
     partial = json.loads(mcp_server._run_search(args))
     assert partial["hits"] == []
+    assert partial["stubs"] == []
     assert partial["warnings"][0]["corpus"] == "cli"
+    assert partial["search_info"]["vector_status"] == "ok"
 
 
 def test_mcp_budget_stub_exposes_relevance_and_raw_scores(monkeypatch) -> None:

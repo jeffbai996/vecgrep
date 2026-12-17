@@ -6,6 +6,7 @@ corpus lifecycle so callers don't have to coordinate four subsystems.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import fnmatch
 import hashlib
 import json
@@ -102,7 +103,7 @@ from .timeline import (
     build_timeline,
     parse_events,
 )
-from .privacy import opt_in_hidden, opt_in_withheld
+from .privacy import is_retired, is_withheld, opt_in_withheld, private_audience
 from .write.temp import is_expired
 
 
@@ -160,12 +161,33 @@ class SearchWarning:
     message: str
 
 
+def _vector_failure_reason(exc: BaseException) -> str:
+    """Return a sanitized failure category for hybrid vector fallback warnings."""
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        name = type(cur).__name__.lower()
+        if isinstance(cur, TimeoutError) or "timeout" in name:
+            return "timeout"
+        if isinstance(cur, ConnectionError) or "connect" in name:
+            return "unreachable"
+        cur = cur.__cause__ or cur.__context__
+    if isinstance(exc, EmbedBackendError):
+        return "embed_unavailable"
+    if isinstance(exc, SearchBackendError):
+        return "storage_unavailable"
+    return "backend_error"
+
+
 @dataclass
 class SearchOutcome:
     results: list[SearchResult]
     warnings: list[SearchWarning]
     # Milliseconds per stage; see _StageTimer for what each key means.
     timings_ms: dict[str, float] = field(default_factory=dict)
+    # Safe caller-facing diagnostics (audience-filtered at the MCP boundary).
+    diagnostics: dict[str, Any] = field(default_factory=dict)
 
 
 class _StageTimer:
@@ -188,6 +210,27 @@ class _StageTimer:
         # and their weak candidates kept only if another corpus answered.
         self.defer_abstention = False
         self.abstained: set[str] = set()
+        self.allow_retired = False
+        self.retired_sources: set[tuple[str, str]] = set()
+        self.expired_sources: set[tuple[str, str]] = set()
+        self.vector_raw_hits = 0
+        self.vector_kept_hits = 0
+        self.vector_failed = False
+
+    def record_retired(self, corpus_name: str, source_id: str) -> None:
+        with self._lock:
+            self.retired_sources.add((corpus_name, source_id))
+
+    def record_expired(self, corpus_name: str, source_id: str) -> None:
+        with self._lock:
+            self.expired_sources.add((corpus_name, source_id))
+
+    def record_vector(self, *, raw: int, kept: int, failed: bool) -> None:
+        with self._lock:
+            self.vector_raw_hits += raw
+            self.vector_kept_hits += kept
+            if failed:
+                self.vector_failed = True
 
     def mark_abstained(self, corpus_name: str) -> None:
         with self._lock:
@@ -682,9 +725,9 @@ class VecgrepService:
         # Source-level explorer catalogs live in a compact, disposable SQLite
         # sidecar. Cache their rendered tree by corpus generation; canonical
         # search data remains Qdrant + BM25.
-        self._explorer_cache: OrderedDict[str, tuple[CatalogGeneration, ExplorerCatalog]] = (
-            OrderedDict()
-        )
+        self._explorer_cache: OrderedDict[
+            str, tuple[CatalogGeneration, dict[bool, ExplorerCatalog]]
+        ] = OrderedDict()
         self._explorer_cache_lock = threading.Lock()
         # Embedding cache lives on disk except in ephemeral mode. Wrapping
         # is opt-in per backend in _backend_for() so tests / mocks can
@@ -1861,10 +1904,15 @@ class VecgrepService:
         # itself never silently clips the requested breadth.
         per_corpus_k = max(CANDIDATE_POOL, top_k)
 
+        is_priv = private_audience()
         user_filters = list(filters or [])
         has_explicit_status = any(
             f.removeprefix("-").startswith("meta.status=") for f in user_filters
         )
+        explicit_retired = any(
+            f.strip().lower() == "meta.status=retired" for f in user_filters
+        )
+        allow_retired = is_priv and explicit_retired
         effective_filters = list(user_filters)
         if not include_superseded and not has_explicit_status:
             effective_filters.append("meta.status=active")
@@ -1873,6 +1921,7 @@ class VecgrepService:
         timer.user_filters = user_filters
         timer.effective_filters = effective_filters
         timer.raw_query = raw_query
+        timer.allow_retired = allow_retired
         timer.defer_abstention = len(corpora) > 1 and mode == "hybrid"
         if user_filters and _has_invalid_filter(user_filters):
             return SearchOutcome(
@@ -1922,6 +1971,7 @@ class VecgrepService:
             pool = self._search_runtime().executor
             pending = [
                 (c, pool.submit(
+                    contextvars.copy_context().run,
                     self._search_one, c, query, per_corpus_k, mode,
                     explain=explain,
                     query_vectors=query_vectors,
@@ -1991,13 +2041,21 @@ class VecgrepService:
                 if _passes_filters(r, effective_filters, default_active=True)
             ]
         # A temp doc (write/temp.py) leaves search the moment its own expiry
-        # passes, whether or not the sweep has deleted it yet.
-        results = [r for r in results if not is_expired(r.metadata)]
-        # An opt-in-only doc (privacy.py) appears only when a filter names it.
-        results = [
-            r for r in results
-            if not opt_in_hidden(r.metadata, r.source_id, user_filters)
-        ]
+        # passes, whether or not the sweep has deleted it yet. Opt-in-only and
+        # retired docs follow the same audience boundary across all readers.
+        filtered_results: list[SearchResult] = []
+        for r in results:
+            meta = r.metadata or {}
+            if is_expired(meta):
+                timer.record_expired(r.corpus, r.source_id or r.chunk_id)
+                continue
+            if opt_in_withheld(meta):
+                continue
+            if is_retired(meta) and not allow_retired:
+                timer.record_retired(r.corpus, r.source_id or r.chunk_id)
+                continue
+            filtered_results.append(r)
+        results = filtered_results
 
         if timer.abstained and not any(
             r.corpus not in timer.abstained for r in results
@@ -2075,8 +2133,29 @@ class VecgrepService:
         # missing map = exact no-op). Applied here so every assembly built on
         # this — search, budget, timeline, incident — inherits the stamp.
         apply_labels(results, load_source_labels_cached(source_labels_path()))
-        return SearchOutcome(results, warnings, timings_ms=timer.as_ms(
-            total_s=time.monotonic() - started, corpora=len(corpora)))
+        vector_status = (
+            "skipped" if mode == "bm25"
+            else ("unavailable" if timer.vector_failed else "ok")
+        )
+        diagnostics: dict[str, Any] = {"vector_status": vector_status}
+        if is_priv:
+            diagnostics["retired_excluded"] = len(timer.retired_sources)
+            diagnostics["expired_excluded"] = len(timer.expired_sources)
+            if (
+                mode in ("hybrid", "vector")
+                and not timer.vector_failed
+                and timer.vector_raw_hits > 0
+                and timer.vector_kept_hits == 0
+            ):
+                diagnostics["vector_below_floor_only"] = True
+        return SearchOutcome(
+            results,
+            warnings,
+            timings_ms=timer.as_ms(
+                total_s=time.monotonic() - started, corpora=len(corpora)
+            ),
+            diagnostics=diagnostics,
+        )
 
     def search(
         self,
@@ -2133,6 +2212,26 @@ class VecgrepService:
             results, full_k=full_k, max_total=max_total, token_ceiling=token_ceiling
         )
 
+    def search_budgeted_outcome(
+        self,
+        query: str,
+        corpus_name: str | None = None,
+        full_k: int = DEFAULT_FULL_K,
+        max_total: int = DEFAULT_MAX_TOTAL,
+        token_ceiling: int = DEFAULT_STUB_TOKEN_CEILING,
+        **kwargs,
+    ) -> tuple[list[SearchResult], list[ResultStub], SearchOutcome]:
+        outcome = self.search_with_diagnostics(
+            query, corpus_name, top_k=max_total, **kwargs
+        )
+        full, stubs = split_full_and_stubs(
+            outcome.results,
+            full_k=full_k,
+            max_total=max_total,
+            token_ceiling=token_ceiling,
+        )
+        return full, stubs, outcome
+
     def search_budgeted_with_diagnostics(
         self,
         query: str,
@@ -2142,14 +2241,13 @@ class VecgrepService:
         token_ceiling: int = DEFAULT_STUB_TOKEN_CEILING,
         **kwargs,
     ) -> tuple[list[SearchResult], list[ResultStub], list[SearchWarning]]:
-        outcome = self.search_with_diagnostics(
-            query, corpus_name, top_k=max_total, **kwargs
-        )
-        full, stubs = split_full_and_stubs(
-            outcome.results,
+        full, stubs, outcome = self.search_budgeted_outcome(
+            query,
+            corpus_name,
             full_k=full_k,
             max_total=max_total,
             token_ceiling=token_ceiling,
+            **kwargs,
         )
         return full, stubs, outcome.warnings
 
@@ -2272,6 +2370,7 @@ class VecgrepService:
         since: str | None = None,
         until: str | None = None,
         tail: int | None = None,
+        include_retired: bool = False,
     ) -> list[dict]:
         """Location-first reading: no query, no ranking — the full event
         sequence of the sources matching channel / date / path glob.
@@ -2303,10 +2402,7 @@ class VecgrepService:
             for rec in self._explorer_records_for(corpus.name):
                 source_id = str(rec.get("source_id") or "")
                 meta = rec.get("metadata") or {}
-                if opt_in_hidden(
-                    meta, source_id,
-                    [f"source:{source_path}"] if source_path else [],
-                ):
+                if is_withheld(meta, include_retired=include_retired):
                     continue
                 if channel is not None:
                     have = str(meta.get("channel", "")).strip().strip("\"'")
@@ -2397,11 +2493,14 @@ class VecgrepService:
                 )
             return groups
 
-    def get_source(self, corpus_name: str, source_id: str) -> dict | None:
+    def get_source(
+        self, corpus_name: str, source_id: str, *, include_retired: bool = False,
+    ) -> dict | None:
         """Whole source document by source_id: raw text + parsed events (for
         transcripts) + timestamp/metadata. The by-source complement of
         get_chunk_window — a stub or corpus listing hands you the source_id;
-        this hands back the file. None when the source isn't indexed."""
+        this hands back the file. None when the source isn't indexed or is
+        withheld from the caller's audience."""
         with self.locks.read(corpus_name, timeout=self._search_admission_timeout()):
             corpus = self.registry.get(corpus_name, include_sources=False)
             first = self.bm25.first_chunk_for_source(corpus.name, source_id)
@@ -2416,6 +2515,9 @@ class VecgrepService:
             )
             if qdrant_payload is not None:
                 payload = qdrant_payload
+            meta = payload.get("metadata", {}) or {}
+            if is_withheld(meta, include_retired=include_retired):
+                return None
             # Whole document, not the hit's chunk — resolved from the carrier.
             source_text = self._source_text_for(corpus.name, source_id)
             ts = payload.get("doc_timestamp")
@@ -2424,7 +2526,7 @@ class VecgrepService:
                 "corpus": corpus.name,
                 "source_id": source_id,
                 "doc_timestamp": float(ts) if ts is not None else None,
-                "metadata": payload.get("metadata", {}) or {},
+                "metadata": meta,
                 "text": source_text,
                 "events": [
                     {"speaker": e.speaker, "time": e.time, "text": e.text}
@@ -2475,21 +2577,30 @@ class VecgrepService:
 
     def _discovery_records(self, corpus_name: str) -> list[dict]:
         return [record for record in self._explorer_records_for(corpus_name)
-                if not opt_in_withheld(record.get("metadata"))]
+                if not is_withheld(record.get("metadata"))]
 
     def _explorer_catalog_for(self, corpus_name: str) -> ExplorerCatalog:
         corpus = self.registry.get(corpus_name, include_sources=False)
         generation = self._explorer_generation(corpus)
+        is_priv = private_audience()
         with self._explorer_cache_lock:
             cached = self._explorer_cache.get(corpus.name)
             if cached is not None and cached[0] == generation:
-                self._explorer_cache.move_to_end(corpus.name)
-                return cached[1]
+                by_audience = cached[1]
+                if is_priv in by_audience:
+                    self._explorer_cache.move_to_end(corpus.name)
+                    return by_audience[is_priv]
 
         records = self._discovery_records(corpus.name)
         catalog = build_catalog(records)
         with self._explorer_cache_lock:
-            self._explorer_cache[corpus.name] = (generation, catalog)
+            cached = self._explorer_cache.get(corpus.name)
+            if cached is not None and cached[0] == generation:
+                by_audience = dict(cached[1])
+            else:
+                by_audience = {}
+            by_audience[is_priv] = catalog
+            self._explorer_cache[corpus.name] = (generation, by_audience)
             self._explorer_cache.move_to_end(corpus.name)
             if len(self._explorer_cache) > _EXPLORER_CACHE_MAX_ENTRIES:
                 self._explorer_cache.popitem(last=False)
@@ -2545,12 +2656,7 @@ class VecgrepService:
             catalog = self._explorer_catalog_for(corpus_name)
             entry = catalog.find(source_id)
             if entry is None:
-                # A direct source ID is an intentional read, including opt-in docs.
-                named = [r for r in self._explorer_records_for(corpus_name)
-                         if r["source_id"] == source_id]
-                if not named:
-                    return None
-                entry = build_catalog(named).entries[0]
+                return None
             source = self.get_source(corpus_name, source_id)
             if source is None:
                 return None
@@ -2576,6 +2682,11 @@ class VecgrepService:
         with self.locks.read(corpus_name, timeout=self._search_admission_timeout()):
             corpus = self.registry.get(corpus_name, include_sources=False)
             collection = _collection_for(corpus.name)
+            seed_payload = self.store.get_by_id(collection, chunk_id)
+            if seed_payload is not None and is_withheld(seed_payload.get("metadata")):
+                raise CorpusError(
+                    f"chunk '{chunk_id}' not found in corpus '{corpus_name}'"
+                )
             vector = self.store.get_vector(collection, chunk_id)
             if vector is None:
                 raise CorpusError(
@@ -2587,7 +2698,7 @@ class VecgrepService:
             for h in hits:
                 r = _hit_to_result(h, ["vector"], model=corpus.embed_model)
                 if (r.chunk_id == chunk_id or is_expired(r.metadata)
-                        or opt_in_withheld(r.metadata)):
+                        or is_withheld(r.metadata)):
                     continue
                 results.append(r)
             return dedup_near_duplicates(results)[:top_k]
@@ -2711,7 +2822,7 @@ class VecgrepService:
             compact_samples: list[tuple[str, int, str]] = []
             if not invalid_window:
                 for p in self.bm25.iter_payloads(corpus.name):
-                    if opt_in_withheld(p.get("metadata")):
+                    if is_withheld(p.get("metadata")):
                         continue
                     doc_ts = p.get("doc_timestamp")
                     if has_window:
@@ -3289,13 +3400,30 @@ class VecgrepService:
             )
         )
 
+        is_priv = private_audience()
+        allow_retired = bool(timer.allow_retired) and is_priv
+        can_skip_payload_filter = is_priv and (
+            allow_retired or "meta.status=active" in (effective_filters or ())
+        )
         compiled_filter = _compile_payload_filter(
             effective_filters or [], default_active=True, now=filter_now
         )
 
-        def eligible_payload(payload: dict) -> bool:
+        def _payload_visible(payload: dict, fallback_id: str = "") -> bool:
             meta = payload.get("metadata") or {}
+            sid = str(payload.get("source_id") or fallback_id)
             if "expires_at" in meta and is_expired(meta):
+                timer.record_expired(corpus.name, sid)
+                return False
+            if opt_in_withheld(meta):
+                return False
+            if is_retired(meta) and not allow_retired:
+                timer.record_retired(corpus.name, sid)
+                return False
+            return True
+
+        def eligible_payload(payload: dict) -> bool:
+            if not _payload_visible(payload):
                 return False
             return compiled_filter(payload)
 
@@ -3348,17 +3476,24 @@ class VecgrepService:
         def _filter_bm25_hits(
             hits_local: list[tuple[str, float, dict]],
         ) -> list[tuple[str, float, dict]]:
-            if not effective_filters or bm25_supports_payload_filter:
-                return hits_local
-            return [
-                (cid, score, payload)
-                for cid, score, payload in hits_local
-                if (
-                    not user_filters
-                    and "status" not in (payload.get("metadata") or {})
-                )
-                or compiled_filter(payload)
-            ]
+            # Always enforce audience/expiry/retirement before scoring so a
+            # backend that skips payload_filter cannot leak bm25_max from a
+            # withheld document.
+            out_hits: list[tuple[str, float, dict]] = []
+            check_filters = bool(effective_filters and not bm25_supports_payload_filter)
+            for cid, score, payload in hits_local:
+                if not _payload_visible(payload, cid):
+                    continue
+                if check_filters and not (
+                    (
+                        not user_filters
+                        and "status" not in (payload.get("metadata") or {})
+                    )
+                    or compiled_filter(payload)
+                ):
+                    continue
+                out_hits.append((cid, score, payload))
+            return out_hits
 
         supports_raw_bm25 = isinstance(self.bm25, (BM25Store, BM25SqliteStore))
 
@@ -3373,7 +3508,7 @@ class VecgrepService:
                     "filter_clauses": effective_filters,
                     "default_active": True,
                     "now": filter_now,
-                    "filter_is_standard_eligible": True,
+                    "filter_is_standard_eligible": can_skip_payload_filter,
                 }
                 if not apply_coverage:
                     kw_sql["apply_coverage"] = False
@@ -3446,14 +3581,27 @@ class VecgrepService:
                         hits_local = self.store.search(
                             collection, qv, top_k=qdrant_fetch_k
                         )
+                raw_count = len(hits_local)
                 # Drop sub-noise vector hits before they reach fusion (see
                 # COSINE_FLOOR_MARGIN). Gentle by default; keeps the real signal band.
                 floor = _cosine_floor(corpus.embed_model, floor_slack)
                 if floor > 0.0:
                     hits_local = [h for h in hits_local if h.score >= floor]
-                hits_local = [
-                    h for h in hits_local if not is_expired(h.metadata or {})
-                ]
+                after_floor = len(hits_local)
+                visible_vec: list[StoredHit] = []
+                for h in hits_local:
+                    meta = h.metadata or {}
+                    sid = str(getattr(h, "source_id", "") or _hit_payload(h).get("source_id") or "")
+                    if is_expired(meta):
+                        timer.record_expired(corpus.name, sid)
+                        continue
+                    if opt_in_withheld(meta):
+                        continue
+                    if is_retired(meta) and not allow_retired:
+                        timer.record_retired(corpus.name, sid)
+                        continue
+                    visible_vec.append(h)
+                hits_local = visible_vec
                 if effective_filters:
                     hits_local = [
                         h
@@ -3468,15 +3616,23 @@ class VecgrepService:
                             default_active=True,
                         )
                     ]
+                timer.record_vector(raw=raw_count, kept=after_floor, failed=False)
                 return hits_local[:fetch_k]
-            except (EmbedBackendError, SearchBackendError):
+            except (EmbedBackendError, SearchBackendError, TimeoutError, ConnectionError) as exc:
                 if mode != "hybrid":
                     raise
                 vector_failed = True
+                reason = _vector_failure_reason(exc)
+                logger.warning(
+                    "vector search degraded to bm25 for corpus=%s (%s)",
+                    corpus.name,
+                    reason,
+                )
+                timer.record_vector(raw=0, kept=0, failed=True)
                 with timer._lock:
                     timer.warnings.append(SearchWarning(
                         corpus=corpus.name, code="vector_unavailable",
-                        message="Vector search is unavailable; results use keyword search only.",
+                        message=f"Vector search is unavailable ({reason}); results use keyword search only.",
                     ))
                 return []
 
@@ -3911,11 +4067,14 @@ class VecgrepService:
         corpus_name: str,
         chunk_id: str,
         window: int,
+        *,
+        include_retired: bool = False,
     ) -> dict | None:
         """Return an expanded context window around a chunk.
 
         `window` is the number of chars on each side. Pass -1 for the full
-        source. Returns None if the chunk can't be found in either store.
+        source. Returns None if the chunk can't be found in either store or is
+        withheld from the caller's audience.
         """
         with self.locks.read(corpus_name, timeout=self._search_admission_timeout()):
             corpus = self.registry.get(corpus_name, include_sources=False)
@@ -3925,6 +4084,8 @@ class VecgrepService:
                 # there (shouldn't happen under normal indexing, but be safe).
                 payload = self.bm25.get_by_id(corpus.name, chunk_id)
             if payload is None:
+                return None
+            if is_withheld(payload.get("metadata"), include_retired=include_retired):
                 return None
             chunk_start = int(payload.get("chunk_start", 0))
             chunk_end = int(payload.get("chunk_end", 0))

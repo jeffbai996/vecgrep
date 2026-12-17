@@ -276,7 +276,10 @@ def _private_oauth_caller() -> bool:
     return bool(uris) and all((urlparse(u).hostname or "").lower() in hosts for u in uris)
 
 
-from ..backend.privacy import register_audience_resolver as _register_audience_resolver
+from ..backend.privacy import private_audience as _private_audience
+from ..backend.privacy import (
+    register_audience_resolver as _register_audience_resolver,
+)
 
 _register_audience_resolver(_private_oauth_caller)
 
@@ -462,6 +465,48 @@ def _should_budget(
         return False
 
 
+def _vector_status(mode: str, warnings: list[Any]) -> str:
+    if mode == "bm25":
+        return "skipped"
+    if any(getattr(w, "code", None) == "vector_unavailable" for w in warnings):
+        return "unavailable"
+    return "ok"
+
+
+def _build_search_info(
+    *,
+    args: dict[str, Any],
+    common: dict[str, Any],
+    results: list[Any],
+    vector_status: str,
+    diag: dict[str, Any],
+    ignored_parameters: list[str],
+) -> dict[str, Any]:
+    is_priv = _private_audience()
+    info: dict[str, Any] = {
+        "profile": args.get("profile"),
+        "mode": common["mode"],
+        "audience": "private" if is_priv else "shared",
+        "vector_status": vector_status,
+        "ignored_parameters": ignored_parameters,
+        "rerank_requested": common["rerank"],
+        "reranked_results": sum("rerank" in r.matched_by for r in results),
+        "scope": {
+            "corpus": common["corpus_name"],
+            "corpora": common["corpus_names"],
+            "filters": common["filters"],
+        },
+    }
+    # Exclusion counts and below-floor flags are returned only to private
+    # callers so shared audiences cannot use them as an existence oracle for
+    # quarantined or retired documents.
+    if is_priv:
+        for key in ("retired_excluded", "expired_excluded", "vector_below_floor_only"):
+            if key in diag:
+                info[key] = diag[key]
+    return info
+
+
 def _run_search(args: dict) -> str:
     explicit_top_k = args.get("top_k") is not None
     args = _resolve_search(args)
@@ -489,12 +534,23 @@ def _run_search(args: dict) -> str:
     if _should_budget(svc, args, counts=counts):
         # Breadth mode: full head + one-line stub tail under a token ceiling.
         # Stubs carry chunk_id — expand any of them with the get_chunk tool.
-        full, stubs, warnings = svc.search_budgeted_with_diagnostics(
-            args["query"],
-            full_k=int(args.get("full_k") or 8),
-            token_ceiling=int(args.get("token_ceiling") or 4000),
-            **common,
-        )
+        if hasattr(svc, "search_budgeted_outcome"):
+            full, stubs, outcome = svc.search_budgeted_outcome(
+                args["query"],
+                full_k=int(args.get("full_k") or 8),
+                token_ceiling=int(args.get("token_ceiling") or 4000),
+                **common,
+            )
+            warnings = outcome.warnings
+            diag = getattr(outcome, "diagnostics", None) or {}
+        else:
+            full, stubs, warnings = svc.search_budgeted_with_diagnostics(
+                args["query"],
+                full_k=int(args.get("full_k") or 8),
+                token_ceiling=int(args.get("token_ceiling") or 4000),
+                **common,
+            )
+            diag = {}
         payload = {
             "full": [_result_payload(r) for r in full],
             "stubs": [
@@ -516,45 +572,59 @@ def _run_search(args: dict) -> str:
         }
         if args.get("profile") == "lookup":
             payload["evidence_status"] = _lookup_evidence_status(payload["full"] + payload["stubs"])
+        info = _build_search_info(
+            args=args,
+            common=common,
+            results=[*full, *stubs],
+            vector_status=diag.get("vector_status") or _vector_status(common["mode"], warnings),
+            diag=diag,
+            ignored_parameters=["top_k"] if explicit_top_k else [],
+        )
         return _bounded_payload(
-            payload, args.get("response_token_ceiling", _DEFAULT_RESPONSE_TOKEN_CEILING),
-            {"profile": args.get("profile"),
-             "ignored_parameters": ["top_k"] if explicit_top_k else [],
-             "rerank_requested": common["rerank"],
-             "reranked_results": sum("rerank" in r.matched_by for r in [*full, *stubs]),
-             "scope": {"corpus": common["corpus_name"], "corpora": common["corpus_names"],
-                       "filters": common["filters"]}},
+            payload, args.get("response_token_ceiling", _DEFAULT_RESPONSE_TOKEN_CEILING), info,
         )
     outcome = svc.search_with_diagnostics(
         args["query"], top_k=args.get("top_k"), **common
     )
+    diag = getattr(outcome, "diagnostics", None) or {}
     hits = [_result_payload(r) for r in outcome.results]
-    payload = {"hits": hits, "warnings": [asdict(w) for w in outcome.warnings]}
+    info = _build_search_info(
+        args=args,
+        common=common,
+        results=outcome.results,
+        vector_status=diag.get("vector_status") or _vector_status(common["mode"], outcome.warnings),
+        diag=diag,
+        ignored_parameters=[],
+    )
+    payload = {
+        "hits": hits,
+        "stubs": [],
+        "warnings": [asdict(w) for w in outcome.warnings],
+    }
     if args.get("profile") == "lookup":
         payload["evidence_status"] = _lookup_evidence_status(hits)
     if args.get("response_token_ceiling") is not None:
-        return _bounded_payload(
-            payload,
-            args["response_token_ceiling"],
-            {"profile": args.get("profile"), "ignored_parameters": [],
-             "rerank_requested": common["rerank"],
-             "reranked_results": sum("rerank" in r.matched_by for r in outcome.results),
-             "scope": {"corpus": common["corpus_name"], "corpora": common["corpus_names"],
-                       "filters": common["filters"]}},
-        )
-    if outcome.warnings:
-        return json.dumps({
-            "hits": hits,
-            "warnings": [asdict(w) for w in outcome.warnings],
-        }, indent=2)
-    return json.dumps(hits, indent=2)
+        return _bounded_payload(payload, args["response_token_ceiling"], info)
+    payload["search_info"] = {
+        **info,
+        "available_results": len(hits),
+        "returned_results": len(hits),
+        "truncated": False,
+    }
+    return json.dumps(payload, indent=2)
 
 
-def _run_get_chunk(corpus: str, chunk_id: str, window: int = 400) -> str:
+def _run_get_chunk(
+    corpus: str, chunk_id: str, window: int = 400, *, include_retired: bool = False,
+) -> str:
     """Expand a chunk (typically from a budget-search stub) to its full
     context window. window: chars each side, -1 = whole source."""
     svc = _svc()
-    win = svc.get_chunk_window(corpus, chunk_id, window)
+    win = (
+        svc.get_chunk_window(corpus, chunk_id, window, include_retired=True)
+        if include_retired
+        else svc.get_chunk_window(corpus, chunk_id, window)
+    )
     if win is None:
         return json.dumps({"error": f"chunk not found: {corpus}/{chunk_id}"})
     return json.dumps(win, indent=2)
@@ -594,24 +664,32 @@ def _run_browse(args: dict) -> str:
     no query, no ranking. At least one selector required."""
     svc = _svc()
     try:
-        groups = svc.browse(
-            args["corpus"],
-            channel=args.get("channel"),
-            date=args.get("date"),
-            source_path=args.get("source_path"),
-            since=args.get("since"),
-            until=args.get("until"),
-            tail=args.get("tail"),
-        )
+        browse_kw: dict[str, Any] = {
+            "channel": args.get("channel"),
+            "date": args.get("date"),
+            "source_path": args.get("source_path"),
+            "since": args.get("since"),
+            "until": args.get("until"),
+            "tail": args.get("tail"),
+        }
+        if args.get("include_retired"):
+            browse_kw["include_retired"] = True
+        groups = svc.browse(args["corpus"], **browse_kw)
     except ValueError as e:
         return json.dumps({"error": str(e)})
     return json.dumps(groups, indent=2, ensure_ascii=False)
 
 
-def _run_get_source(corpus: str, source_id: str) -> str:
+def _run_get_source(
+    corpus: str, source_id: str, *, include_retired: bool = False,
+) -> str:
     """Whole source document by source_id (text + parsed events)."""
     svc = _svc()
-    doc = svc.get_source(corpus, source_id)
+    doc = (
+        svc.get_source(corpus, source_id, include_retired=True)
+        if include_retired
+        else svc.get_source(corpus, source_id)
+    )
     if doc is None:
         return json.dumps({"error": f"source not indexed: {source_id}"})
     return json.dumps(doc, indent=2, ensure_ascii=False)
@@ -762,11 +840,16 @@ def _dispatch_read_tool(name: str, args: dict[str, Any]) -> str:
             args.get("corpus", ""),
             args.get("chunk_id", ""),
             int(args.get("window", 400)),
+            include_retired=bool(args.get("include_retired") or False),
         )
     if name == "browse":
         return _run_browse(args)
     if name == "get_source":
-        return _run_get_source(args.get("corpus", ""), args.get("source_id", ""))
+        return _run_get_source(
+            args.get("corpus", ""),
+            args.get("source_id", ""),
+            include_retired=bool(args.get("include_retired") or False),
+        )
     if name == "related":
         return _run_related(args)
     if name == "compare":
@@ -826,8 +909,15 @@ def _run_batch_read(calls: list[dict[str, Any]] | Any) -> str:
     else:
         from concurrent.futures import ThreadPoolExecutor
 
+        # ThreadPoolExecutor does not propagate ContextVars; copy a fresh
+        # context per call so OAuth auth_context, privacy audience and
+        # read-only flags stay intact across every concurrent sub-call.
         with ThreadPoolExecutor(max_workers=min(4, len(calls)), thread_name_prefix="vecgrep-batch") as pool:
-            results = list(pool.map(_run_one, calls))
+            futures = [
+                pool.submit(contextvars.copy_context().run, _run_one, item)
+                for item in calls
+            ]
+            results = [future.result() for future in futures]
     return json.dumps({"results": results}, indent=2, ensure_ascii=False)
 
 
@@ -2035,6 +2125,11 @@ def build_mcp_server() -> Any:
                         "corpus": {"type": "string"},
                         "chunk_id": {"type": "string"},
                         "window": {"type": "integer", "default": 400},
+                        "include_retired": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Allow reading a retired doc on a private audience; ignored for shared audiences.",
+                        },
                     },
                     "required": ["corpus", "chunk_id"],
                 },
@@ -2059,6 +2154,11 @@ def build_mcp_server() -> Any:
                         "until": {"type": "string", "description": "YYYY-MM-DD — last day included"},
                         "tail": {"type": "integer", "description": "keep only the newest N events"},
                         "source_path": {"type": "string", "description": "fnmatch glob on source_id"},
+                        "include_retired": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Include retired docs on a private audience; ignored for shared audiences.",
+                        },
                     },
                     "required": ["corpus"],
                 },
@@ -2076,6 +2176,11 @@ def build_mcp_server() -> Any:
                     "properties": {
                         "corpus": {"type": "string"},
                         "source_id": {"type": "string"},
+                        "include_retired": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Allow reading a retired doc on a private audience; ignored for shared audiences.",
+                        },
                     },
                     "required": ["corpus", "source_id"],
                 },
@@ -2403,11 +2508,16 @@ def build_mcp_server() -> Any:
                     args.get("corpus", ""),
                     args.get("chunk_id", ""),
                     int(args.get("window", 400)),
+                    include_retired=bool(args.get("include_retired") or False),
                 )
             elif name == "browse":
                 text = _run_browse(args)
             elif name == "get_source":
-                text = _run_get_source(args.get("corpus", ""), args.get("source_id", ""))
+                text = _run_get_source(
+                    args.get("corpus", ""),
+                    args.get("source_id", ""),
+                    include_retired=bool(args.get("include_retired") or False),
+                )
             elif name == "related":
                 text = _run_related(args)
             elif name == "compare":
@@ -3606,6 +3716,7 @@ def build_http_app(
         since: str | None = None,
         until: str | None = None,
         tail: int | None = None,
+        include_retired: bool = False,
     ) -> str:
         """At least one selector (channel/date/since/until/source_path).
         since/until: inclusive YYYY-MM-DD day range. tail: keep only the
@@ -3618,6 +3729,7 @@ def build_http_app(
             "since": since,
             "until": until,
             "tail": tail,
+            "include_retired": include_retired,
         })
 
     @fmcp.tool(
@@ -3627,9 +3739,9 @@ def build_http_app(
             "source_id; get_chunk is the by-chunk_id variant."
         )
     )
-    def get_source(corpus: str, source_id: str) -> str:
+    def get_source(corpus: str, source_id: str, include_retired: bool = False) -> str:
         """source_id exactly as returned by search/stubs/get_corpus."""
-        return _run_get_source(corpus, source_id)
+        return _run_get_source(corpus, source_id, include_retired=include_retired)
 
     @fmcp.tool(
         description=(
@@ -3702,10 +3814,12 @@ def build_http_app(
             "whole source document."
         )
     )
-    def get_chunk(corpus: str, chunk_id: str, window: int = 400) -> str:
+    def get_chunk(
+        corpus: str, chunk_id: str, window: int = 400, include_retired: bool = False,
+    ) -> str:
         """corpus + chunk_id identify the chunk (both are on every result and
         stub). window: context chars each side."""
-        return _run_get_chunk(corpus, chunk_id, window)
+        return _run_get_chunk(corpus, chunk_id, window, include_retired=include_retired)
 
     @fmcp.tool(
         description="List every vecgrep corpus and its stats (doc count, chunk count, embedding model)."

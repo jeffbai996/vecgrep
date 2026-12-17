@@ -76,6 +76,10 @@ def test_storage_failure_is_typed_and_recovery_returns_results(svc, make_doc, mo
     assert 'private' not in str(exc.value)
     degraded = svc.search_with_diagnostics('orchid', 'c', mode='hybrid')
     assert degraded.results and degraded.warnings[0].code == 'vector_unavailable'
+    assert 'private' not in degraded.warnings[0].message
+    if isinstance(failure, TimeoutError):
+        assert 'timeout' in degraded.warnings[0].message
+    assert degraded.diagnostics.get('vector_status') == 'unavailable'
     monkeypatch.setattr(svc.store.client, 'query_points', original)
     recovered = svc.search_with_diagnostics('orchid', 'c', mode='hybrid')
     assert recovered.results and not recovered.warnings
@@ -84,13 +88,25 @@ def test_storage_failure_is_typed_and_recovery_returns_results(svc, make_doc, mo
 
 
 def test_embedder_initialization_failure_reports_keyword_fallback(svc, make_doc, monkeypatch):
+    import json
+
     from vecgrep.backend.embed.base import EmbedBackendError
+    from vecgrep.mcp import server
     svc.index(str(make_doc('a.md', 'Distinct orchid evidence in this document.')), 'c')
-    def unavailable(*args, **kwargs): raise EmbedBackendError('dependency unavailable')
+    def unavailable(*args, **kwargs): raise EmbedBackendError('dependency unavailable') from TimeoutError('secret-host')
     monkeypatch.setattr(svc, '_backend_for', unavailable)
     with pytest.raises(EmbedBackendError): svc.search('orchid', 'c', mode='vector')
     outcome = svc.search_with_diagnostics('orchid', 'c', mode='hybrid')
     assert outcome.results and outcome.warnings[0].code == 'vector_unavailable'
+    assert 'timeout' in outcome.warnings[0].message
+    assert 'secret-host' not in outcome.warnings[0].message
+    assert outcome.diagnostics.get('vector_status') == 'unavailable'
+
+    monkeypatch.setattr(server, '_svc', lambda: svc)
+    mcp_payload = json.loads(server._run_search({'query': 'orchid', 'corpus': 'c', 'mode': 'hybrid', 'budget': False}))
+    assert mcp_payload['hits']
+    assert mcp_payload['warnings'][0]['code'] == 'vector_unavailable'
+    assert mcp_payload['search_info']['vector_status'] == 'unavailable'
 
 
 def test_cached_zero_ingestion_vector_is_not_a_query(persistent_svc, monkeypatch):
