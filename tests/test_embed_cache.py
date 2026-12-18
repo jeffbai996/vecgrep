@@ -916,9 +916,47 @@ def test_embed_cache_enables_mmap_and_cache_size(tmp_path):
         for conn in (rw._conn, ro._conn):
             assert int(conn.execute("PRAGMA mmap_size").fetchone()[0]) == 32 * 1024 * 1024
             assert int(conn.execute("PRAGMA cache_size").fetchone()[0]) == -8192
+        assert int(rw._conn.execute("PRAGMA journal_size_limit").fetchone()[0]) == 32 * 1024 * 1024
+        assert int(rw._conn.execute("PRAGMA auto_vacuum").fetchone()[0]) == 2
     finally:
         ro.close()
         rw.close()
+
+
+def test_embed_cache_sweep_commits_in_batches_and_clears_approx_rows(tmp_path, monkeypatch):
+    from vecgrep.backend.embed import cache as cache_mod
+
+    db_path = tmp_path / "sweep.db"
+    cache = EmbedCache(db_path)
+    try:
+        ident = "fake:m"
+        texts = [f"item-{i}" for i in range(1200)]
+        vecs = [[float(i % 5 + 1), 0.0, 0.0, 0.0] for i in range(1200)]
+        cache.put_many(ident, texts, vecs)
+        cache._approx_rows = 1200
+
+        commits = 0
+        real_conn = cache._conn
+
+        class _ConnProxy:
+            def commit(self):
+                nonlocal commits
+                commits += 1
+                return real_conn.commit()
+
+            def __getattr__(self, name):
+                return getattr(real_conn, name)
+
+        monkeypatch.setattr(cache_mod, "_SWEEP_COMMIT_EVERY", 500)
+        monkeypatch.setattr(cache, "_conn", _ConnProxy())
+        keep = {ident: {EmbedCache._sha("item-0")}}
+        deleted = cache.sweep(keep)
+        assert deleted == {ident: 1199}
+        assert commits >= 3
+        assert cache._approx_rows is None
+        assert cache.stats() == {ident: 1}
+    finally:
+        cache.close()
 
 
 def test_sqlite_mmap_and_embed_cache_size_environment_overrides(tmp_path):

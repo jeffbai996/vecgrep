@@ -860,7 +860,29 @@ class VecgrepService:
                     datatype=str(metadata.get("datatype") or "float32"),
                     quantization=metadata.get("quantization"),
                 )
-            self.store.restore_source(collection, source_id, old_points)
+            if record.get("restore_mode") == "delta":
+                added_ids = [str(cid) for cid in (record.get("added_ids") or [])]
+                if added_ids:
+                    self.store.delete_points(collection, added_ids)
+                if old_points:
+                    self.store.upsert(
+                        collection,
+                        [str(r["id"]) for r in old_points],
+                        [list(r["vector"]) for r in old_points],
+                        [dict(r["payload"]) for r in old_points],
+                    )
+                for patch in record.get("payload_patches") or []:
+                    patch_ids = [str(cid) for cid in (patch.get("ids") or [])]
+                    if patch_ids:
+                        self.store.patch_payload(
+                            collection,
+                            patch_ids,
+                            has_doc_timestamp=bool(patch.get("has_doc_timestamp")),
+                            doc_timestamp=patch.get("old_doc_timestamp"),
+                            metadata=patch.get("old_metadata") or None,
+                        )
+            else:
+                self.store.restore_source(collection, source_id, old_points)
         elif operation == "delete_source":
             # A persisted delete intent is always completed. The source file
             # is outside vecgrep's authority and may already be gone.
@@ -1518,35 +1540,11 @@ class VecgrepService:
                     is_fresh_in_empty = (
                         collection_empty_at_start and doc.source_id not in seen_sources_in_run
                     )
-                    if (
+                    should_replace = (
                         replace_existing
                         and not is_fresh_in_empty
                         and not (resume_source_counts is not None and matches_recorded_source)
-                    ):
-                        old_records = self.store.source_records(collection, doc.source_id)
-                    else:
-                        old_records = []
-
-                    journaled = update_bm25 and update_registry
-                    if journaled:
-                        before_journal = (
-                            _journal_corpus(corpus)
-                            if (total_docs > 0 or self.registry.has(corpus_name))
-                            else None
-                        )
-                        target_journal = _journal_corpus(corpus)
-                        if target_journal is not None and doc.source_id not in corpus_source_set:
-                            target_journal["doc_count"] = len(corpus.sources) + 1
-                        self.mutations.write({
-                            "version": 1,
-                            "corpus": corpus_name,
-                            "operation": "index_source",
-                            "phase": "prepared",
-                            "source_id": doc.source_id,
-                            "corpus_before": before_journal,
-                            "corpus_target": target_journal,
-                            "old_points": old_records,
-                        })
+                    )
 
                     newline_offsets = _newline_offsets(doc.text)
                     header_spans = _speaker_header_spans(doc.text)
@@ -1591,30 +1589,184 @@ class VecgrepService:
                         for c in chunks
                     ]
 
-                    old_by_id = (
-                        {str(r["id"]): r for r in old_records}
-                        if old_records and not force
-                        else {}
-                    )
+                    old_count = 0
+                    old_payload_by_id: dict[str, dict] = {}
                     vectors: list[list[float]] = [[] for _ in chunks]
                     dirty_embed_indices: list[int] = []
-                    for idx, c in enumerate(chunks):
-                        cid = ids[idx]
-                        old_rec = old_by_id.get(cid)
-                        if old_rec is not None:
-                            old_pl = old_rec.get("payload") or {}
-                            old_vec = old_rec.get("vector")
-                            embed_text = c.search_text or c.text
-                            old_embed_text = old_pl.get("search_text") or old_pl.get("text", "")
-                            if (
-                                old_embed_text == embed_text
-                                and old_pl.get("text") == c.text
-                                and isinstance(old_vec, list)
-                                and len(old_vec) == corpus.dim
-                            ):
-                                vectors[idx] = old_vec
-                                continue
-                        dirty_embed_indices.append(idx)
+                    dirty_embed_set: set[int] = set()
+                    incremental_update = False
+                    qdrant_indices: list[int] = []
+                    stale_ids: list[str] = []
+                    journal_old_points: list[dict] = []
+                    journal_restore_mode: str | None = None
+                    journal_added_ids: list[str] = []
+                    payload_patches: list[dict[str, Any]] = []
+
+                    # On non-forced updates, diff lightweight payloads (no vectors, no
+                    # carrier source_text) and retrieve/journal only the points we will
+                    # actually overwrite or delete. Pulling every 1024-d vector of a
+                    # 400-3,800 chunk transcript stalled the corpus write lock for seconds.
+                    use_delta_probe = (
+                        should_replace
+                        and not force
+                        and hasattr(self.store, "source_payloads")
+                        and hasattr(self.store, "get_records")
+                    )
+                    if use_delta_probe:
+                        old_metas = self.store.source_payloads(
+                            collection, doc.source_id, exclude_fields=("source_text",)
+                        )
+                        old_count = len(old_metas)
+                        old_payload_by_id = {
+                            str(r["id"]): (r.get("payload") or {}) for r in old_metas
+                        }
+                        if old_payload_by_id:
+                            for idx, c in enumerate(chunks):
+                                old_pl = old_payload_by_id.get(ids[idx])
+                                if old_pl is not None:
+                                    embed_text = c.search_text or c.text
+                                    old_embed_text = old_pl.get("search_text") or old_pl.get("text", "")
+                                    if old_embed_text == embed_text and old_pl.get("text") == c.text:
+                                        continue
+                                dirty_embed_indices.append(idx)
+                            reused_chunks = len(chunks) - len(dirty_embed_indices)
+                            dirty_embed_set = set(dirty_embed_indices)
+                            incremental_update = reused_chunks > 0
+                            if incremental_update:
+                                new_id_set = set(ids)
+                                stale_ids = [oid for oid in old_payload_by_id if oid not in new_id_set]
+                                can_patch = hasattr(self.store, "patch_payload")
+                                patch_groups: dict[tuple[Any, ...], dict[str, Any]] = {}
+                                for i in range(len(chunks)):
+                                    cid = ids[i]
+                                    old_pl = old_payload_by_id.get(cid)
+                                    if (
+                                        i == 0
+                                        or "source_text" in payloads[i]
+                                        or i in dirty_embed_set
+                                        or old_pl is None
+                                    ):
+                                        qdrant_indices.append(i)
+                                        continue
+                                    patch_info = (
+                                        _compute_metadata_patch(old_pl, payloads[i])
+                                        if can_patch
+                                        else None
+                                    )
+                                    if patch_info is None:
+                                        if not _chunk_payload_unchanged(old_pl, payloads[i]):
+                                            qdrant_indices.append(i)
+                                        continue
+                                    ts_changed, old_ts, new_ts, old_md, new_md = patch_info
+                                    if not ts_changed and not new_md:
+                                        continue
+                                    gkey = (
+                                        ts_changed,
+                                        (type(old_ts).__name__, old_ts) if ts_changed else None,
+                                        (type(new_ts).__name__, new_ts) if ts_changed else None,
+                                        tuple((k, type(v).__name__, v) for k, v in sorted(old_md.items())),
+                                        tuple((k, type(v).__name__, v) for k, v in sorted(new_md.items())),
+                                    )
+                                    group = patch_groups.get(gkey)
+                                    if group is None:
+                                        group = {
+                                            "ids": [],
+                                            "has_doc_timestamp": ts_changed,
+                                            "old_doc_timestamp": old_ts,
+                                            "new_doc_timestamp": new_ts,
+                                            "old_metadata": old_md,
+                                            "new_metadata": new_md,
+                                        }
+                                        patch_groups[gkey] = group
+                                    group["ids"].append(cid)
+                                payload_patches = list(patch_groups.values())
+                                upsert_ids = [ids[i] for i in qdrant_indices]
+                                mutated_old_ids = list(dict.fromkeys([
+                                    *stale_ids,
+                                    *(cid for cid in upsert_ids if cid in old_payload_by_id),
+                                ]))
+                                delta_records = (
+                                    self.store.get_records(collection, mutated_old_ids)
+                                    if mutated_old_ids
+                                    else []
+                                )
+                                delta_by_id = {str(r["id"]): r for r in delta_records}
+                                journal_added_ids = [
+                                    cid for cid in dict.fromkeys(upsert_ids)
+                                    if cid not in delta_by_id
+                                ]
+                                for i in qdrant_indices:
+                                    if i not in dirty_embed_set:
+                                        old_rec = delta_by_id.get(ids[i])
+                                        old_vec = old_rec.get("vector") if old_rec is not None else None
+                                        if isinstance(old_vec, list) and len(old_vec) == corpus.dim:
+                                            vectors[i] = old_vec
+                                        else:
+                                            dirty_embed_indices.append(i)
+                                            dirty_embed_set.add(i)
+                                if dirty_embed_indices:
+                                    dirty_embed_indices.sort()
+                                journal_old_points = delta_records
+                                journal_restore_mode = "delta"
+                            else:
+                                old_records = self.store.source_records(collection, doc.source_id)
+                                old_count = len(old_records)
+                                journal_old_points = old_records
+                                dirty_embed_indices = list(range(len(chunks)))
+                                dirty_embed_set = set(dirty_embed_indices)
+                        else:
+                            dirty_embed_indices = list(range(len(chunks)))
+                            dirty_embed_set = set(dirty_embed_indices)
+                    else:
+                        old_records = (
+                            self.store.source_records(collection, doc.source_id)
+                            if should_replace
+                            else []
+                        )
+                        old_count = len(old_records)
+                        journal_old_points = old_records
+                        old_by_id = (
+                            {str(r["id"]): r for r in old_records}
+                            if old_records and not force
+                            else {}
+                        )
+                        old_payload_by_id = {
+                            cid: (r.get("payload") or {}) for cid, r in old_by_id.items()
+                        }
+                        for idx, c in enumerate(chunks):
+                            cid = ids[idx]
+                            old_rec = old_by_id.get(cid)
+                            if old_rec is not None:
+                                old_pl = old_rec.get("payload") or {}
+                                old_vec = old_rec.get("vector")
+                                embed_text = c.search_text or c.text
+                                old_embed_text = old_pl.get("search_text") or old_pl.get("text", "")
+                                if (
+                                    old_embed_text == embed_text
+                                    and old_pl.get("text") == c.text
+                                    and isinstance(old_vec, list)
+                                    and len(old_vec) == corpus.dim
+                                ):
+                                    vectors[idx] = old_vec
+                                    continue
+                            dirty_embed_indices.append(idx)
+                        reused_chunks = len(chunks) - len(dirty_embed_indices)
+                        dirty_embed_set = set(dirty_embed_indices)
+                        incremental_update = bool(old_by_id and reused_chunks > 0)
+                        new_id_set = set(ids)
+                        stale_ids = [oid for oid in old_by_id if oid not in new_id_set]
+                        if incremental_update:
+                            qdrant_indices = [
+                                i
+                                for i in range(len(chunks))
+                                if i == 0
+                                or "source_text" in payloads[i]
+                                or i in dirty_embed_set
+                                or not _chunk_payload_unchanged(
+                                    old_payload_by_id.get(ids[i]),
+                                    payloads[i],
+                                )
+                            ]
 
                     if dirty_embed_indices:
                         need_embed_indices: list[int] = []
@@ -1638,11 +1790,40 @@ class VecgrepService:
                             for i, vec in zip(need_embed_indices, embedded):
                                 vectors[i] = vec
 
-                    reused_chunks = len(chunks) - len(dirty_embed_indices)
-                    dirty_embed_set = set(dirty_embed_indices)
-                    incremental_update = bool(old_by_id and reused_chunks > 0)
-                    new_id_set = set(ids)
-                    stale_ids = [oid for oid in old_by_id if oid not in new_id_set]
+                    journaled = update_bm25 and update_registry
+                    if journaled:
+                        before_journal = (
+                            _journal_corpus(corpus)
+                            if (total_docs > 0 or self.registry.has(corpus_name))
+                            else None
+                        )
+                        target_journal = _journal_corpus(corpus)
+                        if target_journal is not None and doc.source_id not in corpus_source_set:
+                            target_journal["doc_count"] = len(corpus.sources) + 1
+                        journal_entry: dict[str, Any] = {
+                            "version": 1,
+                            "corpus": corpus_name,
+                            "operation": "index_source",
+                            "phase": "prepared",
+                            "source_id": doc.source_id,
+                            "corpus_before": before_journal,
+                            "corpus_target": target_journal,
+                            "old_points": journal_old_points,
+                        }
+                        if journal_restore_mode == "delta":
+                            journal_entry["restore_mode"] = "delta"
+                            journal_entry["added_ids"] = journal_added_ids
+                            if payload_patches:
+                                journal_entry["payload_patches"] = [
+                                    {
+                                        "ids": p["ids"],
+                                        "has_doc_timestamp": p["has_doc_timestamp"],
+                                        "old_doc_timestamp": p["old_doc_timestamp"],
+                                        "old_metadata": p["old_metadata"],
+                                    }
+                                    for p in payload_patches
+                                ]
+                        self.mutations.write(journal_entry)
 
                     if not collection_ensured:
                         self.store.ensure_collection(
@@ -1654,16 +1835,6 @@ class VecgrepService:
                     if incremental_update:
                         if stale_ids:
                             self.store.delete_points(collection, stale_ids)
-                        qdrant_indices = [
-                            i
-                            for i in range(len(chunks))
-                            if i == 0
-                            or i in dirty_embed_set
-                            or not _chunk_payload_unchanged(
-                                old_by_id.get(ids[i], {}).get("payload"),
-                                payloads[i],
-                            )
-                        ]
                         if qdrant_indices:
                             self.store.upsert(
                                 collection,
@@ -1671,9 +1842,17 @@ class VecgrepService:
                                 [vectors[i] for i in qdrant_indices],
                                 [payloads[i] for i in qdrant_indices],
                             )
+                        for patch in payload_patches:
+                            self.store.patch_payload(
+                                collection,
+                                patch["ids"],
+                                has_doc_timestamp=patch["has_doc_timestamp"],
+                                doc_timestamp=patch["new_doc_timestamp"],
+                                metadata=patch["new_metadata"] or None,
+                            )
                     else:
                         if (
-                            old_records
+                            old_count
                             and replace_existing
                             and not (resume_source_counts is not None and matches_recorded_source)
                         ):
@@ -1692,13 +1871,27 @@ class VecgrepService:
                         if incremental_update:
                             if stale_ids:
                                 self.bm25.delete_ids(corpus_name, stale_ids)
+                            bm25_patched_ids: set[str] = set()
+                            if payload_patches and hasattr(self.bm25, "patch_payload"):
+                                for patch in payload_patches:
+                                    self.bm25.patch_payload(
+                                        corpus_name,
+                                        patch["ids"],
+                                        has_doc_timestamp=patch["has_doc_timestamp"],
+                                        doc_timestamp=patch["new_doc_timestamp"],
+                                        metadata=patch["new_metadata"] or None,
+                                    )
+                                    bm25_patched_ids.update(patch["ids"])
                             bm25_indices = [
                                 i
                                 for i in range(len(chunks))
-                                if i in dirty_embed_set
-                                or not _chunk_payload_unchanged(
-                                    old_by_id.get(ids[i], {}).get("payload"),
-                                    bm25_payloads[i],
+                                if ids[i] not in bm25_patched_ids
+                                and (
+                                    i in dirty_embed_set
+                                    or not _chunk_payload_unchanged(
+                                        old_payload_by_id.get(ids[i]),
+                                        bm25_payloads[i],
+                                    )
                                 )
                             ]
                             if bm25_indices:
@@ -1746,7 +1939,7 @@ class VecgrepService:
                             resume_source_counts is not None and matches_recorded_source
                         ):
                             corpus.chunk_count = max(
-                                0, corpus.chunk_count - len(old_records) + len(chunks)
+                                0, corpus.chunk_count - old_count + len(chunks)
                             )
                         else:
                             corpus.chunk_count = self.store.count(collection)
@@ -5513,6 +5706,77 @@ def _active_speaker_at(headers: list[tuple[int, str]], offset: int) -> str | Non
         return None
     idx = bisect_right(headers, (offset, "\uffff")) - 1
     return headers[idx][1] if idx >= 0 else None
+
+
+_CHUNK_CONTENT_KEYS = (
+    "text",
+    "search_text",
+    "chunk_index",
+    "chunk_start",
+    "chunk_end",
+    "context_before",
+    "context_after",
+    "line_start",
+    "line_end",
+)
+_PATCH_META_KEY_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_PATCH_UNSAFE_META_KEYS = frozenset({"status", "expires_at"})
+
+
+def _is_patchable_scalar(val: Any) -> bool:
+    if val is None or isinstance(val, str):
+        return True
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return True
+    return isinstance(val, float) and math.isfinite(val)
+
+
+def _compute_metadata_patch(
+    old_pl: dict | None, new_pl: dict
+) -> tuple[bool, Any, Any, dict[str, Any], dict[str, Any]] | None:
+    """Return an in-place (doc_timestamp, metadata) patch when chunk content is identical.
+
+    Returns None when content changed or the metadata diff requires a full upsert
+    (added/removed keys, non-scalar values, or status/expires_at keys that update
+    derived BM25 index flags).
+    """
+    if not isinstance(old_pl, dict) or "source_text" in new_pl:
+        return None
+    for key in _CHUNK_CONTENT_KEYS:
+        if old_pl.get(key) != new_pl.get(key):
+            return None
+    old_ts = old_pl.get("doc_timestamp")
+    new_ts = new_pl.get("doc_timestamp")
+    ts_changed = old_ts != new_ts
+    if ts_changed and not (_is_patchable_scalar(old_ts) and _is_patchable_scalar(new_ts)):
+        return None
+    old_meta = old_pl.get("metadata")
+    new_meta = new_pl.get("metadata")
+    if old_meta == new_meta:
+        return (ts_changed, old_ts, new_ts, {}, {})
+    if not isinstance(old_meta, dict) or not isinstance(new_meta, dict):
+        return None
+    if set(old_meta) != set(new_meta):
+        return None
+    old_diff: dict[str, Any] = {}
+    new_diff: dict[str, Any] = {}
+    for key, new_val in new_meta.items():
+        old_val = old_meta[key]
+        if old_val == new_val and type(old_val) is type(new_val):
+            continue
+        if (
+            not isinstance(key, str)
+            or key in _PATCH_UNSAFE_META_KEYS
+            or not _PATCH_META_KEY_RE.fullmatch(key)
+            or not _is_patchable_scalar(old_val)
+            or not _is_patchable_scalar(new_val)
+        ):
+            return None
+        old_diff[key] = old_val
+        new_diff[key] = new_val
+    return (ts_changed, old_ts, new_ts, old_diff, new_diff)
 
 
 def _chunk_payload_unchanged(old_pl: dict | None, new_pl: dict) -> bool:

@@ -429,6 +429,93 @@ def test_recovery_rolls_back_partial_qdrant_batch(persistent_svc, make_doc, monk
     assert persistent_svc.search("Old two", "notes")
 
 
+def test_incremental_delta_recovery_rolls_back_append_and_shrink(
+    persistent_svc, make_doc, monkeypatch
+):
+    paragraphs = [
+        f"Paragraph {i} records distinct archival notes about topic alpha-{i}. "
+        f"Sentence two of entry {i} preserves stable boundaries."
+        for i in range(40)
+    ]
+    base_text = "\n\n".join(paragraphs)
+    source = make_doc("log.md", base_text)
+    persistent_svc.index(str(source), "notes")
+    source_id = str(source.resolve())
+    initial_records = persistent_svc.store.source_records(_col("notes"), source_id)
+    assert len(initial_records) >= 5
+
+    original_upsert = persistent_svc.store.upsert
+
+    def partial_upsert(collection, ids, vectors, payloads):
+        original_upsert(collection, ids[:1], vectors[:1], payloads[:1])
+        raise RuntimeError("fault in incremental upsert")
+
+    # 1. Append tail and crash mid-upsert after partial write.
+    appended_text = base_text + "\n\n" + (
+        "Paragraph 999 brand-new tail nebula-append-marker that must roll back. "
+        "Second sentence of the appended tail chunk."
+    )
+    source.write_text(appended_text)
+    monkeypatch.setattr(persistent_svc.store, "upsert", partial_upsert)
+    with pytest.raises(RuntimeError, match="fault in incremental upsert"):
+        persistent_svc.index(str(source), "notes")
+    record = persistent_svc.mutations.read("notes")
+    assert record is not None
+    assert record["phase"] == "prepared"
+    assert record.get("restore_mode") == "delta"
+    assert len(record["old_points"]) < len(initial_records)
+
+    monkeypatch.setattr(persistent_svc.store, "upsert", original_upsert)
+    assert persistent_svc.recover_pending_mutations() == ["notes"]
+    assert persistent_svc.store.count(_col("notes")) == len(initial_records)
+    restored = list(persistent_svc.store.iter_payloads(_col("notes")))
+    assert {p[1]["source_text"] for p in restored if p[1].get("source_text")} == {base_text}
+    assert all("nebula-append-marker" not in (p[1].get("text") or "") for p in restored)
+
+    # 2. Shrink tail so delete_points removes stale tail chunks, then crash in upsert.
+    shrunk_text = "\n\n".join(paragraphs[:15])
+    source.write_text(shrunk_text)
+    monkeypatch.setattr(persistent_svc.store, "upsert", partial_upsert)
+    with pytest.raises(RuntimeError, match="fault in incremental upsert"):
+        persistent_svc.index(str(source), "notes")
+    record = persistent_svc.mutations.read("notes")
+    assert record is not None and record.get("restore_mode") == "delta"
+
+    monkeypatch.setattr(persistent_svc.store, "upsert", original_upsert)
+    assert persistent_svc.recover_pending_mutations() == ["notes"]
+    assert persistent_svc.store.count(_col("notes")) == len(initial_records)
+    assert persistent_svc.search("alpha-39", "notes")
+
+    # 3. Crash mid-patch_payload after updating part of the doc-level metadata -> revert all.
+    chat_body = "\n\n".join(paragraphs[:20])
+    chat_doc = make_doc(
+        "2026-12-17.md",
+        "---\nchannel: ops\ndate: 2026-12-17\nmessages: 20\n---\n\n" + chat_body,
+    )
+    persistent_svc.index(str(chat_doc), "chatlog")
+    old_chat_records = persistent_svc.store.source_records(_col("chatlog"), str(chat_doc.resolve()))
+    assert len(old_chat_records) >= 5
+    real_patch = persistent_svc.store.patch_payload
+
+    def partial_patch(col, point_ids, **kwargs):
+        real_patch(col, point_ids[:2], **kwargs)
+        raise RuntimeError("fault in patch_payload")
+
+    chat_doc.write_text(
+        "---\nchannel: ops\ndate: 2026-12-17\nmessages: 21\n---\n\n"
+        + chat_body
+        + "\n\nParagraph 999 tail-after-patch-fault that must roll back."
+    )
+    monkeypatch.setattr(persistent_svc.store, "patch_payload", partial_patch)
+    with pytest.raises(RuntimeError, match="fault in patch_payload"):
+        persistent_svc.index(str(chat_doc), "chatlog")
+    monkeypatch.setattr(persistent_svc.store, "patch_payload", real_patch)
+    assert persistent_svc.recover_pending_mutations() == ["chatlog"]
+    recovered = [p for _, p in persistent_svc.store.iter_payloads(_col("chatlog"))]
+    assert len(recovered) == len(old_chat_records)
+    assert all(p["metadata"]["messages"] == "20" for p in recovered)
+
+
 def test_recovery_completes_interrupted_delete(persistent_svc, make_doc, monkeypatch):
     source = make_doc("doc.md", "delete me marker")
     persistent_svc.index(str(source), "notes")

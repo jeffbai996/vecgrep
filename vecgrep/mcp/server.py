@@ -3437,14 +3437,65 @@ class _McpBrowserCors:
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         is_ro, effective_scope = _prepare_read_only_mcp_scope(scope)
+        wrapped_send = _log_mcp_400_send(scope, send) if scope.get("type") == "http" else send
         if not is_ro:
-            await self._app(effective_scope, receive, send)
+            await self._app(effective_scope, receive, wrapped_send)
             return
         token = _MCP_READ_ONLY.set(True)
         try:
-            await self._app(effective_scope, receive, send)
+            await self._app(effective_scope, receive, wrapped_send)
         finally:
             _MCP_READ_ONLY.reset(token)
+
+
+def _log_mcp_400_send(scope: dict, send: Any) -> Any:
+    """Log the JSON-RPC/text reason when an MCP HTTP request returns 400.
+
+    Inspects only the server's own 400 response body plus non-sensitive request
+    metadata (method, path, MCP-Protocol-Version, truncated User-Agent).
+    """
+    status_code = 0
+    buf = bytearray()
+    logged = False
+
+    async def _send(message: dict) -> None:
+        nonlocal status_code, logged
+        msg_type = message.get("type")
+        if msg_type == "http.response.start":
+            status_code = int(message.get("status") or 0)
+        elif msg_type == "http.response.body" and status_code == 400 and not logged:
+            chunk = message.get("body") or b""
+            if chunk and len(buf) < 1024:
+                buf.extend(chunk[: 1024 - len(buf)])
+            if not message.get("more_body", False) or len(buf) >= 1024:
+                logged = True
+                raw_text = bytes(buf).decode("utf-8", "replace").strip()
+                err_code: Any = None
+                err_msg = raw_text
+                try:
+                    parsed = json.loads(raw_text)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+                        err_code = parsed["error"].get("code")
+                        err_msg = str(parsed["error"].get("message") or raw_text)
+                except ValueError:
+                    pass
+                hdrs = {k.lower(): v for k, v in (scope.get("headers") or [])}
+                proto = hdrs.get(b"mcp-protocol-version", b"").decode("latin-1", "replace")[:32]
+                ua = hdrs.get(b"user-agent", b"").decode("latin-1", "replace").replace("\n", " ")[:80]
+                clean_msg = " ".join(err_msg.split("input_value=", 1)[0].split())[:180]
+                import logging
+                logging.getLogger("vecgrep.mcp.calls").info(
+                    "mcp_400 method=%s path=%s proto=%s ua=%r code=%s msg=%r",
+                    scope.get("method", ""),
+                    scope.get("path", ""),
+                    proto or "-",
+                    ua or "-",
+                    err_code,
+                    clean_msg,
+                )
+        await send(message)
+
+    return _send
 
 
 class _McpOAuthBoundary:

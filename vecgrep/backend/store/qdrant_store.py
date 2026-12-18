@@ -349,6 +349,111 @@ class QdrantStore:
             if offset is None:
                 return
 
+    def source_payloads(
+        self,
+        name: str,
+        source_id: str,
+        *,
+        exclude_fields: Sequence[str] = (),
+    ) -> list[dict]:
+        """Return point ids and payloads for one source without fetching vectors."""
+        if not self._has_collection(name):
+            return []
+        selector: bool | qm.PayloadSelectorExclude = (
+            qm.PayloadSelectorExclude(exclude=list(exclude_fields))
+            if exclude_fields
+            else True
+        )
+        records: list[dict] = []
+        offset = None
+        query_filter = qm.Filter(
+            must=[
+                qm.FieldCondition(
+                    key="source_id", match=qm.MatchValue(value=source_id)
+                )
+            ]
+        )
+        while True:
+            points, offset = self.client.scroll(
+                collection_name=name,
+                scroll_filter=query_filter,
+                offset=offset,
+                limit=1000,
+                with_payload=selector,
+                with_vectors=False,
+            )
+            for point in points:
+                records.append(
+                    {
+                        "id": str(point.id),
+                        "payload": dict(point.payload or {}),
+                    }
+                )
+            if offset is None:
+                return records
+
+    def get_records(self, name: str, point_ids: Sequence[str]) -> list[dict]:
+        """Fetch full point records (id, vector, payload) for specific point ids."""
+        if not point_ids or not self._has_collection(name):
+            return []
+        records: list[dict] = []
+        id_list = [str(pid) for pid in point_ids]
+        for start in range(0, len(id_list), 256):
+            points = self.client.retrieve(
+                collection_name=name,
+                ids=id_list[start : start + 256],
+                with_payload=True,
+                with_vectors=True,
+            )
+            for point in points:
+                vector = point.vector
+                if isinstance(vector, dict):
+                    raise RuntimeError("named-vector collections are unsupported")  # noqa: TRY004 -- Unsupported backend snapshot shape retains the RuntimeError contract.
+                records.append(
+                    {
+                        "id": str(point.id),
+                        "vector": list(vector or []),
+                        "payload": dict(point.payload or {}),
+                    }
+                )
+        return records
+
+    def patch_payload(
+        self,
+        collection: str,
+        point_ids: Sequence[str],
+        *,
+        has_doc_timestamp: bool = False,
+        doc_timestamp: object = None,
+        metadata: dict | None = None,
+    ) -> None:
+        """Update selected payload fields in place without rewriting vectors."""
+        if not point_ids or not self._has_collection(collection):
+            return
+        if not has_doc_timestamp and not metadata:
+            return
+        id_list = [str(pid) for pid in point_ids]
+        batch_size = 1000
+        for start in range(0, len(id_list), batch_size):
+            end = start + batch_size
+            batch = id_list[start:end]
+            is_last_batch = end >= len(id_list)
+            if metadata:
+                self.client.set_payload(
+                    collection_name=collection,
+                    payload=dict(metadata),
+                    points=batch,
+                    key="metadata",
+                    wait=(is_last_batch and not has_doc_timestamp),
+                )
+            if has_doc_timestamp:
+                self.client.set_payload(
+                    collection_name=collection,
+                    payload={"doc_timestamp": doc_timestamp},
+                    points=batch,
+                    wait=is_last_batch,
+                )
+
     def source_records(self, name: str, source_id: str) -> list[dict]:
         """Materialize one source's points for mutation rollback.
 

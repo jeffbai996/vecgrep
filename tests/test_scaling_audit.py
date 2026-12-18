@@ -217,6 +217,129 @@ def test_incremental_tail_append_embeds_only_new_chunks_and_strips_bm25_source_t
     assert hits
 
 
+def test_incremental_tail_append_skips_full_source_records_scroll(
+    svc, make_doc, monkeypatch
+):
+    lines = [
+        f"Paragraph {i} tracks incremental scroll avoidance for marker-{i}. "
+        f"Detail {i} keeps chunk counts comfortably above two."
+        for i in range(40)
+    ]
+    doc = make_doc("append_only.md", "\n\n".join(lines))
+    svc.index(str(doc), "notes")
+    initial_chunks = svc.store.count(_collection_for("notes"))
+    assert initial_chunks >= 5
+
+    monkeypatch.setattr(
+        svc.store,
+        "source_records",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("incremental append must not scroll full vectors via source_records")
+        ),
+    )
+    fetched_ids: list[str] = []
+    real_get = svc.store.get_records
+
+    def spy_get(name, point_ids):
+        fetched_ids.extend(point_ids)
+        return real_get(name, point_ids)
+
+    monkeypatch.setattr(svc.store, "get_records", spy_get)
+
+    lines.append(
+        "Paragraph 999 introduces delta-only tail marker zephyr-tail-42. "
+        "It should fetch only the carrier and touched tail chunks."
+    )
+    updated_text = "\n\n".join(lines)
+    doc.write_text(updated_text)
+    svc.index(str(doc), "notes")
+
+    assert 0 < len(fetched_ids) < initial_chunks
+    carriers = [
+        p["source_text"]
+        for _, p in svc.store.iter_payloads(_collection_for("notes"))
+        if p.get("source_text")
+    ]
+    assert carriers == [updated_text]
+    assert svc.search("zephyr-tail-42", "notes")
+
+
+def test_incremental_frontmatter_metadata_drift_patches_without_rewriting_fts(
+    persistent_svc, make_doc, tmp_path, monkeypatch
+):
+    sqlite_bm25 = BM25SqliteStore(tmp_path / "bm25_sqlite")
+    monkeypatch.setattr(persistent_svc, "bm25", sqlite_bm25)
+    try:
+        body = [
+            f"Paragraph {i} tracks daily chat entry marker-{i}. "
+            f"Second sentence of entry {i} stabilizes chunk boundaries."
+            for i in range(40)
+        ]
+        doc = make_doc(
+            "2026-12-17.md",
+            "---\nchannel: ops\ndate: 2026-12-17\nmessages: 40\nupdated_at: 2026-12-17T01:00:00Z\n---\n\n"
+            + "\n\n".join(body),
+        )
+        persistent_svc.index(str(doc), "chats")
+        initial_chunks = persistent_svc.store.count(_collection_for("chats"))
+        assert initial_chunks >= 5
+
+        monkeypatch.setattr(
+            persistent_svc.store,
+            "source_records",
+            lambda *_a, **_k: (_ for _ in ()).throw(
+                AssertionError("metadata-drift append must not call source_records")
+            ),
+        )
+        upserted_qdrant: list[str] = []
+        real_q_upsert = persistent_svc.store.upsert
+
+        def spy_q_upsert(col, ids, vecs, pls):
+            upserted_qdrant.extend(ids)
+            return real_q_upsert(col, ids, vecs, pls)
+
+        upserted_bm25: list[str] = []
+        real_b_upsert = sqlite_bm25.upsert
+
+        def spy_b_upsert(corpus, ids, texts, pls):
+            upserted_bm25.extend(ids)
+            return real_b_upsert(corpus, ids, texts, pls)
+
+        monkeypatch.setattr(persistent_svc.store, "upsert", spy_q_upsert)
+        monkeypatch.setattr(sqlite_bm25, "upsert", spy_b_upsert)
+
+        body.append(
+            "Paragraph 999 brand-new message cobalt-frontmatter-77. "
+            "Second sentence of the appended message."
+        )
+        doc.write_text(
+            "---\nchannel: ops\ndate: 2026-12-17\nmessages: 41\nupdated_at: 2026-12-17T01:05:00Z\n---\n\n"
+            + "\n\n".join(body)
+        )
+        persistent_svc.index(str(doc), "chats")
+
+        assert 0 < len(upserted_qdrant) < initial_chunks // 2
+        assert 0 < len(upserted_bm25) < initial_chunks // 2
+
+        q_payloads = [p for _, p in persistent_svc.store.iter_payloads(_collection_for("chats"))]
+        assert len(q_payloads) > initial_chunks
+        assert all(p["metadata"]["messages"] == "41" for p in q_payloads)
+        assert all(p["metadata"]["updated_at"] == "2026-12-17T01:05:00Z" for p in q_payloads)
+        assert all(p["metadata"]["channel"] == "ops" for p in q_payloads)
+
+        b_payloads = list(sqlite_bm25.iter_payloads("chats"))
+        assert len(b_payloads) == len(q_payloads)
+        assert all(p["metadata"]["messages"] == "41" for p in b_payloads)
+        assert all(p["metadata"]["updated_at"] == "2026-12-17T01:05:00Z" for p in b_payloads)
+        conn = sqlite_bm25._conn("chats")
+        conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('integrity-check')")
+        assert persistent_svc.search("cobalt-frontmatter-77", "chats", filters=["meta.messages=41"])
+        assert persistent_svc.search("marker-0", "chats", filters=["meta.messages=41"])
+        assert sqlite_bm25.search("chats", "marker", top_k=5)
+    finally:
+        sqlite_bm25.close_all()
+
+
 def test_bm25_sqlite_two_stage_and_deferred_payload_and_count_cache(tmp_path):
     store = BM25SqliteStore(tmp_path / "bm25")
     try:

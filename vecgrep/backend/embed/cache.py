@@ -55,6 +55,11 @@ EMBED_CACHE_SIZE_KB = max(
     2000,
     int(os.environ.get("VECGREP_EMBED_CACHE_SIZE_KB", "8192")),
 )
+EMBED_CACHE_JOURNAL_SIZE_LIMIT_BYTES = max(
+    0,
+    int(os.environ.get("VECGREP_EMBED_CACHE_JOURNAL_SIZE_LIMIT_MB", "32")) * 1024 * 1024,
+)
+_SWEEP_COMMIT_EVERY = 5000
 
 
 _SCHEMA = """
@@ -164,12 +169,16 @@ class EmbedCache:
             # locked" and killed a long recovery run mid-flight. WAL lets readers
             # continue while one process writes; busy_timeout makes the writers
             # themselves queue instead of raising.
+            self._conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA busy_timeout=10000")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA temp_store=MEMORY")
             self._conn.execute(f"PRAGMA cache_size=-{EMBED_CACHE_SIZE_KB}")
             self._conn.execute(f"PRAGMA mmap_size={EMBED_CACHE_MMAP_SIZE_BYTES}")
+            self._conn.execute(
+                f"PRAGMA journal_size_limit={EMBED_CACHE_JOURNAL_SIZE_LIMIT_BYTES}"
+            )
             self._conn.executescript(_SCHEMA)
             self._migrate_last_used()
             self._conn.execute(_LRU_INDEX)
@@ -653,9 +662,11 @@ class EmbedCache:
                     "the limit after checking them."
                 )
             if not dry_run:
+                removed = 0
                 for ident, victims in victims_by_ident.items():
                     if not victims:
                         continue
+                    since_commit = 0
                     for i in range(0, len(victims), 500):
                         part = victims[i:i + 500]
                         self._conn.execute(
@@ -663,7 +674,15 @@ class EmbedCache:
                             f"({','.join('?' * len(part))})",
                             [ident, *part],
                         )
-                    self._conn.commit()
+                        since_commit += len(part)
+                        removed += len(part)
+                        if since_commit >= _SWEEP_COMMIT_EVERY:
+                            self._conn.commit()
+                            since_commit = 0
+                    if since_commit:
+                        self._conn.commit()
+                if removed:
+                    self._approx_rows = None
                 self._clear_hot_locked()
         return {k: v for k, v in out.items() if v or dry_run}
 

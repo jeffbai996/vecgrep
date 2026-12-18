@@ -929,6 +929,70 @@ class BM25SqliteStore:
                 conn.commit()
             self._counts.pop(corpus, None)
 
+    def patch_payload(
+        self,
+        corpus: str,
+        cids: list[str],
+        *,
+        has_doc_timestamp: bool = False,
+        doc_timestamp: Any = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> int:
+        """Update doc-level payload fields in place without touching chunks_fts."""
+        if not cids or (not has_doc_timestamp and not metadata):
+            return 0
+        meta_items = sorted(metadata.items()) if metadata else []
+        for key, _val in meta_items:
+            if not _SAFE_META_KEY_RE.fullmatch(key) or key in ("status", "expires_at"):
+                raise ValueError(f"unsupported metadata patch key: {key!r}")
+
+        payload_args: list[str] = []
+        payload_vals: list[Any] = []
+        if has_doc_timestamp:
+            payload_args.append("'$.doc_timestamp', ?")
+            payload_vals.append(doc_timestamp)
+        for key, val in meta_items:
+            payload_args.append(f"'$.metadata.{key}', ?")
+            payload_vals.append(val)
+        payload_set_sql = f"json_set(payload, {', '.join(payload_args)})"
+
+        meta_clauses: list[str] = []
+        meta_vals: list[Any] = []
+        if has_doc_timestamp:
+            meta_clauses.append("doc_timestamp = ?")
+            meta_vals.append(_coerce_doc_timestamp(doc_timestamp))
+        if meta_items:
+            m_args = ", ".join(f"'$.{key}', ?" for key, _ in meta_items)
+            meta_clauses.append(f"meta_json = json_set(meta_json, {m_args})")
+            meta_vals.extend(val for _, val in meta_items)
+        meta_set_sql = ", ".join(meta_clauses)
+
+        unique_ids = list(dict.fromkeys(cids))
+        updated = 0
+        batch_size = 400
+        with self._corpus_lock(corpus):
+            conn = self._conn(corpus)
+            for start in range(0, len(unique_ids), batch_size):
+                batch = unique_ids[start : start + batch_size]
+                placeholders = ",".join("?" for _ in batch)
+                cur = conn.execute(
+                    f"UPDATE chunks SET payload = {payload_set_sql} "
+                    f"WHERE cid IN ({placeholders})",
+                    [*payload_vals, *batch],
+                )
+                if cur.rowcount and cur.rowcount > 0:
+                    updated += cur.rowcount
+                conn.execute(
+                    f"UPDATE chunks_meta SET {meta_set_sql} "
+                    f"WHERE pos IN (SELECT pos FROM chunks WHERE cid IN ({placeholders}))",
+                    [*meta_vals, *batch],
+                )
+            if updated and corpus not in self._bulk:
+                conn.commit()
+            if updated:
+                self._counts.pop(corpus, None)
+        return updated
+
     def delete_ids(self, corpus: str, cids: list[str]) -> None:
         if not cids:
             return

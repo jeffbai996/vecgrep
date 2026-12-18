@@ -299,5 +299,46 @@ def test_f_api_04_openai_backend_configures_bounded_timeout(monkeypatch: pytest.
     assert captured.get("max_retries") is not None and captured["max_retries"] >= 0
 
 
+def test_mcp_400_logger_records_reason_without_secrets_or_input_value(caplog):
+    import asyncio
+    import logging
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp",
+        "headers": [
+            (b"authorization", b"Bearer top-secret-token"),
+            (b"mcp-protocol-version", b"2026-01-01"),
+            (b"user-agent", b"test-client/1.0"),
+        ],
+    }
+    sent: list[dict] = []
+
+    async def fake_send(msg: dict) -> None:
+        sent.append(msg)
+
+    wrapped = mcp_server._log_mcp_400_send(scope, fake_send)
+    body = json.dumps({
+        "jsonrpc": "2.0",
+        "id": "server-error",
+        "error": {
+            "code": -32602,
+            "message": "Validation error: bad field [type=missing, input_value={'secret': 'nope'}]",
+        },
+    }).encode("utf-8")
+
+    async def run() -> None:
+        await wrapped({"type": "http.response.start", "status": 400})
+        await wrapped({"type": "http.response.body", "body": body, "more_body": False})
+
+    with caplog.at_level(logging.INFO, logger="vecgrep.mcp.calls"):
+        asyncio.run(run())
+
+    assert len(sent) == 2
+    assert any("mcp_400" in rec.message and "-32602" in rec.message and "2026-01-01" in rec.message for rec in caplog.records)
+    assert all("top-secret-token" not in rec.message and "nope" not in rec.message for rec in caplog.records)
+
+
 
 
