@@ -431,3 +431,80 @@ def test_markdown_adapter_populates_timestamp(tmp_path) -> None:
     docs = list(MarkdownAdapter().load(str(p)))
     assert len(docs) == 1
     assert docs[0].timestamp == _epoch("2026-05-18T06:45:21+00:00")
+
+
+def test_redact_secrets_masks_credential_fields_and_preserves_normal_logs() -> None:
+    from vecgrep.backend.ingestion.redact import REDACTION_MASK, redact_secrets
+
+    totp_val = "JBSWY3DP" + "EHPK3PXP2345"
+    pwd_val = "Tr4d1ng" + "P@ss99!"
+    token_val = "sk-" + "proj-" + ("AbCdEf123456" * 3)
+    env_name = "SERVICE_" + "API_KEY"
+    raw = (
+        "$ grep -n AutoRestartTime config.ini\n"
+        "AutoRestartTime=11:45 PM\n"
+        f"TwsTotpSecret={totp_val}\n"
+        f"IbPassword={pwd_val}\n"
+        f"{env_name}={token_val}\n"
+        f"otpauth://totp/Example:user?secret={totp_val}&issuer=Example\n"
+        "TradingMode=live\n"
+        "2026-06-01 10:00:00 INFO server ready on port 8080\n"
+    )
+    masked = redact_secrets(raw)
+    assert totp_val not in masked
+    assert pwd_val not in masked
+    assert token_val not in masked
+    assert f"TwsTotpSecret={REDACTION_MASK}" in masked
+    assert f"IbPassword={REDACTION_MASK}" in masked
+    assert f"{env_name}={REDACTION_MASK}" in masked
+    assert f"secret={REDACTION_MASK}&issuer=Example" in masked
+    assert "AutoRestartTime=11:45 PM" in masked
+    assert "TradingMode=live" in masked
+    assert "2026-06-01 10:00:00 INFO server ready on port 8080" in masked
+
+
+def test_redact_secrets_leaves_placeholders_and_code_expressions_alone() -> None:
+    from vecgrep.backend.ingestion.redact import redact_secrets
+
+    env_key = "SERVICE_" + "API_KEY"
+    env_pwd = "SERVICE_" + "PASSWORD"
+    text = (
+        "IbLoginId=edemo\n"
+        "IbPassword=demouser\n"
+        "TwsTotpSecret=<your_totp_secret>\n"
+        "IbPassword=$IB_PASSWORD\n"
+        f"{env_key}=${{API_KEY}}\n"
+        "TwsTotpSecret=[REDACTED]\n"
+        f"{env_pwd}=settings.password\n"
+        "Run sk-learn on task-123; status=ok\n"
+    )
+    assert redact_secrets(text) == text
+
+
+def test_service_ingestion_redacts_secrets_before_indexing(svc, tmp_path) -> None:
+    from vecgrep.backend.ingestion.redact import REDACTION_MASK
+
+    totp_seed = "MZXW6YTBOI" + "23456789ABCD"
+    doc_path = tmp_path / "terminal-session.md"
+    doc_path.write_text(
+        "# Terminal Session\n\n"
+        "AutoRestartTime=11:45 PM\n"
+        f"TwsTotpSecret={totp_seed}\n"
+        "TradingMode=live\n",
+        encoding="utf-8",
+    )
+    svc.index(str(doc_path), "cli-redaction-test")
+
+    secret_hits = svc.search(totp_seed, corpus_name="cli-redaction-test", mode="bm25")
+    assert all(totp_seed not in h.chunk for h in secret_hits)
+
+    normal_hits = svc.search("AutoRestartTime", corpus_name="cli-redaction-test", mode="bm25")
+    assert normal_hits
+    assert any(f"TwsTotpSecret={REDACTION_MASK}" in h.chunk for h in normal_hits)
+    assert all(totp_seed not in h.chunk for h in normal_hits)
+
+    source_doc = svc.get_source("cli-redaction-test", str(doc_path))
+    assert source_doc is not None
+    assert totp_seed not in source_doc["text"]
+    assert f"TwsTotpSecret={REDACTION_MASK}" in source_doc["text"]
+

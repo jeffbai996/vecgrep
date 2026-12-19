@@ -61,6 +61,7 @@ from .ingestion.chunkers import (
 )
 from .ingestion import contextualize
 from .ingestion.enrich import chunk_enrichment
+from .ingestion.redact import redact_document
 from .mutation import CorpusLocks
 from .mutation_journal import MutationJournal
 from .source_labels import apply_labels, load_source_labels_cached, source_labels_path
@@ -5476,8 +5477,8 @@ def _expand(
                 docs.extend(sub_adapter_cls().load(str(sub)))
             except Exception:  # noqa: BLE001, S112 -- Provider failures are propagated or reported here without stranding concurrent corpus work.
                 continue
-        return docs
-    return list(adapter.load(source))
+        return [redact_document(doc) for doc in docs]
+    return [redact_document(doc) for doc in adapter.load(source)]
 
 
 # Cosine-to-percentage calibration.
