@@ -50,6 +50,18 @@ def _matches_resource_or_ro(requested: str | None, configured: str | None) -> bo
     return req == cfg or req == f"{cfg}/ro"
 
 
+def _matches_token_resource(token_resource: str | None, expected_resource: str) -> bool:
+    """Compare RFC 8707 token audience against the configured resource URL."""
+    from pydantic import AnyHttpUrl, ValidationError
+
+    try:
+        normalized_token = str(AnyHttpUrl(token_resource or ""))
+        normalized_expected = str(AnyHttpUrl(expected_resource))
+    except ValidationError:
+        return False
+    return normalized_token.removesuffix("/") == normalized_expected.removesuffix("/")
+
+
 class VecgrepOAuthProvider(OAuthAuthorizationServerProvider):
     """Embedded auth server behind the HTTP owner-approval middleware.
 
@@ -206,7 +218,12 @@ class VecgrepOAuthProvider(OAuthAuthorizationServerProvider):
 
     # ----- access token (also the verify path the bearer middleware uses) -----
     async def load_access_token(self, token: str) -> AccessToken | None:
-        return self.store.load_access_token(token)
+        at = self.store.load_access_token(token)
+        if at is None:
+            return None
+        if self.resource and not _matches_token_resource(at.resource, self.resource):
+            return None
+        return at
 
     # ----- revocation -----
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:

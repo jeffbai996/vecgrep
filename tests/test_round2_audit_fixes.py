@@ -203,11 +203,11 @@ def test_mcp_read_only_tools_use_concurrent_read_gate_while_writes_stay_serializ
     import asyncio
     import time
 
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
 
     from vecgrep.mcp import server as mcp_server
 
-    fmcp = FastMCP("test-gates")
+    fmcp = MCPServer("test-gates")
     mcp_server._offload_sync_tools(fmcp)
     read_live = {"now": 0, "peak": 0}
     write_live = {"now": 0, "peak": 0}
@@ -229,8 +229,8 @@ def test_mcp_read_only_tools_use_concurrent_read_gate_while_writes_stay_serializ
         return "ok"
 
     async def drive() -> None:
-        await asyncio.gather(*(fmcp._tool_manager.call_tool("search", {}) for _ in range(4)))
-        await asyncio.gather(*(fmcp._tool_manager.call_tool("write", {}) for _ in range(3)))
+        await asyncio.gather(*(fmcp.call_tool("search", {}) for _ in range(4)))
+        await asyncio.gather(*(fmcp.call_tool("write", {}) for _ in range(3)))
 
     asyncio.run(drive())
     assert read_live["peak"] >= 2, "read-only MCP tools should share the wider read gate"

@@ -177,13 +177,13 @@ def test_stdio_exposes_propose_tools_like_http() -> None:
     import pytest
 
     pytest.importorskip("mcp")
-    from mcp.types import ListToolsRequest
 
     from vecgrep.mcp.server import build_mcp_server
 
     server = build_mcp_server()
-    handler = server.request_handlers[ListToolsRequest]
-    result = asyncio.run(handler(ListToolsRequest(method="tools/list")))
-    tools = {t.name for t in result.root.tools}
+    entry = server.get_request_handler("tools/list")
+    assert entry is not None
+    result = asyncio.run(entry.handler(None, None))
+    tools = {t.name for t in result.tools}
     assert {"propose_write", "propose_edit", "propose_delete"} <= tools
     assert {"browse", "get_source", "list_aliases"} <= tools

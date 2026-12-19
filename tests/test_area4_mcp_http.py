@@ -340,5 +340,82 @@ def test_mcp_400_logger_records_reason_without_secrets_or_input_value(caplog):
     assert all("top-secret-token" not in rec.message and "nope" not in rec.message for rec in caplog.records)
 
 
+def test_mcp_http_accepts_2026_07_28_initialize_and_probe_without_400(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    _setup_service(tmp_path, monkeypatch)
+    app = create_app()
+    base_headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "User-Agent": "probe-client/1.0",
+    }
+    modern_headers = {
+        **base_headers,
+        "MCP-Protocol-Version": "2026-07-28",
+    }
+    modern_meta = {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+
+    with caplog.at_level(logging.INFO, logger="vecgrep.mcp.calls"), TestClient(
+        app, base_url="http://127.0.0.1"
+    ) as client:
+        # Handshake-era initialize still succeeds cleanly.
+        init_resp = client.post(
+            "/mcp",
+            headers=base_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "probe-client", "version": "1.0"},
+                },
+            },
+        )
+        assert init_resp.status_code == 200, init_resp.text
+        assert "serverInfo" in init_resp.json()["result"]
+
+        # Modern 2026-07-28 stateless discover and tools/list probes succeed.
+        discover_resp = client.post(
+            "/mcp",
+            headers={**modern_headers, "MCP-Method": "server/discover"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "server/discover",
+                "params": {"_meta": modern_meta},
+            },
+        )
+        assert discover_resp.status_code == 200, discover_resp.text
+        discover_result = discover_resp.json()["result"]
+        assert discover_result["resultType"] == "complete"
+        assert "capabilities" in discover_result
+        assert discover_result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "vecgrep"
+
+        probe_resp = client.post(
+            "/mcp",
+            headers={**modern_headers, "MCP-Method": "tools/list"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/list",
+                "params": {"_meta": modern_meta},
+            },
+        )
+        assert probe_resp.status_code == 200, probe_resp.text
+        probe_body = probe_resp.json()
+        assert any(t["name"] == "search" for t in probe_body["result"]["tools"])
+
+    assert not any("mcp_400" in rec.message for rec in caplog.records)
+
+
+
 
 

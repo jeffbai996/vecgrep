@@ -43,8 +43,8 @@ dependencies = [
 [project.optional-dependencies]
 openai = ["openai>=2.37.0"]
 rerank = ["sentence-transformers>=2.7"]
-# This transport uses the v1 FastMCP/OAuth API; v2 requires a separate migration.
-mcp = ["mcp>=1.30.0,<2"]
+# Uses the v2 MCPServer/OAuth API (supports MCP 2026-07-28 protocol).
+mcp = ["mcp>=2.1.1,<3"]
 watch = ["watchfiles>=1.2.0"]
 # Parser-backed TypeScript symbols for the code_symbol chunker; Python needs nothing.
 code = ["tree-sitter>=0.25", "tree-sitter-typescript>=0.23"]

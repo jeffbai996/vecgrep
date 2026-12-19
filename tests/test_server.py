@@ -11,7 +11,7 @@ import threading
 import time
 
 import pytest
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from vecgrep.mcp import call_log, server
 from vecgrep.mcp import server as S
@@ -58,8 +58,8 @@ def test_registration_replay_hands_receive_back_to_the_client_after_the_body():
 
 # ── test_mcp_call_log ──
 
-def _server() -> FastMCP:
-    server = FastMCP("call-log-test")
+def _server() -> MCPServer:
+    server = MCPServer("call-log-test")
 
     @server.tool(name="echo")
     def echo(text: str) -> str:
@@ -90,9 +90,10 @@ def test_failed_call_is_logged_as_raised(caplog) -> None:
     call_log.install(server)
     with (
         caplog.at_level(logging.INFO, logger=call_log.LOGGER_NAME),
-        pytest.raises(Exception, match="broken"),
+        pytest.raises(Exception) as exc_info,
     ):
         asyncio.run(server.call_tool("boom", {}))
+    assert "broken" in str(exc_info.value) or "broken" in str(exc_info.value.__cause__)
     assert _lines(caplog)[0].startswith("tool=boom outcome=raised ms=")
 
 
@@ -182,16 +183,10 @@ mcp = pytest.importorskip("mcp")
 
 def test_build_mcp_server_registers_tools() -> None:
     server = build_mcp_server()
-    # The Server class stores the registered list_tools handler under
-    # request_handlers keyed by the typed request class. Resolving the
-    # tools means actually invoking that handler.
-    from mcp.types import ListToolsRequest
-
-    handler = server.request_handlers[ListToolsRequest]
-    # Build a minimal request shaped like what the runtime would pass.
-    req = ListToolsRequest(method="tools/list")
-    result = asyncio.run(handler(req))
-    tools = {t.name for t in result.root.tools}
+    entry = server.get_request_handler("tools/list")
+    assert entry is not None
+    result = asyncio.run(entry.handler(None, None))
+    tools = {t.name for t in result.tools}
     assert tools == {
         "search", "timeline", "incident", "browse", "get_chunk", "get_source",
         "list_aliases", "list_corpora", "get_corpus",
@@ -209,20 +204,20 @@ def test_build_mcp_server_registers_tools() -> None:
         # retire: stale docs leave search, same corpus as direct write
         "retire", "unretire",
     }
-    search = next(t for t in result.root.tools if t.name == "search")
-    assert search.inputSchema["properties"]["corpora"]["minItems"] == 1
+    search = next(t for t in result.tools if t.name == "search")
+    assert search.input_schema["properties"]["corpora"]["minItems"] == 1
     assert "list_corpora" in search.description
-    for tool in result.root.tools:
+    for tool in result.tools:
         if tool.name in {"search", "timeline", "incident", "browse", "get_chunk", "get_source",
                          "list_aliases", "list_corpora", "get_corpus", "related", "compare", "stats",
                          "summarize_corpus", "batch_read"}:
-            assert tool.annotations.readOnlyHint is True
-            assert tool.annotations.destructiveHint is False
-            assert tool.annotations.idempotentHint is True
-            assert tool.annotations.openWorldHint is False
+            assert tool.annotations.read_only_hint is True
+            assert tool.annotations.destructive_hint is False
+            assert tool.annotations.idempotent_hint is True
+            assert tool.annotations.open_world_hint is False
         else:
-            assert tool.annotations.readOnlyHint is False
-            assert tool.annotations.openWorldHint is True
+            assert tool.annotations.read_only_hint is False
+            assert tool.annotations.open_world_hint is True
 
 
 def test_build_http_app_returns_asgi_app() -> None:
@@ -396,16 +391,14 @@ def test_budget_still_does_not_fire_blind_on_cross_corpus():
 def test_http_search_tool_defaults_preserve_auto_gates(monkeypatch) -> None:
     import inspect
 
-    from mcp.server.fastmcp import FastMCP
-
-    created: list[FastMCP] = []
-    orig_init = FastMCP.__init__
+    created: list[MCPServer] = []
+    orig_init = MCPServer.__init__
 
     def capture(self, *args, **kwargs):
         orig_init(self, *args, **kwargs)
         created.append(self)
 
-    monkeypatch.setattr(FastMCP, "__init__", capture)
+    monkeypatch.setattr(MCPServer, "__init__", capture)
     S.build_http_app()
     assert created
     tool = created[-1]._tool_manager.get_tool("search")
@@ -417,8 +410,8 @@ def test_http_search_tool_defaults_preserve_auto_gates(monkeypatch) -> None:
 
 # ── test_mcp_tools_offloaded ──
 
-def _patched() -> FastMCP:
-    fmcp = FastMCP("test")
+def _patched() -> MCPServer:
+    fmcp = MCPServer("test")
     mcp_server._offload_sync_tools(fmcp)
     return fmcp
 
@@ -481,7 +474,7 @@ def test_a_slow_tool_does_not_block_the_event_loop():
                 ticks += 1
 
         beat = asyncio.ensure_future(heartbeat())
-        await fmcp._tool_manager.call_tool("stall", {"ms": 400})
+        await fmcp.call_tool("stall", {"ms": 400})
         beat.cancel()
         return ticks
 
@@ -584,14 +577,14 @@ def test_a_raising_tool_hands_the_gate_back(monkeypatch):
 
 
 def test_the_real_server_offloads_every_registered_tool(monkeypatch) -> None:
-    created: list[FastMCP] = []
-    orig_init = FastMCP.__init__
+    created: list[MCPServer] = []
+    orig_init = MCPServer.__init__
 
     def capture(self, *args, **kwargs):
         orig_init(self, *args, **kwargs)
         created.append(self)
 
-    monkeypatch.setattr(FastMCP, "__init__", capture)
+    monkeypatch.setattr(MCPServer, "__init__", capture)
     mcp_server.build_http_app()
     assert created
     tools = created[-1]._tool_manager.list_tools()

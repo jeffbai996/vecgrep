@@ -202,12 +202,12 @@ def test_mcp_read_only_route_filters_tools_and_blocks_writes(
     }
     assert names.isdisjoint(forbidden)
     for t in tools:
-        assert list(t["annotations"].items()) == [
-            ("readOnlyHint", True),
-            ("destructiveHint", False),
-            ("idempotentHint", True),
-            ("openWorldHint", False),
-        ]
+        assert t["annotations"] == {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        }
 
     # batch_read executes multiple read-only tools in one round-trip
     batch_resp = client_with_token.post(

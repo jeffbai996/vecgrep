@@ -1939,12 +1939,18 @@ def build_mcp_server() -> Any:
     """
     _require_mcp()
     from mcp.server import Server
-    from mcp.types import TextContent, Tool
+    from mcp.types import (
+        CallToolRequestParams,
+        CallToolResult,
+        ListToolsResult,
+        PaginatedRequestParams,
+        TextContent,
+        Tool,
+    )
 
-    server = Server("vecgrep")
-
-    @server.list_tools()
-    async def list_tools() -> list[Tool]:
+    async def list_tools(
+        _ctx: Any = None, _params: PaginatedRequestParams | None = None
+    ) -> ListToolsResult:
         tools = [
             Tool(
                 name="search",
@@ -2491,11 +2497,13 @@ def build_mcp_server() -> Any:
         ]
         for tool in tools:
             tool.annotations = _tool_annotations(tool.name)
-        return tools
+        return ListToolsResult(tools=tools)
 
-    @server.call_tool()
-    async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
-        args = arguments or {}
+    async def call_tool(
+        _ctx: Any, params: CallToolRequestParams
+    ) -> CallToolResult:
+        name = params.name
+        args = params.arguments or {}
         try:
             if name == "search":
                 text = _run_search(args)
@@ -2600,9 +2608,9 @@ def build_mcp_server() -> Any:
                                    "code": "search_unavailable"})
             else:
                 text = json.dumps({"error": str(exc)})
-        return [TextContent(type="text", text=text)]
+        return CallToolResult(content=[TextContent(type="text", text=text)])
 
-    return server
+    return Server("vecgrep", on_list_tools=list_tools, on_call_tool=call_tool)
 
 
 # ---------------------------------------------------------------------------
@@ -3431,7 +3439,7 @@ class _McpBrowserCors:
             allow_origins=origins,
             allow_methods=["GET", "POST", "DELETE"],
             allow_headers=["Authorization", "Content-Type", "MCP-Protocol-Version",
-                           "Mcp-Session-Id", "Last-Event-ID"],
+                           "MCP-Method", "Mcp-Session-Id", "Last-Event-ID"],
             expose_headers=["WWW-Authenticate", "Mcp-Session-Id", "MCP-Protocol-Version"],
         )
 
@@ -3585,13 +3593,11 @@ def build_http_app(
     delegate can strip the '/mcp' prefix and delegate correctly.
     """
     _require_mcp()
-    from mcp.server.fastmcp import FastMCP
-    from mcp.server.fastmcp.server import (
-        StreamableHTTPASGIApp,
-    )
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.streamable_http_manager import StreamableHTTPASGIApp
 
     # OAuth: when an issuer URL is configured, run the embedded auth server.
-    # FastMCP, given `auth` + `auth_server_provider`, auto-mounts /authorize,
+    # MCPServer, given `auth` + `auth_server_provider`, auto-mounts /authorize,
     # /token, /.well-known and gates the MCP endpoint with bearer middleware.
     # Off (issuer None) → no auth here; /mcp is network-trusted (the parent app
     # reaches it over localhost/tailnet, or via the OAuth-less secret path).
@@ -3601,23 +3607,17 @@ def build_http_app(
         fmcp_kwargs["auth"] = AuthSettings(
             issuer_url=_oauth_issuer(oauth_issuer_url),
             resource_server_url=_oauth_resource(oauth_issuer_url),
-            validate_token_resource=True,
             required_scopes=["read"],
             client_registration_options=_oauth_client_reg(),
         )
         fmcp_kwargs["auth_server_provider"] = _shared_provider(oauth_issuer_url)
 
     fmcp_kwargs["icons"] = _server_icons()
-    fmcp = FastMCP("vecgrep", **fmcp_kwargs)
+    fmcp = MCPServer("vecgrep", **fmcp_kwargs)
     _offload_sync_tools(fmcp)
     from . import call_log
     call_log.install(fmcp)
-    fmcp.settings.json_response = True
-    fmcp.settings.stateless_http = True
-    # Register at '/' so the parent app's prefix-stripping (_BearerGatedASGI
-    # rewrites scope['path'] = '/') routes correctly.
-    fmcp.settings.streamable_http_path = "/"
-    fmcp.settings.transport_security = _mcp_transport_security(
+    transport_security = _mcp_transport_security(
         oauth_issuer_url,
         mcp_allowed_hosts,
         mcp_allowed_origins,
@@ -4126,7 +4126,11 @@ def build_http_app(
                 tool for tool in tools
                 if tool.name in _READ_ONLY_MCP_TOOLS
                 and tool.annotations is not None
-                and tool.annotations.readOnlyHint is True
+                and getattr(
+                    tool.annotations,
+                    "read_only_hint",
+                    getattr(tool.annotations, "readOnlyHint", None),
+                ) is True
             ]
         if _is_google_caller():
             return [
@@ -4136,35 +4140,45 @@ def build_http_app(
         return tools
 
     fmcp.list_tools = _filtered_list_tools
-    fmcp._mcp_server.list_tools()(_filtered_list_tools)
 
     if oauth_issuer_url:
         from . import oauth_tools
         oauth_tools.install(fmcp, oauth_issuer_url)
 
-    from mcp.types import CallToolRequest, CallToolResult, ServerResult, TextContent
+    from mcp.types import CallToolResult, TextContent
 
-    base_call_tool = fmcp._mcp_server.request_handlers[CallToolRequest]
+    base_call_tool = fmcp.call_tool
 
-    async def _guarded_call_tool(request):
-        if _MCP_READ_ONLY.get() and request.params.name not in _READ_ONLY_MCP_TOOLS:
-            return ServerResult(CallToolResult(
+    async def _guarded_call_tool(
+        name: str,
+        arguments: dict[str, Any],
+        context: Any = None,
+    ) -> Any:
+        if _MCP_READ_ONLY.get() and name not in _READ_ONLY_MCP_TOOLS:
+            return CallToolResult(
                 content=[TextContent(
                     type="text",
                     text=json.dumps({
                         "error": (
-                            f"Tool {request.params.name!r} is disabled on the "
+                            f"Tool {name!r} is disabled on the "
                             "read-only MCP endpoint (/mcp/ro)."
                         )
                     }),
                 )],
-                isError=True,
-            ))
-        return await base_call_tool(request)
+                is_error=True,
+            )
+        return await base_call_tool(name, arguments, context)
 
-    fmcp._mcp_server.request_handlers[CallToolRequest] = _guarded_call_tool
+    fmcp.call_tool = _guarded_call_tool
 
-    http_app = fmcp.streamable_http_app()
+    # Register at '/' so the parent app's prefix-stripping (_BearerGatedASGI
+    # rewrites scope['path'] = '/') routes correctly.
+    http_app = fmcp.streamable_http_app(
+        streamable_http_path="/",
+        json_response=True,
+        stateless_http=True,
+        transport_security=transport_security,
+    )
     browser_app: Any = http_app
     if oauth_issuer_url:
         # FastMCP carries a second copy of the OAuth routes under the mounted

@@ -75,14 +75,14 @@ def test_mcp_budget_reports_ignored_knob_and_scope(monkeypatch):
 def test_stdio_schema_exposes_policy():
     import asyncio
 
-    from mcp.types import ListToolsRequest
-
     from vecgrep.mcp.server import build_mcp_server
     server = build_mcp_server()
-    result = asyncio.run(server.request_handlers[ListToolsRequest](ListToolsRequest(method='tools/list')))
-    search = next(t for t in result.root.tools if t.name == 'search')
-    assert search.inputSchema['properties']['profile']['enum'] == ['lookup', 'explore', 'deep']
-    assert 'ignored' in search.inputSchema['properties']['top_k']['description']
+    entry = server.get_request_handler('tools/list')
+    assert entry is not None
+    result = asyncio.run(entry.handler(None, None))
+    search = next(t for t in result.tools if t.name == 'search')
+    assert search.input_schema['properties']['profile']['enum'] == ['lookup', 'explore', 'deep']
+    assert 'ignored' in search.input_schema['properties']['top_k']['description']
 
 
 def test_special_token_text_is_evidence_not_a_tokenizer_error():
@@ -172,33 +172,33 @@ def test_lookup_labels_weak_candidates_without_hiding_them(monkeypatch):
 def test_http_and_stdio_advertise_same_search_controls_and_operation_hints(monkeypatch):
     import asyncio
 
-    from mcp.server.fastmcp import FastMCP
-    from mcp.types import ListToolsRequest
+    from mcp.server.mcpserver import MCPServer
 
     from vecgrep.mcp.server import build_http_app, build_mcp_server
     captured = []
-    original = FastMCP.streamable_http_app
-    def capture(self):
+    original = MCPServer.streamable_http_app
+    def capture(self, *args, **kwargs):
         captured.append(self)
-        return original(self)
-    monkeypatch.setattr(FastMCP, 'streamable_http_app', capture)
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(MCPServer, 'streamable_http_app', capture)
     build_http_app()
-    result = asyncio.run(build_mcp_server().request_handlers[ListToolsRequest](
-        ListToolsRequest(method='tools/list')))
-    stdio = {tool.name: tool for tool in result.root.tools}
+    entry = build_mcp_server().get_request_handler('tools/list')
+    assert entry is not None
+    result = asyncio.run(entry.handler(None, None))
+    stdio = {tool.name: tool for tool in result.tools}
     http = {tool.name: tool for tool in asyncio.run(captured[0].list_tools())}
     assert set(stdio) == set(http)
     for name in stdio:
-        assert set(stdio[name].inputSchema['properties']) == set(http[name].inputSchema['properties']), name
+        assert set(stdio[name].input_schema['properties']) == set(http[name].input_schema['properties']), name
     for tools in (stdio, http):
         for name, tool in tools.items():
             assert tool.annotations is not None, name
-            assert tool.annotations.readOnlyHint == (name not in {
+            assert tool.annotations.read_only_hint == (name not in {
                 'write', 'edit', 'write_temp', 'renew_temp', 'retire', 'unretire',
                 'propose_write', 'propose_edit',
                     'propose_delete', 'propose_merge'})
-        assert tools['write'].annotations.idempotentHint is False
-        assert tools['propose_delete'].annotations.destructiveHint is False
+        assert tools['write'].annotations.idempotent_hint is False
+        assert tools['propose_delete'].annotations.destructive_hint is False
 
 
 def test_stub_trimming_finds_exact_fit_in_logarithmic_encode_calls(monkeypatch):
