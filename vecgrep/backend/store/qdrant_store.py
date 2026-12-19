@@ -140,13 +140,32 @@ class QdrantStore:
             self._meta_lock = lock
         return lock
 
-    def _has_collection(self, name: str) -> bool:
+    def _invalidate_collection(self, name: str) -> None:
+        with self._lock_for_meta():
+            if self._known_collections is not None:
+                self._known_collections.discard(name)
+            if getattr(self, "_indexed_collections", None) is not None:
+                self._indexed_collections.discard(name)
+
+    @staticmethod
+    def _is_missing_collection_error(exc: BaseException) -> bool:
+        if getattr(exc, "status_code", None) == 404:
+            return True
+        msg = str(exc).lower()
+        return "collection" in msg and (
+            "not found" in msg or "doesn't exist" in msg or "does not exist" in msg
+        )
+
+    def _has_collection(self, name: str, *, refresh: bool = False) -> bool:
         with self._lock_for_meta():
             known = getattr(self, "_known_collections", None)
-            if known is not None and name in known:
+            if not refresh and known is not None and name in known:
                 return True
             refreshed = {c.name for c in self.client.get_collections().collections}
             self._known_collections = refreshed
+            indexed = getattr(self, "_indexed_collections", None)
+            if indexed is not None and name not in refreshed:
+                indexed.discard(name)
             return name in refreshed
 
     def _ensure_payload_indexes(self, name: str) -> None:
@@ -222,7 +241,7 @@ class QdrantStore:
         not the lever for storage. Both are pinned at creation; measure any
         change on the eval harness before adopting it for a live corpus.
         """
-        if self._has_collection(name):
+        if self._has_collection(name, refresh=True):
             self._ensure_payload_indexes(name)
             return
         dt = {"float32": qm.Datatype.FLOAT32, "float16": qm.Datatype.FLOAT16}.get(datatype)
@@ -280,9 +299,7 @@ class QdrantStore:
         try:
             return self.client.count(collection_name=name, exact=True).count
         except Exception:  # noqa: BLE001 -- The storage adapter retains its existing missing-item and optional-index error contract.
-            with self._lock_for_meta():
-                if self._known_collections is not None:
-                    self._known_collections.discard(name)
+            self._invalidate_collection(name)
             return 0
 
     def source_counts(self, name: str) -> dict[str, int]:
@@ -299,13 +316,18 @@ class QdrantStore:
         offset = None
         selector = qm.PayloadSelectorInclude(include=["source_id"])
         while True:
-            points, offset = self.client.scroll(
-                collection_name=name,
-                offset=offset,
-                limit=1000,
-                with_payload=selector,
-                with_vectors=False,
-            )
+            try:
+                points, offset = self.client.scroll(
+                    collection_name=name,
+                    offset=offset,
+                    limit=1000,
+                    with_payload=selector,
+                    with_vectors=False,
+                )
+            except Exception as exc:
+                if self._is_missing_collection_error(exc):
+                    self._invalidate_collection(name)
+                raise
             for point in points:
                 source_id = (point.payload or {}).get("source_id")
                 if isinstance(source_id, str):
@@ -337,13 +359,18 @@ class QdrantStore:
         else:
             selector = True
         while True:
-            points, offset = self.client.scroll(
-                collection_name=name,
-                offset=offset,
-                limit=1000,
-                with_payload=selector,
-                with_vectors=False,
-            )
+            try:
+                points, offset = self.client.scroll(
+                    collection_name=name,
+                    offset=offset,
+                    limit=1000,
+                    with_payload=selector,
+                    with_vectors=False,
+                )
+            except Exception as exc:
+                if self._is_missing_collection_error(exc):
+                    self._invalidate_collection(name)
+                raise
             for point in points:
                 yield str(point.id), dict(point.payload or {})
             if offset is None:
@@ -374,14 +401,19 @@ class QdrantStore:
             ]
         )
         while True:
-            points, offset = self.client.scroll(
-                collection_name=name,
-                scroll_filter=query_filter,
-                offset=offset,
-                limit=1000,
-                with_payload=selector,
-                with_vectors=False,
-            )
+            try:
+                points, offset = self.client.scroll(
+                    collection_name=name,
+                    scroll_filter=query_filter,
+                    offset=offset,
+                    limit=1000,
+                    with_payload=selector,
+                    with_vectors=False,
+                )
+            except Exception as exc:
+                if self._is_missing_collection_error(exc):
+                    self._invalidate_collection(name)
+                raise
             for point in points:
                 records.append(
                     {
@@ -399,12 +431,17 @@ class QdrantStore:
         records: list[dict] = []
         id_list = [str(pid) for pid in point_ids]
         for start in range(0, len(id_list), 256):
-            points = self.client.retrieve(
-                collection_name=name,
-                ids=id_list[start : start + 256],
-                with_payload=True,
-                with_vectors=True,
-            )
+            try:
+                points = self.client.retrieve(
+                    collection_name=name,
+                    ids=id_list[start : start + 256],
+                    with_payload=True,
+                    with_vectors=True,
+                )
+            except Exception as exc:
+                if self._is_missing_collection_error(exc):
+                    self._invalidate_collection(name)
+                raise
             for point in points:
                 vector = point.vector
                 if isinstance(vector, dict):
@@ -438,21 +475,26 @@ class QdrantStore:
             end = start + batch_size
             batch = id_list[start:end]
             is_last_batch = end >= len(id_list)
-            if metadata:
-                self.client.set_payload(
-                    collection_name=collection,
-                    payload=dict(metadata),
-                    points=batch,
-                    key="metadata",
-                    wait=(is_last_batch and not has_doc_timestamp),
-                )
-            if has_doc_timestamp:
-                self.client.set_payload(
-                    collection_name=collection,
-                    payload={"doc_timestamp": doc_timestamp},
-                    points=batch,
-                    wait=is_last_batch,
-                )
+            try:
+                if metadata:
+                    self.client.set_payload(
+                        collection_name=collection,
+                        payload=dict(metadata),
+                        points=batch,
+                        key="metadata",
+                        wait=(is_last_batch and not has_doc_timestamp),
+                    )
+                if has_doc_timestamp:
+                    self.client.set_payload(
+                        collection_name=collection,
+                        payload={"doc_timestamp": doc_timestamp},
+                        points=batch,
+                        wait=is_last_batch,
+                    )
+            except Exception as exc:
+                if self._is_missing_collection_error(exc):
+                    self._invalidate_collection(collection)
+                raise
 
     def source_records(self, name: str, source_id: str) -> list[dict]:
         """Materialize one source's points for mutation rollback.
@@ -473,14 +515,19 @@ class QdrantStore:
             ]
         )
         while True:
-            points, offset = self.client.scroll(
-                collection_name=name,
-                scroll_filter=query_filter,
-                offset=offset,
-                limit=256,
-                with_payload=True,
-                with_vectors=True,
-            )
+            try:
+                points, offset = self.client.scroll(
+                    collection_name=name,
+                    scroll_filter=query_filter,
+                    offset=offset,
+                    limit=256,
+                    with_payload=True,
+                    with_vectors=True,
+                )
+            except Exception as exc:
+                if self._is_missing_collection_error(exc):
+                    self._invalidate_collection(name)
+                raise
             for point in points:
                 vector = point.vector
                 if isinstance(vector, dict):
@@ -533,11 +580,16 @@ class QdrantStore:
             # Wait only on the final batch so multi-batch upserts do not pay a
             # synchronous WAL flush per 64-point slice while still returning
             # only after all batches are durable.
-            self.client.upsert(
-                collection_name=collection,
-                points=points,
-                wait=(end >= len(vectors)),
-            )
+            try:
+                self.client.upsert(
+                    collection_name=collection,
+                    points=points,
+                    wait=(end >= len(vectors)),
+                )
+            except Exception as exc:
+                if self._is_missing_collection_error(exc):
+                    self._invalidate_collection(collection)
+                raise
             total += len(points)
         return total
 
@@ -570,6 +622,8 @@ class QdrantStore:
                                                with_payload=["source_text"], with_vectors=False)
                 legacy_text = {p.id: (p.payload or {}).get("source_text", "") for p in records}
         except Exception as exc:
+            if self._is_missing_collection_error(exc):
+                self._invalidate_collection(collection)
             raise SearchBackendError("Search storage is unavailable; retry the query.") from exc
         results = response.points
         hits: list[StoredHit] = []
@@ -608,7 +662,9 @@ class QdrantStore:
                 with_payload=False,
                 with_vectors=True,
             )
-        except Exception:  # noqa: BLE001 -- The storage adapter retains its existing missing-item and optional-index error contract.
+        except Exception as exc:  # noqa: BLE001 -- The storage adapter retains its existing missing-item and optional-index error contract.
+            if self._is_missing_collection_error(exc):
+                self._invalidate_collection(collection)
             return None
         if not points or points[0].vector is None:
             return None
@@ -629,7 +685,9 @@ class QdrantStore:
                 with_payload=True,
                 with_vectors=False,
             )
-        except Exception:  # noqa: BLE001 -- The storage adapter retains its existing missing-item and optional-index error contract.
+        except Exception as exc:  # noqa: BLE001 -- The storage adapter retains its existing missing-item and optional-index error contract.
+            if self._is_missing_collection_error(exc):
+                self._invalidate_collection(collection)
             return None
         if not points:
             return None
@@ -654,18 +712,25 @@ class QdrantStore:
                 with_payload=list(fields) if fields else True,
                 with_vectors=False,
             )
-        except Exception:  # noqa: BLE001 -- The storage adapter retains its existing missing-item and optional-index error contract.
+        except Exception as exc:  # noqa: BLE001 -- The storage adapter retains its existing missing-item and optional-index error contract.
+            if self._is_missing_collection_error(exc):
+                self._invalidate_collection(collection)
             return {}
         return {str(p.id): (p.payload or {}) for p in points}
 
     def set_payload(self, collection: str, point_id: str, patch: dict) -> None:
         """Merge keys into one point's payload. Vectors are untouched."""
-        self.client.set_payload(
-            collection_name=collection,
-            payload=patch,
-            points=[point_id],
-            wait=True,
-        )
+        try:
+            self.client.set_payload(
+                collection_name=collection,
+                payload=patch,
+                points=[point_id],
+                wait=True,
+            )
+        except Exception as exc:
+            if self._is_missing_collection_error(exc):
+                self._invalidate_collection(collection)
+            raise
 
     def clear_payload_keys(
         self, collection: str, point_id: str, keys: list[str]
@@ -673,12 +738,17 @@ class QdrantStore:
         """Remove payload keys from one point. Vectors are untouched."""
         if not keys:
             return
-        self.client.delete_payload(
-            collection_name=collection,
-            keys=list(keys),
-            points=[point_id],
-            wait=True,
-        )
+        try:
+            self.client.delete_payload(
+                collection_name=collection,
+                keys=list(keys),
+                points=[point_id],
+                wait=True,
+            )
+        except Exception as exc:
+            if self._is_missing_collection_error(exc):
+                self._invalidate_collection(collection)
+            raise
 
     def apply_payload_ops(
         self,
@@ -710,9 +780,14 @@ class QdrantStore:
             )
         if not ops:
             return
-        self.client.batch_update_points(
-            collection_name=collection, update_operations=ops, wait=True
-        )
+        try:
+            self.client.batch_update_points(
+                collection_name=collection, update_operations=ops, wait=True
+            )
+        except Exception as exc:
+            if self._is_missing_collection_error(exc):
+                self._invalidate_collection(collection)
+            raise
 
     def clear_payload_keys_bulk(
         self, collection: str, point_ids: list[str], keys: list[str]
@@ -720,31 +795,46 @@ class QdrantStore:
         """clear_payload_keys over many points in one request."""
         if not keys or not point_ids:
             return
-        self.client.delete_payload(
-            collection_name=collection,
-            keys=list(keys),
-            points=list(point_ids),
-            wait=True,
-        )
+        try:
+            self.client.delete_payload(
+                collection_name=collection,
+                keys=list(keys),
+                points=list(point_ids),
+                wait=True,
+            )
+        except Exception as exc:
+            if self._is_missing_collection_error(exc):
+                self._invalidate_collection(collection)
+            raise
 
     def delete_points(self, collection: str, point_ids: list[str]) -> None:
         if not point_ids or not self._has_collection(collection):
             return
-        self.client.delete(
-            collection_name=collection,
-            points_selector=qm.PointIdsList(points=list(point_ids)),
-            wait=True,
-        )
+        try:
+            self.client.delete(
+                collection_name=collection,
+                points_selector=qm.PointIdsList(points=list(point_ids)),
+                wait=True,
+            )
+        except Exception as exc:
+            if self._is_missing_collection_error(exc):
+                self._invalidate_collection(collection)
+            raise
 
     def delete_by_source(self, collection: str, source_id: str) -> None:
         if not self._has_collection(collection):
             return
-        self.client.delete(
-            collection_name=collection,
-            points_selector=qm.FilterSelector(
-                filter=qm.Filter(
-                    must=[qm.FieldCondition(key="source_id", match=qm.MatchValue(value=source_id))]
-                )
-            ),
-            wait=True,
-        )
+        try:
+            self.client.delete(
+                collection_name=collection,
+                points_selector=qm.FilterSelector(
+                    filter=qm.Filter(
+                        must=[qm.FieldCondition(key="source_id", match=qm.MatchValue(value=source_id))]
+                    )
+                ),
+                wait=True,
+            )
+        except Exception as exc:
+            if self._is_missing_collection_error(exc):
+                self._invalidate_collection(collection)
+            raise
