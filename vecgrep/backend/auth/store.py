@@ -165,39 +165,40 @@ class TokenStore:
                                 if google_registry_path else None)
         self._max_unapproved_clients = max_unapproved_clients
         self._unapproved_client_ttl_s = unapproved_client_ttl_s
-        # Serialises saves: two concurrent requests used to write the same
-        # .tmp path, and the second os.replace found it gone.
+        # Serialises state reads, reloads, mutations, and atomic saves across
+        # async handlers and FastAPI worker threads.
         self._save_lock = threading.RLock()
         self._load()
 
     # ----- persistence -----
     def _load(self) -> None:
-        if not self._path or not os.path.exists(self._path):
-            return
-        try:
-            self._loaded_mtime = os.path.getmtime(self._path)
-            with open(self._path, encoding="utf-8") as fh:
-                raw = json.load(fh)
-            access = {k: FamilyAccessToken.model_validate(v) for k, v in raw.get("access", {}).items()}
-            refresh = {k: ResourceRefreshToken.model_validate(v) for k, v in raw.get("refresh", {}).items()}
-            clients = {k: OAuthClientInformationFull.model_validate(v) for k, v in raw.get("clients", {}).items()}
-            families = {str(k): dict(v) for k, v in raw.get("families", {}).items()}
-            retired = {str(k): dict(v) for k, v in raw.get("retired_legacy", {}).items()}
-            key = raw.get("refresh_signing_key")
-        except Exception:  # noqa: BLE001 -- A corrupt state snapshot falls back to owner reapproval rather than crashing startup.
-            # a corrupt state file must not take the auth server down; it
-            # simply means every client re-approves once
-            return
-        self._access, self._refresh, self._clients = access, refresh, clients
-        self._families, self._retired_legacy = families, retired
-        changed = False
-        if isinstance(key, str) and key:
-            self._signing_key = key
-        else:
-            changed = True
-        changed = self._assign_legacy_families() or changed
-        self._clamp_loaded_lifetimes(changed)
-        self._record_google_bearers(self._access.values())
+        with self._save_lock:
+            if not self._path or not os.path.exists(self._path):
+                return
+            try:
+                self._loaded_mtime = os.path.getmtime(self._path)
+                with open(self._path, encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                access = {k: FamilyAccessToken.model_validate(v) for k, v in raw.get("access", {}).items()}
+                refresh = {k: ResourceRefreshToken.model_validate(v) for k, v in raw.get("refresh", {}).items()}
+                clients = {k: OAuthClientInformationFull.model_validate(v) for k, v in raw.get("clients", {}).items()}
+                families = {str(k): dict(v) for k, v in raw.get("families", {}).items()}
+                retired = {str(k): dict(v) for k, v in raw.get("retired_legacy", {}).items()}
+                key = raw.get("refresh_signing_key")
+            except Exception:  # noqa: BLE001 -- A corrupt state snapshot falls back to owner reapproval rather than crashing startup.
+                # a corrupt state file must not take the auth server down; it
+                # simply means every client re-approves once
+                return
+            self._access, self._refresh, self._clients = access, refresh, clients
+            self._families, self._retired_legacy = families, retired
+            changed = False
+            if isinstance(key, str) and key:
+                self._signing_key = key
+            else:
+                changed = True
+            changed = self._assign_legacy_families() or changed
+            self._clamp_loaded_lifetimes(changed)
+            self._record_google_bearers(self._access.values())
 
     def _assign_legacy_families(self) -> bool:
         """State written before families existed: each refresh token becomes
@@ -231,7 +232,8 @@ class TokenStore:
         return changed
 
     def is_google_client(self, client_id: str | None) -> bool:
-        return bool(client_id and _is_google_connector(self._clients.get(client_id)))
+        with self._save_lock:
+            return bool(client_id and _is_google_connector(self._clients.get(client_id)))
 
     def _access_ttl_for_client(self, client_id: str) -> int:
         if _is_google_connector(self._clients.get(client_id)):
@@ -298,7 +300,20 @@ class TokenStore:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(data, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp, self._path)
+            try:
+                dir_fd = os.open(directory, os.O_RDONLY)
+            except OSError:
+                dir_fd = -1
+            if dir_fd >= 0:
+                try:
+                    os.fsync(dir_fd)
+                except OSError:
+                    pass
+                finally:
+                    os.close(dir_fd)
         except BaseException:
             try:
                 os.unlink(tmp)
@@ -367,11 +382,12 @@ class TokenStore:
         evicting the oldest pending client let one caller push out a connector
         still waiting for approval."""
         assert info.client_id is not None
-        unapproved = self._prune_unapproved_clients()
-        if info.client_id not in self._clients and unapproved >= self._max_unapproved_clients:
-            raise RegistrationCapacityError("registration capacity reached")
-        self._clients[info.client_id] = info
-        self._save()
+        with self._save_lock:
+            unapproved = self._prune_unapproved_clients()
+            if info.client_id not in self._clients and unapproved >= self._max_unapproved_clients:
+                raise RegistrationCapacityError("registration capacity reached")
+            self._clients[info.client_id] = info
+            self._save()
 
     def _prune_unapproved_clients(self) -> int:
         """Drop expired anonymous registrations; return how many remain.
@@ -400,10 +416,12 @@ class TokenStore:
         return unapproved
 
     def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
-        return self._clients.get(client_id)
+        with self._save_lock:
+            return self._clients.get(client_id)
 
     def clients(self) -> dict[str, OAuthClientInformationFull]:
-        return self._clients
+        with self._save_lock:
+            return dict(self._clients)
 
     # ----- families -----
     def _new_family(self, client_id: str) -> str:
@@ -488,37 +506,40 @@ class TokenStore:
                            ttl_s: int = _ACCESS_TTL_S,
                            resource: str | None = None,
                            family: str | None = None) -> AccessToken:
-        at = self._new_access(client_id, scopes, ttl_s, resource, family)
-        self._save()
-        return at
+        with self._save_lock:
+            at = self._new_access(client_id, scopes, ttl_s, resource, family)
+            self._save()
+            return at
 
     def load_access_token(self, token: str) -> AccessToken | None:
-        at = self._access.get(token)
-        if at is None and self._path and os.path.exists(self._path):
-            try:
-                mtime = os.path.getmtime(self._path)
-            except OSError:
-                mtime = self._loaded_mtime
-            if mtime != self._loaded_mtime:
-                self._load()
-                at = self._access.get(token)
-        if at is not None and at.expires_at is not None and at.expires_at <= _now():
-            at = None   # another MCP may hold a longer-lived copy of this bearer
-        if at is None:
-            at = self._registered_google_bearer(token)
+        with self._save_lock:
+            at = self._access.get(token)
+            if at is None and self._path and os.path.exists(self._path):
+                try:
+                    mtime = os.path.getmtime(self._path)
+                except OSError:
+                    mtime = self._loaded_mtime
+                if mtime != self._loaded_mtime:
+                    self._load()
+                    at = self._access.get(token)
+            if at is not None and at.expires_at is not None and at.expires_at <= _now():
+                at = None   # another MCP may hold a longer-lived copy of this bearer
             if at is None:
+                at = self._registered_google_bearer(token)
+                if at is None:
+                    return None
+            if at.expires_at is not None and at.expires_at <= _now():
                 return None
-        if at.expires_at is not None and at.expires_at <= _now():
-            return None
-        if (self._google_bearers is not None
-                and _is_google_connector(self._clients.get(at.client_id))
-                and self._google_bearers.is_revoked(google_bearers.digest(at.token))):
-            return None
-        return at
+            if (self._google_bearers is not None
+                    and _is_google_connector(self._clients.get(at.client_id))
+                    and self._google_bearers.is_revoked(google_bearers.digest(at.token))):
+                return None
+            return at
 
     def token_has_scope(self, token: str, scope: str) -> bool:
-        at = self.load_access_token(token)
-        return bool(at and scope in at.scopes)
+        with self._save_lock:
+            at = self.load_access_token(token)
+            return bool(at and scope in at.scopes)
 
     # ----- refresh tokens -----
     def _new_refresh(self, client_id: str, scopes: list[str], ttl_s: int,
@@ -540,34 +561,37 @@ class TokenStore:
                             resource: str | None = None,
                             family: str | None = None) -> RefreshToken:
         """Without a family this starts a new one, as an approval does."""
-        if family is None or family not in self._families:
-            family = self._new_family(client_id)
-        rt = self._new_refresh(client_id, scopes, ttl_s, resource, family)
-        self._save()
-        return rt
+        with self._save_lock:
+            if family is None or family not in self._families:
+                family = self._new_family(client_id)
+            rt = self._new_refresh(client_id, scopes, ttl_s, resource, family)
+            self._save()
+            return rt
 
     def issue_token_pair(self, client_id: str, scopes: list[str],
                          resource: str | None = None) -> tuple[AccessToken, RefreshToken]:
         """An approval: a new family holding one access and one refresh token."""
-        family = self._new_family(client_id)
-        access_ttl = self._access_ttl_for_client(client_id)
-        at = self._new_access(client_id, scopes, access_ttl, resource, family)
-        rt = self._new_refresh(client_id, scopes, _REFRESH_TTL_S, resource, family)
-        self._save()
-        return at, rt
+        with self._save_lock:
+            family = self._new_family(client_id)
+            access_ttl = self._access_ttl_for_client(client_id)
+            at = self._new_access(client_id, scopes, access_ttl, resource, family)
+            rt = self._new_refresh(client_id, scopes, _REFRESH_TTL_S, resource, family)
+            self._save()
+            return at, rt
 
     def load_refresh_token(self, client_id: str, token: str) -> RefreshToken | None:
         """A retired token of this client revokes its family and loads as
         nothing."""
-        rt = self._refresh.get(token)
-        if rt is None:
-            self._revoke_if_replayed(client_id, token)
-            return None
-        if rt.client_id != client_id:
-            return None
-        if rt.expires_at is not None and rt.expires_at <= _now():
-            return None
-        return rt
+        with self._save_lock:
+            rt = self._refresh.get(token)
+            if rt is None:
+                self._revoke_if_replayed(client_id, token)
+                return None
+            if rt.client_id != client_id:
+                return None
+            if rt.expires_at is not None and rt.expires_at <= _now():
+                return None
+            return rt
 
     def rotate_refresh_token(
         self, client_id: str, token: str, scopes: list[str],
@@ -576,29 +600,30 @@ class TokenStore:
         family, in one step and one save. A token this client already rotated
         revokes the family. A request for scopes beyond the token's consumes
         nothing."""
-        old = self._refresh.get(token)
-        if old is None:
-            self._revoke_if_replayed(client_id, token)
-            return None
-        if old.client_id != client_id:
-            return None
-        if old.expires_at is not None and old.expires_at <= _now():
-            return None
-        granted = list(scopes or old.scopes)
-        if not granted or not set(granted).issubset(old.scopes):
-            return None
-        family = old.family
-        if family is None or family not in self._families:
-            family = self._new_family(client_id)
-        self._refresh.pop(token, None)
-        if self._signed_family(client_id, token) != family:
-            # a pre-family token has no signature to recognise it by later
-            self._retired_legacy[_legacy_key(token)] = {"client_id": client_id, "family": family}
-        access_ttl = self._access_ttl_for_client(client_id)
-        at = self._new_access(client_id, granted, access_ttl, old.resource, family)
-        rt = self._new_refresh(client_id, granted, _REFRESH_TTL_S, old.resource, family)
-        self._save()
-        return at, rt
+        with self._save_lock:
+            old = self._refresh.get(token)
+            if old is None:
+                self._revoke_if_replayed(client_id, token)
+                return None
+            if old.client_id != client_id:
+                return None
+            if old.expires_at is not None and old.expires_at <= _now():
+                return None
+            granted = list(scopes or old.scopes)
+            if not granted or not set(granted).issubset(old.scopes):
+                return None
+            family = old.family
+            if family is None or family not in self._families:
+                family = self._new_family(client_id)
+            self._refresh.pop(token, None)
+            if self._signed_family(client_id, token) != family:
+                # a pre-family token has no signature to recognise it by later
+                self._retired_legacy[_legacy_key(token)] = {"client_id": client_id, "family": family}
+            access_ttl = self._access_ttl_for_client(client_id)
+            at = self._new_access(client_id, granted, access_ttl, old.resource, family)
+            rt = self._new_refresh(client_id, granted, _REFRESH_TTL_S, old.resource, family)
+            self._save()
+            return at, rt
 
     # ----- authorization codes (single-use) -----
     def issue_authorization_code(self, client_id: str, scopes: list[str],
@@ -606,84 +631,90 @@ class TokenStore:
                                  ttl_s: int = _CODE_TTL_S,
                                  resource: str | None = None,
                                  redirect_uri_provided_explicitly: bool = True) -> AuthorizationCode:
-        code = AuthorizationCode(
-            code=_new_secret("vgac"),
-            scopes=list(scopes),
-            expires_at=_now() + ttl_s,
-            client_id=client_id,
-            code_challenge=code_challenge,
-            redirect_uri=AnyUrl(redirect_uri),
-            redirect_uri_provided_explicitly=redirect_uri_provided_explicitly,
-            resource=resource,
-        )
-        self._codes[code.code] = code
-        return code
+        with self._save_lock:
+            code = AuthorizationCode(
+                code=_new_secret("vgac"),
+                scopes=list(scopes),
+                expires_at=_now() + ttl_s,
+                client_id=client_id,
+                code_challenge=code_challenge,
+                redirect_uri=AnyUrl(redirect_uri),
+                redirect_uri_provided_explicitly=redirect_uri_provided_explicitly,
+                resource=resource,
+            )
+            self._codes[code.code] = code
+            return code
 
     def load_authorization_code(self, client_id: str, code: str) -> AuthorizationCode | None:
-        ac = self._codes.get(code)
-        if ac is None or ac.client_id != client_id:
-            return None
-        if ac.expires_at is not None and ac.expires_at <= _now():
-            return None
-        return ac
+        with self._save_lock:
+            ac = self._codes.get(code)
+            if ac is None or ac.client_id != client_id:
+                return None
+            if ac.expires_at is not None and ac.expires_at <= _now():
+                return None
+            return ac
 
     def consume_authorization_code(self, client_id: str, code: str) -> AuthorizationCode | None:
         """Load-and-remove: a code can mint exactly one token, then it's gone."""
-        ac = self.load_authorization_code(client_id, code)
-        if ac is not None:
-            self._codes.pop(code, None)
-        return ac
+        with self._save_lock:
+            ac = self.load_authorization_code(client_id, code)
+            if ac is not None:
+                self._codes.pop(code, None)
+            return ac
 
     # ----- revocation -----
     def revoke(self, token: str) -> None:
         """Revoke an access OR refresh token by its value. Idempotent. A
         refresh token carries the approval, so revoking one revokes its whole
         family; revoking an access token revokes only that token."""
-        at = self._access.pop(token, None)
-        if at is not None:
-            self._withdraw_google_bearers([at])
-        elif self._google_bearers is not None:
-            # a bearer another MCP issued: revoke it there too, if registered
-            self._google_bearers.revoke({google_bearers.digest(token): None}, now=_now())
-        rt = self._refresh.pop(token, None)
-        if rt is not None and rt.family is not None:
-            self._revoke_family(rt.family)
-        self._save()
+        with self._save_lock:
+            at = self._access.pop(token, None)
+            if at is not None:
+                self._withdraw_google_bearers([at])
+            elif self._google_bearers is not None:
+                # a bearer another MCP issued: revoke it there too, if registered
+                self._google_bearers.revoke({google_bearers.digest(token): None}, now=_now())
+            rt = self._refresh.pop(token, None)
+            if rt is not None and rt.family is not None:
+                self._revoke_family(rt.family)
+            self._save()
 
     # ----- admin surface (the /inventory OAuth panel reads these) -----
     def counts(self) -> dict:
         """Live token tallies, total and per-client. Expired tokens still in
         the dicts count — they can't LOAD, and showing them beats hiding a
         pileup from the ops view."""
-        by_client: dict[str, dict[str, int]] = {}
-        for at in self._access.values():
-            by_client.setdefault(at.client_id, {"access": 0, "refresh": 0})
-            by_client[at.client_id]["access"] += 1
-        for rt in self._refresh.values():
-            by_client.setdefault(rt.client_id, {"access": 0, "refresh": 0})
-            by_client[rt.client_id]["refresh"] += 1
-        return {
-            "access": len(self._access),
-            "refresh": len(self._refresh),
-            "codes": len(self._codes),
-            "families": len(self._families),
-            "by_client": by_client,
-        }
+        with self._save_lock:
+            by_client: dict[str, dict[str, int]] = {}
+            for at in self._access.values():
+                by_client.setdefault(at.client_id, {"access": 0, "refresh": 0})
+                by_client[at.client_id]["access"] += 1
+            for rt in self._refresh.values():
+                by_client.setdefault(rt.client_id, {"access": 0, "refresh": 0})
+                by_client[rt.client_id]["refresh"] += 1
+            return {
+                "access": len(self._access),
+                "refresh": len(self._refresh),
+                "codes": len(self._codes),
+                "families": len(self._families),
+                "by_client": by_client,
+            }
 
     def revoke_client(self, client_id: str) -> int:
         """Kill every access + refresh token a client holds (the inventory
         panel's revoke button). Returns how many tokens died."""
-        doomed_a = [t for t, at in self._access.items() if at.client_id == client_id]
-        doomed_r = [t for t, rt in self._refresh.items() if rt.client_id == client_id]
-        self._withdraw_google_bearers([self._access[t] for t in doomed_a])
-        for t in doomed_a:
-            self._access.pop(t, None)
-        for t in doomed_r:
-            self._refresh.pop(t, None)
-        self._codes = {c: ac for c, ac in self._codes.items()
-                       if ac.client_id != client_id}
-        for family, meta in list(self._families.items()):
-            if meta.get("client_id") == client_id:
-                self._revoke_family(family)
-        self._save()
-        return len(doomed_a) + len(doomed_r)
+        with self._save_lock:
+            doomed_a = [t for t, at in self._access.items() if at.client_id == client_id]
+            doomed_r = [t for t, rt in self._refresh.items() if rt.client_id == client_id]
+            self._withdraw_google_bearers([self._access[t] for t in doomed_a])
+            for t in doomed_a:
+                self._access.pop(t, None)
+            for t in doomed_r:
+                self._refresh.pop(t, None)
+            self._codes = {c: ac for c, ac in self._codes.items()
+                           if ac.client_id != client_id}
+            for family, meta in list(self._families.items()):
+                if meta.get("client_id") == client_id:
+                    self._revoke_family(family)
+            self._save()
+            return len(doomed_a) + len(doomed_r)
