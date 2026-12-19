@@ -118,11 +118,14 @@ class MutationJournal:
         path = self.path(corpus)
         if path is None:
             return
+        # Remove the intent before the phase sidecar so a crash mid-finish
+        # never exposes a stale 'prepared' intent to startup recovery.
+        path.unlink(missing_ok=True)
+        self._fsync_dir(path.parent)
         p_path = self.phase_path(corpus)
         if p_path is not None:
             p_path.unlink(missing_ok=True)
-        path.unlink(missing_ok=True)
-        self._fsync_dir(path.parent)
+            self._fsync_dir(p_path.parent)
 
     @staticmethod
     def _fsync_dir(path: Path) -> None:
