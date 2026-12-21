@@ -14,7 +14,6 @@ from __future__ import annotations
 import ast
 import re
 from dataclasses import dataclass, field
-from io import StringIO
 from itertools import accumulate
 from typing import TYPE_CHECKING
 
@@ -36,7 +35,10 @@ class Symbol:
     def walk(self):
         yield self
         for child in self.children:
-            yield from child.walk()
+            if child.children:
+                yield from child.walk()
+            else:
+                yield child
 
 
 @dataclass
@@ -62,13 +64,25 @@ def parse_symbols(text: str, language: str | None, path: str = "") -> ParsedFile
     return None
 
 
-def _split_lines(text: str, newline: re.Pattern) -> list[str]:
+def _split_lines(text: str, newline: re.Pattern[str]) -> list[str]:
     """Lines with their endings, broken only where `newline` matches.
 
     str.splitlines() also breaks on \\x0b, \\x0c, \\x1c-\\x1e, \\x85, U+2028 and
     U+2029. A parser that does not count those would have its line numbers
     index the wrong entries, so each parser's lines are split its own way.
     """
+    if newline is _PY_NEWLINE and (
+        "\x0b" not in text
+        and "\x0c" not in text
+        and "\x1c" not in text
+        and "\x1d" not in text
+        and "\x1e" not in text
+        and (
+            text.isascii()
+            or ("\x85" not in text and "\u2028" not in text and "\u2029" not in text)
+        )
+    ):
+        return text.splitlines(True)
     lines: list[str] = []
     start = 0
     for match in newline.finditer(text):
@@ -80,6 +94,7 @@ def _split_lines(text: str, newline: re.Pattern) -> list[str]:
 
 
 # ── Python ────────────────────────────────────────────────────────────────
+_PY_NEWLINE = re.compile(r"\r\n|\r|\n")
 _PY_KINDS = {ast.FunctionDef: "function", ast.AsyncFunctionDef: "async_function", ast.ClassDef: "class"}
 _SHORT_SPAN = 256
 
@@ -92,7 +107,7 @@ def _parse_python(text: str) -> ParsedFile | None:
     except (SyntaxError, ValueError):
         return None
     # Universal newlines without translation preserve CR, LF and CRLF.
-    lines = list(StringIO(text, newline=""))
+    lines = _split_lines(text, _PY_NEWLINE)
     # Cumulative lengths allow constant-time span checks without line slices.
     offsets = list(accumulate(map(len, lines), initial=0))
     symbols: list[Symbol] = []
@@ -149,8 +164,18 @@ def _py_nested(node, parent: Symbol, lines: list[str], offsets: list[int]) -> No
 
 def _leading_comments(lines: list[str], start: int, marker: str) -> int:
     """Extend a 1-based start line up over comment lines directly above it."""
-    while start > 1 and lines[start - 2].lstrip("﻿").lstrip().startswith(marker):
-        start -= 1
+    while start > 1:
+        line = lines[start - 2]
+        if marker not in line:
+            break
+        if (
+            line.startswith(marker)
+            or line.lstrip().startswith(marker)
+            or (line.startswith("\ufeff") and line.lstrip("\ufeff").lstrip().startswith(marker))
+        ):
+            start -= 1
+        else:
+            break
     return start
 
 
@@ -321,6 +346,9 @@ def _descendants(node, types: set[str]):
 
 IDENT = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
 _IDENT_START = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$"
+_IDENT_CHARS = frozenset(_IDENT_START + "0123456789")
+_IDENT_BYTE_TABLE = bytes(c if chr(c) in _IDENT_CHARS else 32 for c in range(256))
+_ASCII_DIGITS = "0123456789"
 
 
 def _import_prefix(imports: dict[str, str]) -> str:
@@ -364,15 +392,35 @@ def used_imports(text: str, imports: dict[str, str], limit: int = 8) -> list[str
     prefix = _import_prefix(imports) if len(text) > 4 * len(imports) else ""
     if prefix and prefix[0] in _IDENT_START:
         return _prefixed_imports(text, imports, prefix, limit)
-    if isinstance(limit, int) and 0 < limit < len(text) // 128:
-        # Stream long chunks when a small limit allows an early exit.
-        tokens = (match[0] for match in IDENT.finditer(text))
-    else:
-        tokens = IDENT.findall(text)
+    n = len(text)
+    byte_table = _IDENT_BYTE_TABLE
+    digits = _ASCII_DIGITS
+    ident_chars = _IDENT_CHARS
     seen: list[str] = []
-    for token in tokens:
-        if token in imports and token not in seen:
-            seen.append(token)
-            if len(seen) == limit:
-                break
+    seen_set: set[str] | None = set() if (limit <= 0 or limit > 16) else None
+    dedup = seen if seen_set is None else seen_set
+    pos = 0
+    step = n if (limit <= 0 or n <= 96 or n <= limit * 64) else max(96, limit * 48)
+    while pos < n:
+        end = pos + step
+        if end < n:
+            while end < n and text[end] in ident_chars:
+                end += 1
+            chunk = text[pos:end]
+        else:
+            end = n
+            chunk = text if pos == 0 else text[pos:]
+        for tok in chunk.encode("ascii", "replace").translate(byte_table).decode("ascii").split():
+            if tok < ":" and tok >= "0":
+                tok = tok.lstrip(digits)
+                if not tok:
+                    continue
+            if tok in imports and tok not in dedup:
+                seen.append(tok)
+                if seen_set is not None:
+                    seen_set.add(tok)
+                if len(seen) == limit:
+                    return seen
+        pos = end
+        step *= 4
     return seen
