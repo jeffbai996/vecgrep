@@ -128,8 +128,9 @@ class RestAudienceMiddleware:
     """Mark a REST read private when the caller says its chat is private.
 
     The squad's context hooks run on this machine and know whether the chat
-    they serve is the owner's alone or shared with family. Only ``/api`` takes
-    the header: the MCP mount decides its audience from the OAuth client.
+    they serve is the owner's alone or shared with family. This covers ``/api``;
+    the MCP mount takes the same header only on a direct loopback request, and
+    otherwise decides its audience from the OAuth client.
     """
 
     def __init__(self, app: Any) -> None:

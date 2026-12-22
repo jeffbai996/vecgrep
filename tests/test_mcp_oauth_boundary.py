@@ -614,3 +614,53 @@ def test_oauth_read_only_route_shares_auth_and_hides_writes(
     )
     assert g_called.status_code == 200
     assert "disabled on the read-only MCP endpoint" not in g_called.json()["result"]["content"][0]["text"]
+
+
+def _audience(client: TestClient, headers: dict[str, str]) -> str | None:
+    """The audience a real tool call sees, or None when OAuth turned it away."""
+    response = client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+              "params": {"name": "search", "arguments": {"query": "walrus"}}},
+        headers={**MCP_HEADERS, **headers},
+    )
+    if response.status_code != 200:
+        assert response.status_code == 401
+        return None
+    text = response.json()["result"]["content"][0]["text"]
+    return json.loads(text)["search_info"]["audience"]
+
+
+@pytest.mark.parametrize(("headers", "expected"), [
+    ({}, "shared"),
+    ({"X-Vecgrep-Audience": "private"}, "private"),
+    ({"X-Vecgrep-Audience": "shared"}, "shared"),
+    ({"X-Vecgrep-Audience": "private", "X-Forwarded-For": "192.0.2.10"}, None),
+    ({"X-Vecgrep-Audience": "private", "Origin": "https://evil.example"}, None),
+])
+def test_only_a_direct_local_caller_can_mark_its_chat_private(
+    loopback_client: TestClient, headers: dict[str, str], expected: str | None
+) -> None:
+    assert _audience(loopback_client, headers) == expected
+    # The mark belongs to one request, never to the next caller.
+    assert _audience(loopback_client, {}) == "shared"
+
+
+def test_a_tailnet_caller_cannot_mark_its_chat_private(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from vecgrep.backend.privacy import private_audience
+
+    seen: list[bool] = []
+
+    async def app(scope, receive, send):
+        seen.append(private_audience())
+
+    app.router = None
+    monkeypatch.setattr(mcp_server, "_is_verified_tailnet_mcp", lambda scope: True)
+    boundary = mcp_server._McpOAuthBoundary(app, app, tailscale_identity_bypass=True)
+    scope = {"type": "http", "path": "/", PRIVATE_INGRESS: True, "client": ("127.0.0.1", 1),
+             "headers": [(b"host", b"vecgrep.example.ts.net"), (b"x-vecgrep-audience", b"private"),
+                         (b"x-forwarded-for", b"192.0.2.9")]}
+    asyncio.run(boundary(scope, None, None))
+    assert seen == [False]

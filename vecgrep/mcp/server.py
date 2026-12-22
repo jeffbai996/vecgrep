@@ -253,7 +253,8 @@ def _private_oauth_caller() -> bool:
     OAuth clients. VECGREP_PRIVATE_OAUTH_CLIENTS lists client ids, or
     `redirect:<host>` for every client whose redirect URIs all point at that
     host, so a connector that registers again keeps its audience. Anything
-    else, including local calls with no token, is a shared audience."""
+    else is a shared audience, except a direct loopback request that carries
+    `X-Vecgrep-Audience: private` (see `_claims_private_audience`)."""
     allowed = [a.strip() for a in _os.environ.get("VECGREP_PRIVATE_OAUTH_CLIENTS", "").split(",")
                if a.strip()]
     if not allowed:
@@ -3395,6 +3396,20 @@ def _is_direct_loopback_mcp(scope: dict) -> bool:
     return not bool(_mcp_request_headers(scope).keys() & _PROXY_TRANSIT_HEADERS)
 
 
+def _claims_private_audience(scope: dict) -> bool:
+    """True when the caller marks its chat as the owner's alone.
+
+    Same header and meaning as on ``/api``. Only honored for a direct loopback
+    request: a tailnet or proxied caller's audience comes from its OAuth client.
+    """
+    from ..backend.auth.rest import AUDIENCE_HEADER
+
+    values = [bytes(value).decode("latin-1").strip().lower()
+              for name, value in scope.get("headers", ())
+              if bytes(name).lower() == AUDIENCE_HEADER]
+    return values == ["private"]
+
+
 def _is_verified_tailnet_mcp(scope: dict) -> bool:
     """Recognize a Tailscale Serve request, never anonymous Funnel traffic."""
     if scope.get("type") != "http" or scope.get("path") != "/":
@@ -3538,11 +3553,19 @@ class _McpOAuthBoundary:
                 cross_origin = not oh or oh != hh
             except ValueError:
                 cross_origin = True
-        trusted = (not cross_origin) and (
-            _is_direct_loopback_mcp(scope)
-            or (self._tailscale_identity_bypass and _is_verified_tailnet_mcp(scope))
+        direct = (not cross_origin) and _is_direct_loopback_mcp(scope)
+        trusted = direct or (
+            (not cross_origin)
+            and self._tailscale_identity_bypass
+            and _is_verified_tailnet_mcp(scope)
         )
         app = self._direct_app if trusted else self._secured_app
+        if direct and _claims_private_audience(scope):
+            from ..backend.privacy import audience
+
+            with audience(private=True):
+                await app(scope, receive, send)
+            return
         await app(scope, receive, send)
 
 

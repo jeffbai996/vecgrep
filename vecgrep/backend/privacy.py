@@ -9,7 +9,8 @@ A request from a private audience (the owner's own chat, not one shared with
 family or other people) sees active opt-in-only docs in ordinary reads. A
 request is private when its handler marks it so (`audience(private=True)`) or
 when a registered resolver says so, such as the MCP server recognising one of
-the owner's own OAuth clients. Everything else is shared.
+the owner's own OAuth clients. A caller on this machine marks itself with
+`X-Vecgrep-Audience: private`. Everything else is shared.
 
 Retired docs (`status: retired`) are withheld from shared audiences
 unconditionally (even when `include_retired=True` or `meta.status=retired` is

@@ -8,6 +8,9 @@ patch = fixes). The version is a single source of truth in
 ## [Unreleased]
 
 ### Added
+- A direct loopback `/mcp` request can send `X-Vecgrep-Audience: private`, as
+  `/api` already allows, so a local client serving the owner's own chat reads
+  opt-in-only docs. Tailnet, proxied and unmarked requests are unchanged.
 - `VECGREP_EMBED_QUERY_OVERFLOW=1` sends query embeds to the least busy
   overflow endpoint before the primary. Off by default. A query there gets
   `VECGREP_EMBED_QUERY_OVERFLOW_TIMEOUT_S` (default 1 second, connect at most
