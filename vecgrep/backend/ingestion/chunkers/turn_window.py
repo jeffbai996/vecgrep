@@ -21,22 +21,18 @@ from .sentence_window import SentenceWindowChunker
 # `**speaker** · 19:33` at the start of a line. The separator is U+00B7.
 # Bot names carry a `[bot]` suffix and speakers can contain CJK, so the name
 # class is deliberately permissive — anything up to the closing `**`.
-# Put the literal prefix first so the regex engine can skip to the next
-# "**". The lookbehind still requires it to be at the start of a line.
-_TURN_RE = re.compile(r"\*\*(?<=^\*\*)(.+?)\*\*\s*·\s*(\d{1,2}:\d{2})", re.MULTILINE)
-
-# Consume complete headers before considering individual characters. Outside
-# headers only alphanumerics and non-ASCII characters can qualify (no ASCII So).
-_CONTENT_RE = re.compile(_TURN_RE.pattern + r"|[^\W_]|[^\x00-\x7f]", re.MULTILINE)
+# Lead with the literal prefix so the regex engine can skip non-header text.
+# Include trailing whitespace to locate the first possible content character.
+# Only match starts determine turn boundaries.
+_TURN_RE = re.compile(r"\*\*(?<=^\*\*)(.+?)\*\*\s*·\s*(\d{1,2}:\d{2})\s*", re.MULTILINE)
 
 
-def _has_content(body: str) -> bool:
-    for match in _CONTENT_RE.finditer(body):
-        if match.lastindex is None:
-            ch = match[0]
-            if ch.isalnum() or unicodedata.category(ch) == "So":
-                return True
-    return False
+class _TurnSpans(list[tuple[int, int]]):
+    """Keep the first possible content offset alongside each (start, end)."""
+
+    def __init__(self, bounds: list[int], content_starts: list[int]) -> None:
+        super().__init__(zip(bounds, bounds[1:]))
+        self.content_starts = content_starts
 
 
 class TurnWindowChunker(Chunker):
@@ -62,33 +58,69 @@ class TurnWindowChunker(Chunker):
 
     def _turn_spans(self, text: str) -> list[tuple[int, int]]:
         """(start, end) char offsets of each message, header included."""
-        starts = [m.start() for m in _TURN_RE.finditer(text)]
+        starts = []
+        content_starts = []
+        for header in _TURN_RE.finditer(text):
+            starts.append(header.start())
+            content_starts.append(header.end())
         if not starts:
             return []
-        starts[0] = 0  # Keep the preamble with the first turn.
-        return list(zip(starts, starts[1:] + [len(text)]))
+        if starts[0]:
+            # A preamble may itself carry content before the first header.
+            starts[0] = content_starts[0] = 0
+        starts.append(len(text))
+        return _TurnSpans(starts, content_starts)
 
     def chunk(self, text: str) -> list[Chunk]:
         spans = self._turn_spans(text)
         if not spans:
-            # Not a transcript (or a single-message one) — the sentence
-            # windower is strictly better than emitting one giant chunk.
             return self._fallback.chunk(text)
 
+        # Overrides of _turn_spans can still supply plain (start, end) pairs.
+        content_starts = spans.content_starts if isinstance(spans, _TurnSpans) else None
+        count = len(spans)
         chunks: list[Chunk] = []
         idx = 0
-        for i in range(0, len(spans), self.stride):
-            stop = min(i + self.turns, len(spans))
-            start, end = spans[i][0], spans[stop - 1][1]
-            window = text[start:end].rstrip()
-            body = window.lstrip()
-            # Length is not evidence of meaning: short answers and corrections
-            # need their speaker/context. Ignore headers and formatting alone.
-            if not _has_content(body):
+        cursor = 0
+        for i in range(0, count, self.stride):
+            stop = i + self.turns
+            if stop > count:
+                stop = count
+            start = spans[i][0]
+            end = spans[stop - 1][1]
+            # Every turn starts at a header except a possible preamble.
+            if not i or content_starts is None:
+                while start < end and text[start].isspace():
+                    start += 1
+            # Use the native whitespace scan for bounded windows. For a
+            # large window, avoid holding a second full copy while trimming.
+            if end - start <= self.max_chars:
+                body = text[start:end].rstrip()
+                end = start + len(body)
+            else:
+                while end > start and text[end - 1].isspace():
+                    end -= 1
+                body = text[start:end]
+            # Windows advance in order. In their overlap we can skip the
+            # prefix already known to contain only headers and formatting.
+            if content_starts and cursor < content_starts[i]:
+                cursor = content_starts[i]
+            if cursor < start:
+                cursor = start
+            while cursor < end:
+                ch = text[cursor]
+                if ch.isalnum() or unicodedata.category(ch) == "So":
+                    break
+                if cursor == start or text[cursor - 1] == "\n":
+                    # Stripping the preamble can expose an indented header.
+                    header = _TURN_RE.match(body, cursor - start)
+                    if header:
+                        cursor = start + header.end()
+                        continue
+                cursor += 1
+            else:
                 continue
-            # Re-derive offsets after stripping so highlight ranges stay true.
-            start += len(window) - len(body)
-            count = stop - i
+            turns = stop - i
             if len(body) > self.max_chars:
                 # Too big to embed as one piece: sentence-window this span
                 # instead, re-based to document offsets. Loses the
@@ -99,26 +131,19 @@ class TurnWindowChunker(Chunker):
                         # dump): hard-split it rather than ship it whole
                         for off in range(0, len(sub.text), self.max_chars):
                             piece = sub.text[off:off + self.max_chars]
+                            piece_start = start + sub.start + off
                             chunks.append(Chunk(
-                                text=piece, start=start + sub.start + off,
-                                end=start + sub.start + off + len(piece),
-                                index=idx, meta={"turns": count, "split": True}))
+                                piece, piece_start, piece_start + len(piece),
+                                idx, {"turns": turns, "split": True}))
                             idx += 1
                         continue
                     chunks.append(Chunk(
-                        text=sub.text, start=start + sub.start,
-                        end=start + sub.end, index=idx,
-                        meta={"turns": count, "split": True}))
+                        sub.text, start + sub.start, start + sub.end,
+                        idx, {"turns": turns, "split": True}))
                     idx += 1
             else:
-                chunks.append(Chunk(
-                    text=body,
-                    start=start,
-                    end=start + len(body),
-                    index=idx,
-                    meta={"turns": count},
-                ))
+                chunks.append(Chunk(body, start, end, idx, {"turns": turns}))
                 idx += 1
-            if i + self.turns >= len(spans):
+            if stop == count:
                 break  # last window already covered the tail
         return chunks
