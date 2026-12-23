@@ -21,6 +21,8 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
+from .redact import redact_context
+
 PROMPT_VERSION = "ctx-v1"
 # How much of the document the prompt shows around a chunk. Day-long chat
 # transcripts run to hundreds of thousands of characters, so the whole
@@ -50,7 +52,7 @@ def job_payload(doc, chunk) -> dict:
     start, end = max(0, int(chunk.start)), max(0, int(chunk.end))
     title = str((doc.metadata or {}).get("title") or Path(str(doc.source_id)).name)
     return {
-        "title": title,
+        "title": redact_context(title),
         "before": text[max(0, start - WINDOW_BEFORE):start],
         "chunk": chunk.text,
         "after": text[end:end + WINDOW_AFTER],
@@ -116,7 +118,7 @@ class ContextStore:
                 batch = list(keys[i:i + 500])
                 marks = ",".join("?" * len(batch))
                 for row in db.execute(f"SELECT key, context FROM contexts WHERE key IN ({marks})", batch):
-                    found[row["key"]] = row["context"]
+                    found[row["key"]] = redact_context(row["context"])
         return found
 
     def enqueue(self, rows: Sequence[tuple[str, str, str, str, dict]]) -> int:
@@ -176,7 +178,7 @@ class ContextStore:
     def finish(self, key: str, context: str, model: str) -> None:
         with self.connect() as db:
             db.execute("INSERT OR REPLACE INTO contexts(key, context, model, created) VALUES (?, ?, ?, ?)",
-                       (key, context[:MAX_CONTEXT_CHARS], model, time.time()))
+                       (key, redact_context(context)[:MAX_CONTEXT_CHARS], model, time.time()))
             db.execute("UPDATE jobs SET state = 'done', error = '' WHERE key = ?", (key,))
 
     def finish_many(self, items: Sequence[tuple[str, str, str]]) -> None:
@@ -187,7 +189,7 @@ class ContextStore:
         with self.connect() as db:
             db.executemany(
                 "INSERT OR REPLACE INTO contexts(key, context, model, created) VALUES (?, ?, ?, ?)",
-                [(k, ctx[:MAX_CONTEXT_CHARS], model, now) for k, ctx, model in items],
+                [(k, redact_context(ctx)[:MAX_CONTEXT_CHARS], model, now) for k, ctx, model in items],
             )
             db.executemany(
                 "UPDATE jobs SET state = 'done', error = '' WHERE key = ?",

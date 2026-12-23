@@ -637,3 +637,25 @@ def test_a_batch_gives_way_to_a_waiting_search_between_sources(svc, make_doc, mo
     searching[0].join(5)
     assert docs == 3
     assert events == ["index", "search", "index", "index"]
+
+
+def test_context_masks_queued_input_generated_output_and_cached_text(store, monkeypatch):
+    token = "sk-" + "synthetic" * 4
+    payload = {"title": token, "before": "", "chunk": "orchid", "after": ""}
+    prompts = []
+
+    def complete(ep, prompt, *args, **kwargs):
+        prompts.append(prompt)
+        return token if len(prompts) == 1 else json.dumps({"contexts": [token]})
+
+    monkeypatch.setattr(W, "_complete", complete)
+    assert token not in W.generate(_endpoint("x"), payload, None)
+    assert token not in W.generate_batch(_endpoint("x"), [payload], None)[0]
+    assert all(token not in prompt for prompt in prompts)
+    store.finish("one", token, "m")
+    store.finish_many([("two", token, "m")])
+    with store.connect() as db:
+        texts = [r[0] for r in db.execute("SELECT context FROM contexts")]
+        assert len(texts) == 2 and all(token not in text for text in texts)
+        db.execute("UPDATE contexts SET context = ?", (token,))
+    assert token not in repr(store.get_many(["one", "two"]))

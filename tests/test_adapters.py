@@ -508,3 +508,83 @@ def test_service_ingestion_redacts_secrets_before_indexing(svc, tmp_path) -> Non
     assert totp_seed not in source_doc["text"]
     assert f"TwsTotpSecret={REDACTION_MASK}" in source_doc["text"]
 
+
+def test_metadata_masking_preserves_structure_identity_and_opt_out(monkeypatch):
+    from vecgrep.backend.ingestion.adapters.base import Document
+    from vecgrep.backend.ingestion.redact import REDACTION_MASK, redact_document
+
+    token = "sk-" + "synthetic" * 4
+    doc = Document("file/" + token, "", metadata={
+        "adapter": "plain", "path": "file/" + token,
+        "details": [{"title": token, "TOTP_SEED": "SyntheticSeedValue", "line": 7}],
+        "tags": ["quarantine", "misc"],
+    })
+    safe = redact_document(doc)
+    assert safe.source_id == doc.source_id and safe.metadata["path"] == doc.metadata["path"]
+    assert safe.metadata["details"] == [{"title": REDACTION_MASK, "TOTP_SEED": REDACTION_MASK, "line": 7}]
+    assert safe.metadata["tags"] == ["quarantine", "misc"]
+    monkeypatch.setenv("VECGREP_REDACT_SECRETS", "0")
+    assert redact_document(doc).metadata["details"][0]["title"] == token
+
+
+def test_markdown_metadata_is_masked_in_search_discovery_and_context(svc, tmp_path, monkeypatch):
+    from vecgrep.backend.ingestion.contextualize import ContextStore
+    from vecgrep.backend.ingestion.redact import REDACTION_MASK
+    from vecgrep.backend.service import _collection_for
+
+    monkeypatch.setenv("VECGREP_CONTEXT_CORPORA", "notes")
+    title = "sk-" + "synthetic" * 4
+    seed = "SyntheticSeedValue"
+    path = tmp_path / "notes.md"
+    path.write_text(f'---\ntitle: {title}\ntags: ["garden", "{title}"]\n'
+                    f'TOTP_SECRET: {seed}\nTOTP_SEED: [{seed}]\n---\norchid AZX12345')
+    svc.index(str(path), "notes")
+    hit = svc.search("AZX12345", "notes", mode="bm25")[0]
+    assert hit.metadata["TOTP_SECRET"] == REDACTION_MASK
+    assert hit.metadata["TOTP_SEED"] == [REDACTION_MASK]
+    assert hit.metadata["tags"] == ["garden", REDACTION_MASK]
+    jobs = ContextStore.default().claim(10)
+    assert jobs and json.loads(jobs[0]["payload"])["title"] == REDACTION_MASK
+    for data in (hit, svc.filterable_fields("notes"), svc.get_source("notes", str(path)),
+                 svc.explorer_source("notes", str(path)), [j["payload"] for j in jobs],
+                 list(svc.store.iter_payloads(_collection_for("notes")))):
+        assert title not in repr(data)
+        assert seed not in repr(data)
+
+
+def test_secret_fields_cover_continuations_without_masking_routing_fields(tmp_path):
+    from vecgrep.backend.ingestion.adapters.base import Document
+    from vecgrep.backend.ingestion.redact import redact_document
+
+    seed = "SyntheticSeedValue"
+    path = tmp_path / "sample.md"
+    label = "PRIVATE KEY"
+    for field in (
+        f'APP_PRIVATE_KEY: "-----BEGIN {label}-----\n{seed}\n-----END {label}-----"',
+        f'TOTP_SEED:\n  - {seed}', f'TOTP_SEED: [\n  "{seed}"\n]',
+        f'TOTP_SEED: |\n  {seed}', f'TOTP_SEED: {{value: {seed}}}',
+        f'TOTP_SEED:\n  value: {seed}',
+    ):
+        path.write_text(f'---\n{field}\nstatus: confirmed\n---\nordinary prose')
+        doc = redact_document(next(MarkdownAdapter().load(str(path))))
+        assert seed not in repr(doc), field
+        assert "status: confirmed" in doc.text and "ordinary prose" in doc.text
+    channel = "sk-" + "discussion-" * 3 + "help"
+    doc = Document("sample", "", metadata={"adapter": "discord_jsonl", "channel": channel})
+    assert redact_document(doc).metadata["channel"] == channel
+    doc = Document("sample", "", metadata={"adapter": "image", "visual_original": channel})
+    assert redact_document(doc).metadata["visual_original"] == channel
+
+
+def test_export_fallback_titles_do_not_reveal_tokens_or_merge_conversations(svc, tmp_path):
+    path = tmp_path / "export.json"
+    titles = ["sk-" + "synthetic" * 4 + str(i) for i in range(3)]
+    records = [{"name": title, "chat_messages": [{"text": "orchid", "sender": "human"}]}
+               for title in titles]
+    records[-1]["uuid"] = "stable-id"
+    path.write_text(json.dumps(records))
+    svc.index(str(path), "export")
+    ids = svc.registry.get("export").sources
+    assert len(set(ids)) == 3 and f"{path.resolve()}#stable-id" in ids
+    for title in titles:
+        assert title not in repr(ids)

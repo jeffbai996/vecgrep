@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 import httpx
 
 from .contextualize import MAX_CONTEXT_CHARS, ContextStore
+from .redact import redact_context
 
 logger = logging.getLogger(__name__)
 
@@ -153,7 +154,7 @@ def clean(text: str) -> str:
     text = _THINK.sub("", text or "")
     text = text.split("</think>")[-1]
     text = " ".join(text.split()).strip().strip('"').strip()
-    return text[:MAX_CONTEXT_CHARS]
+    return redact_context(text)[:MAX_CONTEXT_CHARS]
 
 
 def _complete(ep: Endpoint, prompt: str, max_tokens: int, client: httpx.Client,
@@ -178,7 +179,8 @@ def _complete(ep: Endpoint, prompt: str, max_tokens: int, client: httpx.Client,
 
 
 def generate(ep: Endpoint, payload: dict, client: httpx.Client) -> str:
-    context = clean(_complete(ep, PROMPT.format(**payload), 200, client,
+    prompt = redact_context(PROMPT.format(**payload))
+    context = clean(_complete(ep, prompt, 200, client,
                               system=SYSTEM_PROMPT))
     if not context:
         raise ValueError("empty context")
@@ -189,8 +191,8 @@ def generate_batch(ep: Endpoint, payloads: list[dict], client: httpx.Client) -> 
     """Contexts for neighbouring chunks of one document, in order, from one request."""
     chunks = "\n".join(f'<chunk id="{i}">{p["chunk"]}</chunk>' for i, p in enumerate(payloads, 1))
     body = f"{payloads[0]['before']}{chunks}{payloads[-1]['after']}"
-    reply = _complete(ep, BATCH_PROMPT.format(title=payloads[0]["title"], body=body,
-                                              count=len(payloads)),
+    prompt = BATCH_PROMPT.format(title=payloads[0]["title"], body=body, count=len(payloads))
+    reply = _complete(ep, redact_context(prompt),
                       120 * len(payloads) + 50, client,
                       system=BATCH_SYSTEM_PROMPT)
     reply = _THINK.sub("", reply).split("</think>")[-1]

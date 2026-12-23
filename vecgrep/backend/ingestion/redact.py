@@ -6,9 +6,10 @@ while leaving ordinary logs, code expressions, and placeholder values intact.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .adapters.base import Document
@@ -18,12 +19,12 @@ REDACTION_MASK = "[REDACTED]"
 _DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
 
 # High-confidence token and key block shapes.
+_PRIVATE_KEY = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+    re.DOTALL,
+)
 _TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # PEM private key blocks, whole.
-    re.compile(
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
-        re.DOTALL,
-    ),
+    _PRIVATE_KEY,
     # OpenAI / Anthropic style API keys.
     re.compile(r"\bsk-(?:ant-[a-z0-9]+-|proj-)?[A-Za-z0-9_-]{20,}\b"),
     # GitHub personal access and app tokens.
@@ -45,14 +46,15 @@ _OTPAUTH_SECRET_RE = re.compile(
 )
 
 # Named INI/config/env credential fields (keep key readable, mask real values).
-_NAMED_CREDENTIAL_RE = re.compile(
-    r"(?<![A-Za-z0-9_])"
-    r"(?P<key>"
+_NAMED_FIELD = (
     r"TwsTotpSecret|IbkrTotpSecret|TotpSecret|TotpSeed|TotpKey|"
     r"IbPassword|FixPassword|IbLoginId|FixLoginId|"
     r"TOTP_SECRET|TOTP_SEED|TWO_FACTOR_SECRET|OTP_SECRET|MFA_SECRET|"
     r"IBC_PASSWORD|IBKR_PASSWORD|IB_PASSWORD"
-    r")"
+)
+_NAMED_CREDENTIAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])"
+    rf"(?P<key>{_NAMED_FIELD})"
     r"(?P<sep>\s*[:=]\s*)"
     r"(?P<quote>['\"]?)"
     r"(?P<val>[^\s'\"`#;\\,\)\]}]+)"
@@ -62,11 +64,14 @@ _NAMED_CREDENTIAL_RE = re.compile(
 
 # Generic UPPER_SNAKE env-style credential assignments (requires '=' to avoid
 # matching ordinary prose sentences or type annotations).
+_ENV_FIELD = (
+    r"[A-Z][A-Z0-9_]*_(?:TOTP_SECRET|TOTP_SEED|OTP_SECRET|MFA_SECRET|"
+    r"API_KEY|API_SECRET|CLIENT_SECRET|PRIVATE_KEY|SECRET_KEY|"
+    r"ACCESS_TOKEN|REFRESH_TOKEN|PASSWORD)"
+)
 _ENV_CREDENTIAL_RE = re.compile(
     r"(?<![A-Za-z0-9_])"
-    r"(?P<key>[A-Z][A-Z0-9_]*_(?:TOTP_SECRET|TOTP_SEED|OTP_SECRET|MFA_SECRET|"
-    r"API_KEY|API_SECRET|CLIENT_SECRET|PRIVATE_KEY|SECRET_KEY|"
-    r"ACCESS_TOKEN|REFRESH_TOKEN|PASSWORD))"
+    rf"(?P<key>{_ENV_FIELD})"
     r"(?P<sep>\s*=\s*)"
     r"(?P<quote>['\"]?)"
     r"(?P<val>[^\s'\"`#;\\,\)\]}]+)"
@@ -159,13 +164,85 @@ def redact_secrets(text: str) -> str:
     return out
 
 
+_CREDENTIAL_FIELD = re.compile(rf"(?i:{_NAMED_FIELD})|{_ENV_FIELD}")
+
+
+def redact_context(text: str) -> str:
+    """Apply ingestion policy to generated text and previously queued context."""
+    return redact_secrets(text) if redaction_enabled() else text
+
+
+def _sensitive_key(key: Any) -> bool:
+    return isinstance(key, str) and bool(_CREDENTIAL_FIELD.fullmatch(key))
+
+
+def _metadata_value(value: Any, *, sensitive: bool = False) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _metadata_value(item, sensitive=sensitive or _sensitive_key(key))
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return type(value)(_metadata_value(item, sensitive=sensitive) for item in value)
+    if sensitive and value is not None and value != "":
+        return REDACTION_MASK
+    return redact_secrets(value) if isinstance(value, str) else value
+
+
+def _mask_frontmatter(text: str, meta: dict) -> str:
+    # The flat frontmatter parser also lifts indented fields into metadata.
+    # Mask both representations, including duplicate and multiline values.
+    end = text.find("\n---", 3)
+    if end < 0:
+        return text
+    safe = []
+    sensitive_indent = None
+    for line in text[:end].split("\n"):
+        key, sep, _ = line.partition(":")
+        indent = len(line) - len(line.lstrip())
+        if sensitive_indent is not None:
+            if indent > sensitive_indent or not (sep and key.strip().isidentifier()):
+                if sep and key.strip() in meta and key.strip() not in {"adapter", "path"}:
+                    meta[key.strip()] = REDACTION_MASK
+                continue
+            sensitive_indent = None
+        if sep and _sensitive_key(key.strip()):
+            sensitive_indent = indent
+            line = f"{key}: {REDACTION_MASK}"
+        safe.append(line)
+    return "\n".join(safe) + text[end:]
+
+
 def redact_document(doc: Document) -> Document:
-    """Return `doc` with secret-shaped text masked when redaction is enabled."""
-    if not redaction_enabled() or not doc.text:
-        return doc
-    cleaned = redact_secrets(doc.text)
-    if cleaned == doc.text:
+    """Mask content and parsed metadata before either enters a derived store."""
+    if not redaction_enabled():
         return doc
     from dataclasses import replace
 
-    return replace(doc, text=cleaned)
+    # Keep adapter-owned routing fields intact. A filename may resemble a token.
+    adapter = doc.metadata.get("adapter")
+    routing = {"adapter", "path"}
+    if adapter == "discord_jsonl":
+        routing.add("channel")
+    if adapter in {"image", "pdf"}:
+        routing.add("visual_original")
+    meta = {
+        key: value if key in routing else _metadata_value(value, sensitive=_sensitive_key(key))
+        for key, value in doc.metadata.items()
+    }
+    # Match entire PEM blocks before masking individual field headers.
+    text = doc.text
+    if adapter == "markdown" and text.startswith("---"):
+        text = _mask_frontmatter(_PRIVATE_KEY.sub(REDACTION_MASK, text), meta)
+    text = redact_secrets(text)
+    if text == doc.text and meta == doc.metadata:
+        return doc
+    source_id = doc.source_id
+    if adapter in {"chatgpt_export", "claude_export"}:
+        # ID-less conversations use the title as a fragment. Keep real IDs
+        # and paths stable without collapsing distinct masked titles together.
+        title = doc.metadata.get("title")
+        if title and title != meta["title"] and source_id == f"{meta.get('path')}#{title}":
+            fragment = hashlib.sha256(title.encode()).hexdigest()
+            source_id = f"{meta['path']}#{fragment}"
+    return replace(doc, source_id=source_id, text=text, metadata=meta)
