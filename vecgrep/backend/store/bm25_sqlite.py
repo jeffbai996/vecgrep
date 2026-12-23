@@ -9,15 +9,17 @@ quarters of the sidecar is payload, because payloads carry the surrounding
 context text.
 
 So moving only the scoring to FTS5 would save a fifth. This moves the whole
-thing: rows live on disk, SQLite memory-maps what it needs, and nothing is held
-across calls. FTS5 provides BM25 ranking natively, and the same tokeniser feeds
-it, so ranking semantics are preserved rather than approximated.
+thing: rows live on disk, SQLite memory-maps what it needs, and a bounded
+cache retains only numeric candidate windows across calls. FTS5 provides BM25
+ranking natively, and the same tokeniser feeds it, so ranking semantics are
+preserved rather than approximated.
 
 Nothing here is enabled by default. The pickle store remains the shipped
 backend until an equivalence run says this one ranks identically.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -25,6 +27,7 @@ import os
 import re
 import sqlite3
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from itertools import chain, islice
@@ -32,10 +35,8 @@ from pathlib import Path
 from typing import Any
 
 from vecgrep.backend.store.bm25_store import (
-    BM25_COVERAGE_MODE_DEFAULT,
-    BM25_COVERAGE_PENALTY_EXPONENT,
-    _coverage_factor,
     _required_coverage,
+    coverage_config,
     query_tokens,
     tokenize,
 )
@@ -69,6 +70,13 @@ BM25_MMAP_SIZE_BYTES = max(
 # cheap and a short result list is the failure we are avoiding.
 _OVERFETCH = 8
 _MIN_CANDIDATES = 200
+
+# Bound both the number of windows across all corpora and the rows per window.
+_MAX_WINDOWS = 128
+_MAX_WINDOW_ROWS = 1024
+_WindowKey = tuple[sqlite3.Connection, int, int, int, bytes]
+# Ranked (score, position) pairs, saturation flag, and unranked probe positions.
+_Window = tuple[tuple[tuple[float, int], ...], bool, tuple[int, ...]]
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS chunks (
@@ -436,6 +444,7 @@ class BM25SqliteStore:
         self._counts: dict[str, tuple[tuple[int, int, int, int, int, int] | None, int, bool, bool]] = {}
         self._lock = threading.RLock()
         self._bulk: set[str] = set()
+        self._windows: OrderedDict[_WindowKey, _Window] = OrderedDict()
 
     # ── connections ───────────────────────────────────────────────────────
     def _path(self, corpus: str) -> Path | None:
@@ -611,6 +620,10 @@ class BM25SqliteStore:
         with self._corpus_lock(corpus):
             with self._lock:
                 c = self._conns.pop(corpus, None)
+                if c is not None:
+                    for key in list(self._windows):
+                        if key[0] is c:
+                            del self._windows[key]
                 self._counts.pop(corpus, None)
             if c is not None:
                 c.close()
@@ -622,7 +635,7 @@ class BM25SqliteStore:
             self.close(n)
 
     # `evict` exists so callers written against the pickle store keep working.
-    # There is nothing resident to release, so it just drops the handle.
+    # Closing the handle also releases its candidate windows.
     evict = close
 
     def dirty_corpora(self) -> list[str]:
@@ -1046,6 +1059,21 @@ class BM25SqliteStore:
             stale.unlink(missing_ok=True)
 
     # ── search ────────────────────────────────────────────────────────────
+    @contextmanager
+    def _search_snapshot(
+        self, corpus: str, top_k: int, limit: int
+    ) -> Iterator[tuple[sqlite3.Connection, bool]]:
+        """Keep version checks, candidates and payloads on one SQLite snapshot."""
+        with self._corpus_lock(corpus):
+            conn = self._conn(corpus)
+            # An existing transaction can include changes that roll back.
+            if conn.in_transaction or top_k <= 0 or limit + top_k > _MAX_WINDOW_ROWS:
+                yield conn, False
+                return
+            with conn:
+                conn.execute("BEGIN")
+                yield conn, True
+
     def search(
         self,
         corpus: str,
@@ -1066,9 +1094,8 @@ class BM25SqliteStore:
         q_tokens = query_tokens(query)
         if not q_tokens:
             return []
-        with self._corpus_lock(corpus):
-            conn = self._conn(corpus)
-            limit = max(_MIN_CANDIDATES, top_k * _OVERFETCH)
+        limit = max(_MIN_CANDIDATES, top_k * _OVERFETCH)
+        with self._search_snapshot(corpus, top_k, limit) as (conn, cacheable):
             _, has_inactive, has_expiry = self._corpus_stats_locked(corpus, conn)
             clauses, source_params, all_pushed = _compile_sql_filter_clauses(
                 source_ids=source_ids,
@@ -1157,27 +1184,26 @@ class BM25SqliteStore:
                     by_pos[int(pos)] = (str(cid), str(tokens), float(score))
                 return by_pos, saturated
 
+            def _coverage_settings() -> tuple[str, float, bool, int]:
+                if not apply_coverage:
+                    return "", 1.0, True, 0
+                mode, exp, disabled = coverage_config()
+                needed = 0 if disabled or mode == "penalty" else _required_coverage(len(unique_tokens))
+                return mode, exp, disabled, needed
+
             def _rank_candidates(
                 by_pos: dict[int, tuple[str, str, float]],
-            ) -> list[tuple[float, str, int]]:
+                settings: tuple[str, float, bool, int],
+            ) -> tuple[tuple[float, int], ...]:
                 ranked: list[tuple[float, str, int]] = []
-                disable_cov = (not apply_coverage) or os.environ.get("VECGREP_BM25_DISABLE_COVERAGE_FILTER") == "1"
+                mode, exp, disable_cov, needed = settings
                 if disable_cov:
                     for pos, (cid, _tokens, score) in by_pos.items():
                         ranked.append((-float(score), cid, pos))
                 else:
                     q_set = frozenset(q_tokens)
                     n_q = len(q_set)
-                    mode = os.environ.get(
-                        "VECGREP_BM25_COVERAGE_MODE", BM25_COVERAGE_MODE_DEFAULT
-                    ).lower()
                     if mode == "penalty":
-                        exp = float(
-                            os.environ.get(
-                                "VECGREP_BM25_COVERAGE_PENALTY_EXPONENT",
-                                BM25_COVERAGE_PENALTY_EXPONENT,
-                            )
-                        )
                         factors = [
                             1.0 if m == n_q else (m / n_q) ** exp
                             for m in range(n_q + 1)
@@ -1188,7 +1214,6 @@ class BM25SqliteStore:
                                 continue
                             ranked.append((-float(score) * factors[matched], cid, pos))
                     else:
-                        needed = _required_coverage(n_q)
                         for pos, (cid, tokens, score) in by_pos.items():
                             matched = len(q_set.intersection(tokens.split()))
                             if matched == 0 or matched < needed:
@@ -1198,68 +1223,97 @@ class BM25SqliteStore:
                 # time. FTS5 would otherwise hand back rowid order, which is insertion
                 # order, which changes when a corpus is rebuilt.
                 ranked.sort(key=lambda r: (-r[0], r[1]))
-                return ranked
+                return tuple((score, pos) for score, _, pos in ranked)
 
             def _hydrate_winners(
-                ranked: list[tuple[float, str, int]],
+                ranked: tuple[tuple[float, int], ...],
                 *,
                 apply_filter: bool,
             ) -> tuple[list[tuple[str, float, dict]], bool]:
-                if not ranked:
-                    return [], False
-                if not apply_filter or payload_filter is None:
-                    winners = ranked[:top_k]
-                    win_positions = [pos for _, _, pos in winners]
-                    placeholders = ",".join("?" for _ in win_positions)
-                    payload_rows = conn.execute(
-                        f"SELECT pos, payload FROM chunks WHERE pos IN ({placeholders})",
-                        win_positions,
-                    ).fetchall()
-                    payload_by_pos = {
-                        int(pos): json.loads(raw_payload)
-                        for pos, raw_payload in payload_rows
-                    }
-                    return [
-                        (cid, s, payload_by_pos[pos])
-                        for s, cid, pos in winners
-                        if pos in payload_by_pos
-                    ], False
-
+                # Read IDs and payloads afresh even on a cache hit. Callers can
+                # mutate the returned dicts and eligibility can change with time.
+                check = payload_filter if apply_filter else None
+                if check is None:
+                    ranked = ranked[:top_k]
                 out: list[tuple[str, float, dict]] = []
                 any_rejected = False
                 batch_size = max(top_k, 64)
                 for start in range(0, len(ranked), batch_size):
                     batch = ranked[start : start + batch_size]
-                    batch_positions = [pos for _, _, pos in batch]
-                    placeholders = ",".join("?" for _ in batch_positions)
-                    payload_rows = conn.execute(
-                        f"SELECT pos, payload FROM chunks WHERE pos IN ({placeholders})",
-                        batch_positions,
-                    ).fetchall()
-                    payload_by_pos = {
-                        int(pos): json.loads(raw_payload)
-                        for pos, raw_payload in payload_rows
-                    }
-                    for s, cid, pos in batch:
-                        payload = payload_by_pos.get(pos)
-                        if payload is None:
+                    positions = [pos for _, pos in batch]
+                    placeholders = ",".join("?" for _ in positions)
+                    rows = conn.execute(
+                        f"SELECT pos, cid, payload FROM chunks WHERE pos IN ({placeholders})",
+                        positions,
+                    )
+                    by_row = {pos: (str(cid), raw) for pos, cid, raw in rows}
+                    for score, pos in batch:
+                        if pos not in by_row:
                             continue
-                        if payload_filter(payload):
-                            out.append((cid, s, payload))
-                            if len(out) >= top_k:
-                                return out, any_rejected
-                        else:
-                            any_rejected = True
+                        cid, raw = by_row[pos]
+                        payload = json.loads(raw)
+                        if check is not None:
+                            if payload is None:
+                                continue
+                            if not check(payload):
+                                any_rejected = True
+                                continue
+                        out.append((cid, score, payload))
+                        if check is not None and len(out) >= top_k:
+                            return out, any_rejected
                 return out, any_rejected
+
+            def _candidate_window() -> _Window:
+                # data_version changes for commits by other connections only.
+                # total_changes covers local writes and schema_version covers DDL.
+                # Never reuse or publish a transaction's uncommitted view.
+                key = None
+                settings = None
+                if cacheable:
+                    try:
+                        settings = _coverage_settings()
+                    except (ValueError, OverflowError):
+                        # As on an uncached search, a malformed coverage setting
+                        # only matters if FTS actually finds rows to rank.
+                        pass
+                if settings is not None:
+                    # Hash the actual SQL inputs (including resolved relative
+                    # dates) so neither query text nor filter values are retained.
+                    inputs = (q_tokens, base_clause, source_params, top_k, apply_coverage, settings)
+                    digest = hashlib.sha256(json.dumps(inputs, ensure_ascii=False).encode()).digest()
+                    key = (
+                        conn,
+                        conn.total_changes,
+                        conn.execute("PRAGMA data_version").fetchone()[0],
+                        conn.execute("PRAGMA schema_version").fetchone()[0],
+                        digest,
+                    )
+                    with self._lock:
+                        cached = self._windows.get(key)
+                        if cached is not None:
+                            self._windows.move_to_end(key)
+                            return cached
+
+                by_pos, saturated = _fetch_fts_candidates(base_clause)
+                if not by_pos:
+                    return (), False, ()
+                ranked = _rank_candidates(by_pos, settings or _coverage_settings())
+                probes: tuple[int, ...] = ()
+                if saturated and len(ranked) < len(by_pos):
+                    ranked_pos = {pos for _, pos in ranked}
+                    probes = tuple(islice((pos for pos in by_pos if pos not in ranked_pos), 16))
+                window = ranked, saturated, probes
+                if key is not None and ranked:
+                    with self._lock:
+                        self._windows[key] = window
+                        if len(self._windows) > _MAX_WINDOWS:
+                            self._windows.popitem(last=False)
+                return window
 
             # Fast two-stage path: evaluate FTS5 without the Python payload UDF
             # in WHERE so SQLite does not deserialize every matching row across
             # a 200k-chunk table before ORDER BY bm25(chunks_fts) LIMIT 400.
-            by_pos, saturated = _fetch_fts_candidates(base_clause)
-            if not by_pos:
-                return []
-
-            ranked = _rank_candidates(by_pos)
+            ranked, saturated, probe_pos = _candidate_window()
             results, any_rejected = _hydrate_winners(ranked, apply_filter=True)
             if payload_filter is None or len(results) >= top_k or not saturated:
                 return results
@@ -1269,18 +1323,15 @@ class BM25SqliteStore:
             # 400-row window if at least one candidate in the unfiltered window
             # was rejected by payload_filter. If ranked had no rejections, probe
             # a small sample of unranked positions before paying for a full UDF scan.
-            if not any_rejected:
-                ranked_pos = {pos for _, _, pos in ranked}
-                probe_pos = [pos for pos in by_pos if pos not in ranked_pos][:16]
-                if probe_pos:
-                    placeholders = ",".join("?" for _ in probe_pos)
-                    for (_pos, raw_payload) in conn.execute(
-                        f"SELECT pos, payload FROM chunks WHERE pos IN ({placeholders})",
-                        probe_pos,
-                    ).fetchall():
-                        if not payload_filter(json.loads(raw_payload)):
-                            any_rejected = True
-                            break
+            if not any_rejected and probe_pos:
+                placeholders = ",".join("?" for _ in probe_pos)
+                for (_pos, raw_payload) in conn.execute(
+                    f"SELECT pos, payload FROM chunks WHERE pos IN ({placeholders})",
+                    probe_pos,
+                ).fetchall():
+                    if not payload_filter(json.loads(raw_payload)):
+                        any_rejected = True
+                        break
             if not any_rejected:
                 return results
 
@@ -1357,7 +1408,7 @@ class BM25SqliteStore:
 
                 if not filtered_by_pos:
                     return []
-                filtered_ranked = _rank_candidates(filtered_by_pos)
+                filtered_ranked = _rank_candidates(filtered_by_pos, _coverage_settings())
                 filtered_results, _ = _hydrate_winners(filtered_ranked, apply_filter=False)
                 return filtered_results
             finally:
