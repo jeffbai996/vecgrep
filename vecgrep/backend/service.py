@@ -4007,18 +4007,22 @@ class VecgrepService:
         # With the dense channel down, BM25 is the only evidence: keep it all.
         required_terms = 0 if vector_failed else min_should_match(len(unique_q))
         has_lexical_evidence = False
+        has_joint_evidence = False
         for rank, (cid, score, payload) in enumerate(bm25_hits):
             dt = _chunk_words(cid, payload)
             n_exact, n_morph, eff_cov = lexical_coverage(unique_q, dt, allow_morph=True)
             has_code = _has_query_code(structured_codes, payload)
+            meets_minimum = n_exact + n_morph >= required_terms
             if (
-                n_exact + n_morph < required_terms
+                not meets_minimum
                 and cid not in vector_score_by_id
                 and not has_code
             ):
                 continue
             if eff_cov >= BM25_LONG_QUERY_COVERAGE or has_code:
                 has_lexical_evidence = True
+            if meets_minimum and vec_pct_by_id.get(cid, 0.0) >= RELEVANCE_RELATED_PCT:
+                has_joint_evidence = True
             if max_bm25 > 0.0:
                 bm25_rel = max(0.0, min(1.0, score / max_bm25))
                 bm25_quality = eff_cov * (
@@ -4042,14 +4046,16 @@ class VecgrepService:
             bm25_score_by_id[cid] = score
             bm25_rank_by_id[cid] = rank + 1
 
-        # Cross-channel abstention: when both retrievers ran cleanly with the
-        # noise floor active, if every dense hit is "weak" (< RELEVANCE_RELATED_PCT)
-        # and no candidate clears the lexical coverage bar or matches a queried
-        # code/symbol definition, neither channel found credible evidence here.
+        # For long prose, a below-center cosine can reflect a single incidental
+        # word. Accept that borderline band only when the SAME related chunk
+        # meets the lexical minimum. Strong lexical or semantic matches can
+        # still stand alone, including paraphrases with no words in common.
+        needs_support = gate_lexical and required_terms > 0 and not has_joint_evidence
+        dense_threshold = 50.0 if needs_support else RELEVANCE_RELATED_PCT
         if (
             not vector_failed
             and _cosine_floor(corpus.embed_model) > 0.0
-            and max_vec_pct < RELEVANCE_RELATED_PCT
+            and max_vec_pct < dense_threshold
             and not has_lexical_evidence
             and not (
                 symbols
@@ -4121,11 +4127,7 @@ class VecgrepService:
             # vector mode — same chunk, same query. matched_by already tells a
             # caller both retrievers fired; it does not need to be smuggled
             # into the percentage.
-            cos_pct = (
-                _cosine_to_pct(vector_score_by_id[cid], center=cal_center, slope=cal_slope)
-                if cid in vector_score_by_id
-                else None
-            )
+            cos_pct = vec_pct_by_id.get(cid)
             bm_pct = None
             if max_bm25 > 0 and cid in bm25_score_by_id:
                 ratio = bm25_score_by_id[cid] / max_bm25
