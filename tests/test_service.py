@@ -702,6 +702,88 @@ def test_reconcile_leaves_a_present_source_alone(svc, make_doc):
     assert str(keep) in corpus.sources
 
 
+def test_doctor_refuses_mass_loss_before_recount_or_bm25_repair(persistent_svc, make_doc):
+    svc = persistent_svc
+    root = make_doc("archive/retired.md", "---\nstatus: retired\n---\nPrivate record.").parent
+    for i in range(50):
+        make_doc(f"archive/{i}.md", f"Searchable archive record {i}.")
+    svc.index(str(root), "notes")
+    before = svc.registry.get("notes")
+    assert len(before.sources) == 51
+    root.rename(root.with_name("offline"))
+    root.mkdir()
+    svc.store.delete_by_source(_collection_for("notes"), before.sources[0])
+
+    actions = svc.reconcile(reindex=True, corpora={"notes"})
+    assert svc.registry.get("notes") == before
+    assert svc.bm25.count("notes") == 51
+    assert svc.store.count(_collection_for("notes")) == 50
+    assert actions == [{"corpus": "notes", "kind": "source_loss_guard",
+                        "action": "purge_refused", "refused": 51}]
+    issues = svc.diagnose(corpora={"notes"})
+    assert any(i["kind"] == "source_loss_guard" and not i["fixable"] for i in issues)
+    assert str(root) not in repr((issues, actions))
+
+
+@pytest.mark.parametrize("change", ["unmount", "missing", "stat", "restored", "deleted"])
+def test_doctor_rechecks_under_write_lock(persistent_svc, make_doc, monkeypatch, change):
+    svc = persistent_svc
+    dead = make_doc("docs/dead.md", "Original evidence should survive uncertainty.")
+    make_doc("docs/live.md", "This document remains registered.")
+    svc.index(str(dead.parent), "notes")
+    dead.unlink()
+    diagnose = svc.diagnose
+
+    def stale_diagnosis(**kwargs):
+        issues = diagnose(**kwargs)
+        assert [issue["kind"] for issue in issues] == ["orphaned_source"]
+        if change in {"unmount", "missing"}:
+            dead.parent.rename(dead.parent.with_name("offline"))
+            if change == "unmount":
+                dead.parent.mkdir()
+        elif change == "stat":
+            stat = Path.stat
+
+            def denied(path, *args, **kw):
+                if path == dead:
+                    raise PermissionError("access denied")
+                return stat(path, *args, **kw)
+
+            monkeypatch.setattr(Path, "stat", denied)
+        elif change == "restored":
+            dead.write_text("Restored evidence.")
+        else:
+            svc.delete_source("notes", str(dead))
+        return issues
+
+    monkeypatch.setattr(svc, "diagnose", stale_diagnosis)
+    actions = svc.reconcile(reindex=True)
+    assert not any(a["action"] == "purged" for a in actions)
+    expected = 1 if change == "deleted" else 2
+    assert len(svc.registry.get("notes").sources) == expected
+    assert svc.bm25.count("notes") == svc.store.count(_collection_for("notes")) == expected
+    if change in {"unmount", "missing", "stat"}:
+        assert actions[0]["action"] == "purge_refused"
+
+
+@pytest.mark.parametrize("doctor", [False, True])
+def test_verified_last_file_removal_from_same_directory(svc, make_doc, doctor):
+    file = make_doc("folder/only.md", "The only document in this directory.")
+    svc.index(str(file), "notes")
+    file.unlink()
+    if doctor:
+        assert svc.reconcile(reindex=True) == [
+            {"corpus": "notes", "kind": "orphaned_source", "action": "purged",
+             "source_id": str(file)}
+        ]
+    else:
+        failed = []
+        svc.index(str(file.parent), "notes", failed=failed)
+        assert not failed
+    assert not svc.registry.get("notes").sources
+    assert svc.bm25.count("notes") == svc.store.count(_collection_for("notes")) == 0
+
+
 def test_url_sources_are_never_treated_as_orphans(svc, make_doc):
     """A URL can't be stat'd; treating an unreachable one as deleted would
     purge real data on a network blip."""

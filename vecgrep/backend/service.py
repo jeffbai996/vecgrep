@@ -14,12 +14,13 @@ import logging
 import math
 import os
 import re
+import stat
 import threading
 import time
 import uuid
 import weakref
 from bisect import bisect_left, bisect_right
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -721,6 +722,10 @@ class VecgrepService:
             None if ephemeral else self.settings.home / "mutations"
         )
         self._backend_cache: dict[str, EmbedBackend] = {}
+        # A previous successful index can verify the last unlink in an
+        # otherwise empty directory. After restart (or eviction), require a
+        # surviving registered sibling instead. Never learn from an empty scan.
+        self._indexed_dirs: dict[str, OrderedDict[Path, tuple[int, int]]] = {}
         self._backend_cache_lock = threading.RLock()
         self._search_runtime_instance: _SearchRuntime | None = None
         # Source-level explorer catalogs live in a compact, disposable SQLite
@@ -1181,28 +1186,18 @@ class VecgrepService:
                 queue = VisualQueue(self.settings.home / "visual" / "queue.db")
                 if not queue.allows_delivery(source, corpus_name, visual_key):
                     raise CorpusError("Visual delivery was cancelled or its source changed")
-            result = self._index_locked(
+            return self._index_locked(
                 source,
                 corpus_name,
                 chunker_name,
                 force,
                 include,
+                prune_directory=True,
                 refresh=refresh,
                 prewarmed_chunks=prewarmed_chunks,
                 prewarmed_vectors=prewarmed_vectors,
                 **kwargs,
             )
-            self._retire_other_spellings(source, corpus_name)
-            root = Path(source)
-            if root.is_dir() and self.registry.has(corpus_name):
-                # Only absent local files under this explicitly indexed root
-                # are removed. An unreadable/ignored existing file is retained.
-                root = root.resolve()
-                for sid in list(self.registry.get(corpus_name).sources):
-                    candidate = Path(sid.partition("#")[0])
-                    if candidate.is_absolute() and candidate.is_relative_to(root) and not candidate.exists():
-                        self.delete_source(corpus_name, sid)
-            return result
 
     def index_many(
         self,
@@ -1262,7 +1257,6 @@ class VecgrepService:
                                 prewarmed_chunks=prewarmed_chunks,
                                 prewarmed_vectors=prewarmed_vectors,
                             )
-                            self._retire_other_spellings(src, corpus_name)
                         except (AdapterError, CorpusError) as exc:
                             if failed is not None:
                                 failed.append(f"{src}: {exc}")
@@ -1339,6 +1333,7 @@ class VecgrepService:
         force: bool = False,
         include: str | None = None,
         *,
+        prune_directory: bool = False,
         bypass_embed_cache: bool | None = None,
         update_bm25: bool = True,
         update_registry: bool = True,
@@ -1371,16 +1366,37 @@ class VecgrepService:
 
         # Directories don't have a single adapter — they walk and dispatch
         # per-file in _expand. Only resolve an adapter for non-directory sources.
-        is_dir = (
-            not source.startswith(("http://", "https://"))
-            and Path(source).is_dir()
-        )
-        adapter = None if is_dir else detect_adapter(source)()
+        root = None
+        root_id = None
+        inventory = _SourceInventory()
+        known_dirs = self._indexed_dirs.setdefault(corpus_name, OrderedDict())
+        if not source.startswith(("http://", "https://")):
+            path = Path(source)
+            try:
+                info = path.stat()
+                if stat.S_ISDIR(info.st_mode):
+                    root = path.resolve(strict=True)
+                    root_id = (info.st_dev, info.st_ino)
+            except (OSError, RuntimeError, ValueError) as exc:
+                # Preserve the adapter error for a missing individual source.
+                # A formerly indexed directory can still be identified by its
+                # registered descendants even when it cannot be resolved.
+                if self.registry.has(corpus_name):
+                    prefix = str(path.absolute()) + os.sep
+                    count = sum(s.startswith(prefix) for s in self.registry.get(corpus_name).sources)
+                    if count:
+                        return _refuse_index(failed, count, "root_unavailable")
+                raise AdapterError(f"Cannot access source: {source}") from exc
+        adapter = None if root is not None else detect_adapter(source)()
 
         # Resolve corpus or create on the fly using current backend.
         is_new_corpus = False
         if self.registry.has(corpus_name):
             corpus = self.registry.get(corpus_name)
+            if root is not None:
+                inventory = _source_inventory(corpus, known_dirs, root)
+                if inventory.reason:
+                    return _refuse_index(failed, inventory.refused, inventory.reason)
             if corpus.chunker != chunker_name:
                 raise CorpusError(
                     f"Corpus '{corpus_name}' uses chunker '{corpus.chunker}', "
@@ -1444,7 +1460,22 @@ class VecgrepService:
             total_docs = 0
             total_chunks = 0
             skipped = 0
-            docs = _expand(source, adapter, include=include, exclude_dir=self.registry.sources_dir)
+            try:
+                docs = _expand(
+                    source, adapter, include=include, exclude_dir=self.registry.sources_dir,
+                    inventory=inventory if root is not None else None, failed=failed,
+                )
+            except OSError:
+                if root is None:
+                    raise
+                return _refuse_index(failed, inventory.refused, "incomplete_walk")
+            if root is not None and (inventory.reason or _directory_id(Path(source)) != root_id):
+                return _refuse_index(failed, inventory.refused, inventory.reason or "root_changed")
+            # Take identities before publishing new records. A replacement
+            # mount must never serve as proof of its predecessor's absence.
+            parents = {_source_path(doc.source_id).parent for doc in docs
+                       if os.path.isabs(doc.source_id)}
+            identities = {parent: _directory_id(parent) for parent in parents}
             # A multi-source index (a directory) defers the BM25 sidecar write to
             # the end of the batch: persisting per source re-pickled the whole
             # growing index N times (O(N^2) bytes -- see BM25Store.bulk).
@@ -1993,6 +2024,33 @@ class VecgrepService:
             # deliberately defer registry publication until a whole repair ends.
             if update_registry and total_docs == 0 and self.registry.has(corpus_name):
                 corpus = self.registry.get(corpus_name)
+
+            if root is not None and prune_directory and inventory.missing:
+                # Indexing may take minutes. Do not use a stale observation
+                # or grow the deletion set to include newly missing sources.
+                check = _source_inventory(self.registry.get(corpus_name), known_dirs, root)
+                if (check.reason or _directory_id(Path(source)) != root_id
+                        or check.missing != inventory.missing
+                        or check.parents != inventory.parents):
+                    _refuse_index(failed, check.refused, check.reason or "inventory_changed")
+                else:
+                    for done, sid in enumerate(inventory.missing):
+                        if not inventory.still_absent(sid):
+                            _refuse_index(failed, inventory.refused - done, "inventory_changed")
+                            break
+                        self.delete_source(corpus_name, sid)
+            elif root is None and (total_docs or skipped):
+                self._retire_other_spellings(source, corpus_name)
+
+            if total_docs or skipped:
+                for parent, identity in identities.items():
+                    if identity is not None:
+                        if root is not None:
+                            known_dirs[parent] = identity
+                        else:
+                            known_dirs.setdefault(parent, identity)
+                        if len(known_dirs) > 4096:
+                            known_dirs.popitem(last=False)
 
             # Restore the bypass flag for subsequent calls (other corpora etc.)
             if prev_bypass is not None and isinstance(backend, CachedBackend):
@@ -4341,9 +4399,7 @@ class VecgrepService:
                 "corpus_target": _journal_corpus(target),
             })
             self.store.delete_by_source(collection, source_id)
-            record = self.mutations.read(corpus_name) or {}
-            record["phase"] = "qdrant_done"
-            self.mutations.write(record)
+            self.mutations.advance_phase(corpus_name, "qdrant_done")
             self.bm25.delete_by_source(corpus.name, source_id)
             catalog_sync_ok = (
                 self.explorer_store.generation(corpus.name)
@@ -4360,8 +4416,7 @@ class VecgrepService:
                 )
             with self._explorer_cache_lock:
                 self._explorer_cache.pop(corpus.name, None)
-            record["phase"] = "bm25_done"
-            self.mutations.write(record)
+            self.mutations.advance_phase(corpus_name, "bm25_done")
             target.doc_count = len(target.sources)
             target.chunk_count = self.store.count(collection)
             target.updated_at = time.time()
@@ -4380,8 +4435,7 @@ class VecgrepService:
                         corpus_name,
                         exc,
                     )
-            record["phase"] = "registry_done"
-            self.mutations.write(record)
+            self.mutations.advance_phase(corpus_name, "registry_done")
             self.mutations.finish(corpus_name)
 
     def discovery_corpus(self, name: str) -> Corpus:
@@ -4438,10 +4492,10 @@ class VecgrepService:
             Always fixable (recount, or re-index if sources exist).
           - "orphan_collection": a vecgrep__* collection with points but no
             registry entry — searchable via Qdrant but invisible to the app.
-          - "orphaned_source": a registered source whose file no longer exists.
-            Its chunks are still indexed, so a deleted document keeps being
-            returned as a live answer. Always fixable — the fix is to purge it
+          - "orphaned_source": a verified missing file, eligible for purge
             from both backends. Carries an extra "source_id" key.
+          - "source_loss_guard": uncertain inventory or excessive loss. No
+            automatic repairs until verified. Reports counts without paths.
           - "source_path_aliases": multiple registered IDs resolve to the same
             existing file. Carries "groups" and "extra_sources". Requires manual
             canonical-coverage verification before deleting legacy IDs.
@@ -4478,6 +4532,15 @@ class VecgrepService:
                 majority[backend] = max(set(models), key=models.count)
 
         for name, c in registered.items():
+            inventory = _source_inventory(c, self._indexed_dirs.get(name, {}))
+            if inventory.reason:
+                issues.append({
+                    "corpus": name,
+                    "kind": "source_loss_guard",
+                    "detail": f"refused={inventory.refused} reason={inventory.reason}",
+                    "refused": inventory.refused,
+                    "fixable": False,
+                })
             want = majority.get(c.embed_backend)
             if want is not None and c.embed_model != want:
                 issues.append({
@@ -4491,31 +4554,23 @@ class VecgrepService:
             live = self.store.count(_collection_for(name))
             if live == 0 and c.chunk_count > 0:
                 srcs = list(c.sources or [])
-                have = [s for s in srcs if _source_exists(s)]
+                have = len(srcs) - inventory.refused
                 issues.append({
                     "corpus": name,
                     "kind": "missing_collection",
                     "detail": f"registry has {c.chunk_count} chunks, vector store has 0"
-                              + (f"; {len(have)}/{len(srcs)} sources on disk" if srcs else "; no source paths recorded"),
-                    "fixable": bool(srcs) and len(have) == len(srcs),
+                              + (f"; {have}/{len(srcs)} sources available" if srcs else "; no source paths recorded"),
+                    "fixable": bool(srcs) and have == len(srcs) and not inventory.reason,
                 })
             elif live != c.chunk_count:
                 issues.append({
                     "corpus": name,
                     "kind": "count_drift",
                     "detail": f"registry {c.chunk_count} vs vector store {live}",
-                    "fixable": True,
+                    "fixable": not inventory.reason,
                 })
-            # A source the indexer recorded, whose file has since been
-            # deleted. Nothing in the write path notices this: an ingest
-            # pipeline unlinks the file and vecgrep is never told, so the
-            # chunks outlive the document they came from. Observed in a live
-            # deployment: a deleted document was still the top hit at 94.4%
-            # for a question it should no longer have answered, and 198 such
-            # points across 24 dead files had to be removed by hand.
-            # Reported per source so a purge names exactly what it removes.
-            for src_id in (c.sources or []):
-                if not _source_exists(src_id):
+            if not inventory.reason:
+                for src_id in inventory.missing:
                     issues.append({
                         "corpus": name,
                         "kind": "orphaned_source",
@@ -4545,7 +4600,7 @@ class VecgrepService:
                         "corpus": name,
                         "kind": "missing_bm25",
                         "detail": f"registry has {c.chunk_count} chunks but the BM25 index is absent",
-                        "fixable": live > 0,
+                        "fixable": live > 0 and not inventory.reason,
                     })
                 elif live > 0:
                     bm25_count = self.bm25.count(name)
@@ -4554,7 +4609,7 @@ class VecgrepService:
                             "corpus": name,
                             "kind": "bm25_count_drift",
                             "detail": f"vector store {live} vs BM25 {bm25_count}",
-                            "fixable": True,
+                            "fixable": not inventory.reason,
                         })
 
         # Orphan collections: in Qdrant under our prefix, absent from registry.
@@ -4620,77 +4675,129 @@ class VecgrepService:
                         chunks_done=self.store.count(_collection_for(corpus.name)),
                         active=True,
                     )
-            # Commit registry health only after every source has completed.
-            corpus.chunk_count = self.store.count(_collection_for(corpus.name))
-            corpus.doc_count = len(corpus.sources)
-            corpus.updated_at = time.time()
-            self.registry.upsert(corpus)
-            self._record_recovery_progress(
-                corpus,
-                source_done=len(sources),
-                sources_total=len(sources),
-                chunks_done=corpus.chunk_count,
-                active=False,
-            )
+            # Publish health against the current sources only. Another
+            # writer may have changed this corpus between recovered files.
+            with self.locks.write(corpus.name):
+                current = self.registry.get(corpus.name)
+                check = _source_inventory(current, self._indexed_dirs.get(corpus.name, {}))
+                if current.sources != sources or check.reason or check.missing:
+                    raise CorpusError("Sources changed during reindex. Verify the corpus before retrying.")
+                # Commit registry health only after every source has completed.
+                current.chunk_count = self.store.count(_collection_for(current.name))
+                current.doc_count = len(current.sources)
+                current.updated_at = time.time()
+                self.registry.upsert(current)
+                self._record_recovery_progress(
+                    current,
+                    source_done=len(sources),
+                    sources_total=len(sources),
+                    chunks_done=current.chunk_count,
+                    active=False,
+                )
 
         rebuild_bm25_only = self._rebuild_bm25_from_store
 
         actions: list[dict] = []
+
+        def refuse(name: str, count: int) -> None:
+            actions.append({"corpus": name, "kind": "source_loss_guard",
+                            "action": "purge_refused", "refused": count})
+
+        grouped: dict[str, list[dict]] = {}
         for issue in self.diagnose(corpora=corpora):
-            name, kind = issue["corpus"], issue["kind"]
-            if kind == "count_drift":
-                c = self.registry.get(name)
-                sources = list(c.sources or [])
-                all_sources_exist = bool(sources) and all(_source_exists(src) for src in sources)
-                live = self.store.count(_collection_for(name))
-                if reindex and live < c.chunk_count and all_sources_exist:
-                    rebuild_qdrant_only(c)
-                    action = "reindexed"
-                else:
-                    c.chunk_count = live
-                    c.updated_at = time.time()
-                    self.registry.upsert(c)
-                    action = "recounted"
-                actions.append({"corpus": name, "kind": kind, "action": action})
-            elif kind == "missing_collection":
-                if reindex and issue["fixable"]:
-                    c = self.registry.get(name)
-                    rebuild_qdrant_only(c)
-                    actions.append({"corpus": name, "kind": kind, "action": "reindexed"})
-                else:
-                    actions.append({"corpus": name, "kind": kind, "action": "needs_reindex"})
-            elif kind in {"missing_bm25", "bm25_count_drift"}:
-                if kind == "bm25_count_drift":
-                    live = self.store.count(_collection_for(name))
-                    if self.bm25.count(name) == live:
-                        # An earlier count-drift repair in this same pass may
-                        # already have restored Qdrant to the sidecar's count.
-                        continue
-                if issue["fixable"]:
-                    rebuild_bm25_only(self.registry.get(name))
-                    actions.append({"corpus": name, "kind": kind, "action": "rebuilt_bm25"})
-                else:
-                    actions.append({"corpus": name, "kind": kind, "action": "needs_reindex"})
-            elif kind == "orphaned_source":
-                # delete_source drops Qdrant points AND BM25 entries under one
-                # write lock with a mutation-journal record, so an interrupted
-                # purge resumes instead of leaving the half-purged state —
-                # which is the worst one: vectors gone, BM25 still serving the
-                # dead document at a plausible mid rank that reads as real.
-                self.delete_source(name, issue["source_id"])
-                actions.append({
-                    "corpus": name,
-                    "kind": kind,
-                    "source_id": issue["source_id"],
-                    "action": "purged",
-                })
-            elif kind == "source_path_aliases":
-                actions.append({
-                    "corpus": name, "kind": kind,
-                    "action": "needs_source_deduplication",
-                })
-            else:  # orphan_collection
-                actions.append({"corpus": name, "kind": kind, "action": "needs_manual_index"})
+            grouped.setdefault(issue["corpus"], []).append(issue)
+        for name, issues in grouped.items():
+            blocked = next((i for i in issues if i["kind"] == "source_loss_guard"), None)
+            if blocked:
+                refuse(name, blocked["refused"])
+                continue
+            # Diagnosis is a snapshot, never authorization. Recheck the whole
+            # raw corpus under admission before recounting, rebuilding BM25,
+            # reindexing or purging. Nested index/delete calls are reentrant.
+            rebuild = None
+            with self.locks.write(name):
+                self._recover_corpus_locked(name)
+                if not self.registry.has(name):
+                    if any(i["kind"] == "orphan_collection" for i in issues):
+                        actions.append({"corpus": name, "kind": "orphan_collection",
+                                        "action": "needs_manual_index"})
+                    continue
+                inventory = _source_inventory(self.registry.get(name), self._indexed_dirs.get(name, {}))
+                if inventory.reason:
+                    refuse(name, inventory.refused)
+                    continue
+                for issue in issues:
+                    kind = issue["kind"]
+                    if kind == "count_drift":
+                        c = self.registry.get(name)
+                        sources = list(c.sources or [])
+                        all_sources_exist = bool(sources) and not inventory.missing
+                        live = self.store.count(_collection_for(name))
+                        if reindex and live < c.chunk_count and all_sources_exist:
+                            rebuild = c
+                            action = "reindexed"
+                        else:
+                            c.chunk_count = live
+                            c.updated_at = time.time()
+                            self.registry.upsert(c)
+                            action = "recounted"
+                        actions.append({"corpus": name, "kind": kind, "action": action})
+                    elif kind == "missing_collection":
+                        if reindex and issue["fixable"] and not inventory.missing:
+                            c = self.registry.get(name)
+                            rebuild = c
+                            actions.append({"corpus": name, "kind": kind, "action": "reindexed"})
+                        else:
+                            actions.append({"corpus": name, "kind": kind, "action": "needs_reindex"})
+                    elif kind in {"missing_bm25", "bm25_count_drift"}:
+                        if rebuild is not None:
+                            continue  # Recheck against the completed vector index below.
+                        live = self.store.count(_collection_for(name))
+                        if not live and not self.registry.get(name).chunk_count:
+                            # Removing the final source obsoletes this issue.
+                            continue
+                        if kind == "bm25_count_drift" and self.bm25.count(name) == live:
+                            # An earlier repair already restored the count.
+                            continue
+                        if issue["fixable"]:
+                            rebuild_bm25_only(self.registry.get(name))
+                            actions.append({"corpus": name, "kind": kind, "action": "rebuilt_bm25"})
+                        else:
+                            actions.append({"corpus": name, "kind": kind, "action": "needs_reindex"})
+                    elif kind == "orphaned_source":
+                        sid = issue["source_id"]
+                        if sid not in inventory.missing:
+                            # Restored on disk or already removed by another writer.
+                            continue
+                        if not inventory.still_absent(sid):
+                            refuse(name, len(inventory.missing))
+                            break
+                        self.delete_source(name, sid)
+                        del inventory.missing[sid]
+                        actions.append({
+                            "corpus": name,
+                            "kind": kind,
+                            "source_id": issue["source_id"],
+                            "action": "purged",
+                        })
+                    elif kind == "source_path_aliases":
+                        actions.append({
+                            "corpus": name, "kind": kind,
+                            "action": "needs_source_deduplication",
+                        })
+                    else:  # orphan_collection
+                        actions.append({"corpus": name, "kind": kind, "action": "needs_manual_index"})
+            if rebuild is not None:
+                rebuild_qdrant_only(rebuild)
+                with self.locks.write(name):
+                    current = self.registry.get(name)
+                    check = _source_inventory(current, self._indexed_dirs.get(name, {}))
+                    if check.reason or check.missing:
+                        refuse(name, check.refused)
+                    elif self.bm25.count(name) != self.store.count(_collection_for(name)):
+                        rebuild_bm25_only(current)
+                        actions.append({"corpus": name, "kind": "bm25_count_drift",
+                                        "action": "rebuilt_bm25"})
         return actions
 
     def calibration(self, corpus_name: str | None) -> dict:
@@ -5202,6 +5309,145 @@ def _source_path_aliases(sources: list[str]) -> list[dict]:
     ]
 
 
+def _source_path(source_id: str) -> Path:
+    # Export adapters append a conversation fragment to the JSON filename.
+    # A literal '#' in an ordinary file or directory name is not a fragment.
+    match = re.search(r"\.json#", source_id, re.IGNORECASE)
+    return Path(source_id[:match.end() - 1] if match else source_id)
+
+
+def _directory_id(path: Path) -> tuple[int, int] | None:
+    try:
+        info = path.stat()
+        if stat.S_ISDIR(info.st_mode):
+            return info.st_dev, info.st_ino
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _mass_loss(missing: int, total: int) -> bool:
+    return missing > 50 and 20 * missing > total
+
+
+@dataclass
+class _SourceInventory:
+    missing: dict[str, Path] = field(default_factory=dict)
+    present: set[Path] = field(default_factory=set)
+    parents: dict[Path, tuple[Path, tuple[int, int]]] = field(default_factory=dict)
+    uncertain: int = 0
+    reason: str = ""
+
+    @property
+    def refused(self) -> int:
+        return len(self.missing) + self.uncertain
+
+    def still_absent(self, sid: str) -> bool:
+        path = self.missing[sid]
+        try:
+            path.stat()
+        except FileNotFoundError:
+            parent, identity = self.parents[path.parent]
+            anchor = parent / path.relative_to(parent).parts[0]
+            if _directory_id(parent) != identity:
+                return False
+            try:
+                anchor.lstat()
+            except FileNotFoundError:
+                return True
+            except OSError:
+                pass
+            return False
+        except (OSError, ValueError):
+            pass
+        return False
+
+
+def _source_inventory(
+    corpus: Corpus, known_dirs: dict[Path, tuple[int, int]], root: Path | None = None,
+) -> _SourceInventory:
+    """Plan once from the full private registry, before changing either index.
+
+    A failed stat is not evidence of deletion. Even ENOENT needs a readable,
+    independently verified parent and a complete listing without the leaf.
+    Check both the entire scope and individual directories so a large healthy
+    tree cannot hide the disappearance of a smaller mount.
+    """
+    result = _SourceInventory()
+    registered = set(corpus.sources)
+    if (len(registered) != len(corpus.sources) or corpus.doc_count > len(registered)
+            or not registered.issuperset(corpus.source_hashes)):
+        result.reason = "incomplete_registry"
+    totals: Counter[Path] = Counter()
+    absent: dict[Path, list[str]] = {}
+    live: set[Path] = set()
+    for sid in corpus.sources:
+        path = _source_path(sid)
+        if sid.startswith(("http://", "https://")):
+            continue
+        if not path.is_absolute():
+            result.uncertain += 1
+            result.reason = "incomplete_registry"
+            continue
+        if root is not None and not path.is_relative_to(root):
+            continue
+        totals[path.parent] += 1
+        try:
+            if stat.S_ISREG(path.stat().st_mode):
+                live.add(path.parent)
+                if root is not None:
+                    result.present.add(path)
+                continue
+        except FileNotFoundError:
+            result.missing[sid] = path
+            absent.setdefault(path.parent, []).append(path.name)
+            continue
+        except (OSError, ValueError):
+            pass
+        result.uncertain += 1
+        result.reason = "stat_failed"
+
+    if (_mass_loss(len(result.missing), sum(totals.values()))
+            or any(_mass_loss(len(names), totals[parent]) for parent, names in absent.items())):
+        result.reason = "mass_loss"
+    if result.reason:
+        return result
+    for parent, names in absent.items():
+        try:
+            # A removed subtree can be verified at a surviving ancestor,
+            # but never climb out of the explicitly supplied index root.
+            original = parent
+            while root is not None and parent != root:
+                try:
+                    parent.lstat()
+                    break
+                except FileNotFoundError:
+                    names = [parent.name]
+                    parent = parent.parent
+            identity = _directory_id(parent)
+            expected = known_dirs.get(parent.resolve(strict=True))
+            if identity is None or (identity != expected and (expected is not None or parent not in live)):
+                result.reason = "unverified_directory"
+                break
+            entries = {entry.name for entry in parent.iterdir()}
+            if _directory_id(parent) != identity or not entries.isdisjoint(names):
+                result.reason = "inventory_changed"
+                break
+            result.parents[original] = (parent, identity)
+        except (OSError, RuntimeError, ValueError):
+            result.reason = "directory_unavailable"
+            break
+    return result
+
+
+def _refuse_index(failed: list[str] | None, count: int, reason: str) -> tuple[int, int, int]:
+    message = f"source_loss_guard: refused={count} reason={reason}"
+    logger.warning("%s", message)
+    if failed is not None:
+        failed.append(message)
+    return 0, 0, 0
+
+
 def _source_exists(source_id: str) -> bool:
     """A recorded source is on disk (so a wiped corpus can be rebuilt from it).
     URLs are treated as present — we can't cheaply verify them, and re-indexing
@@ -5209,8 +5455,8 @@ def _source_exists(source_id: str) -> bool:
     if source_id.startswith(("http://", "https://")):
         return True
     try:
-        return Path(source_id.partition("#")[0]).exists()
-    except OSError:
+        return stat.S_ISREG(_source_path(source_id).stat().st_mode)
+    except (OSError, ValueError):
         return False
 
 
@@ -5440,7 +5686,8 @@ _IGNORED_WALK_DIRS = frozenset({
 
 
 def _expand(
-    source: str, adapter, include: str | None = None, *, exclude_dir: Path | None = None
+    source: str, adapter, include: str | None = None, *, exclude_dir: Path | None = None,
+    inventory: _SourceInventory | None = None, failed: list[str] | None = None,
 ) -> list[Document]:
     """Adapters yield one or more docs. For directories, walk and re-detect.
 
@@ -5450,33 +5697,75 @@ def _expand(
     `*.md` to index only markdown and skip sibling `.jsonl` raws. None = all.
     """
     p = Path(source) if not source.startswith(("http://", "https://")) else None
-    if p and p.is_dir():
+    if p and (inventory is not None or p.is_dir()):
         docs: list[Document] = []
         candidates: list[Path] = []
         excluded = None
+        walk_root = p.resolve()
         if exclude_dir is not None:
-            walk_root = p.resolve()
             exclude_dir = exclude_dir.resolve()
             if exclude_dir.is_relative_to(walk_root):
                 excluded = p / exclude_dir.relative_to(walk_root)
-        for root, dirs, files in os.walk(p):
+
+        def incomplete(error: OSError) -> None:
+            if inventory is None:
+                return
+            if not error.filename or Path(error.filename) == p or inventory.missing:
+                inventory.reason = "incomplete_walk"
+            # A truncated walk of a registered subtree also leaves paths in
+            # inventory.present. An unrelated inaccessible subtree is skipped.
+
+        def unreadable(path: Path) -> None:
+            if inventory is not None and inventory.missing:
+                inventory.reason = "incomplete_walk"
+            elif failed is not None:
+                failed.append(f"Could not read {path.name}")
+
+        walked = False
+        for root, dirs, files in os.walk(p, onerror=incomplete):
+            walked = True
             root_path = Path(root)
             dirs[:] = sorted(d for d in dirs if d not in _IGNORED_WALK_DIRS and root_path / d != excluded)
+            if inventory is not None:
+                current = walk_root / root_path.relative_to(p)
+                for name in files:
+                    inventory.present.discard(current / name)
             for fname in sorted(files):
                 if include and not fnmatch.fnmatch(fname, include):
                     continue
                 sub = root_path / fname
-                if sub.is_file():
-                    candidates.append(sub)
+                try:
+                    if stat.S_ISREG(sub.stat().st_mode):
+                        candidates.append(sub)
+                except FileNotFoundError:
+                    if not sub.is_symlink():
+                        unreadable(sub)
+                except OSError:
+                    unreadable(sub)
+        if inventory is not None:
+            # A truncated walk may end without invoking onerror. Registered
+            # files in intentionally unvisited subtrees are checked by stat.
+            if not walked or any(
+                path.is_relative_to(walk_root)
+                and not _IGNORED_WALK_DIRS.intersection(path.relative_to(walk_root).parts[:-1])
+                and not any(d.is_symlink() for d in path.parents if d.is_relative_to(walk_root))
+                and not (excluded is not None and exclude_dir is not None and path.is_relative_to(exclude_dir))
+                for path in inventory.present
+            ):
+                inventory.reason = "incomplete_walk"
         for sub in sorted(candidates):
             try:
                 sub_adapter_cls = detect_adapter(str(sub))
-            except Exception:  # noqa: BLE001, S112 -- Provider failures are propagated or reported here without stranding concurrent corpus work.
+            except AdapterError:
+                # Unsupported file types are normal in mixed directories.
+                continue
+            except Exception:  # noqa: BLE001 -- Adapter detection must not authorize pruning.
+                unreadable(sub)
                 continue
             try:
                 docs.extend(sub_adapter_cls().load(str(sub)))
-            except Exception:  # noqa: BLE001, S112 -- Provider failures are propagated or reported here without stranding concurrent corpus work.
-                continue
+            except Exception:  # noqa: BLE001 -- A failed load cannot authorize pruning.
+                unreadable(sub)
         return [redact_document(doc) for doc in docs]
     return [redact_document(doc) for doc in adapter.load(source)]
 

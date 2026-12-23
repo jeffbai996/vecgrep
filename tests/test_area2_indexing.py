@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
 import pytest
 
 from vecgrep.backend.config import Settings
 from vecgrep.backend.embed.base import EmbedBackend, EmbedBackendError
-from vecgrep.backend.service import VecgrepService, _collection_for
+from vecgrep.backend.service import VecgrepService, _collection_for, _mass_loss
 
 
 class _FakeEmbedder(EmbedBackend):
@@ -105,6 +106,154 @@ def test_f_index_02_directory_index_and_moved_file_leave_duplicate_sources(tmp_p
     corpus = svc.registry.get("arch")
     assert corpus.doc_count == 1
     assert str(p1.resolve()) not in corpus.sources
+
+
+def test_source_loss_guard_uses_private_inventory_before_replacement(persistent_svc, make_doc):
+    svc = persistent_svc
+    files = [
+        make_doc(f"archive/record-{i}.md", "---\nstatus: retired\n---\n" if i == 0
+                 else f"Original indexed material for record {i}.")
+        for i in range(51)
+    ]
+    root = files[0].parent
+    svc.index(str(root), "archive")
+    before = svc.registry.get("archive")
+    assert len(before.sources) == 51
+    assert len(svc.discovery_corpus("archive").sources) == 50
+    root.rename(root.with_name("offline"))
+    root.mkdir()
+
+    failed = []
+    assert svc.index(str(root), "archive", failed=failed) == (0, 0, 0)
+    assert svc.registry.get("archive") == before
+    assert svc.bm25.count("archive") == svc.store.count(_collection_for("archive")) == 51
+    assert len(failed) == 1 and failed[0].startswith("source_loss_guard: refused=51 ")
+    assert str(root) not in failed[0]
+
+    # A changed survivor must not be replaced before the guard runs.
+    extra = make_doc("offline/anchor.md", "Original anchor text remains searchable.")
+    root.rmdir()
+    extra.parent.rename(root)
+    svc.index(str(root), "archive")
+    before = svc.registry.get("archive")
+    for path in files:
+        path.unlink()
+    (root / "anchor.md").write_text("Unexpected replacement text.")
+    for batch in (False, True):
+        failed = []
+        if batch:
+            svc.index_many([str(root)], "archive", failed=failed)
+        else:
+            svc.index(str(root), "archive", force=True, failed=failed)
+        assert failed == ["source_loss_guard: refused=51 reason=mass_loss"]
+        assert svc.registry.get("archive") == before
+        assert svc.search("anchor", "archive", mode="bm25")
+
+
+@pytest.mark.parametrize("fault", [
+    "unmounted", "unreadable", "partial", "stat", "missing", "truncated", "listing",
+])
+def test_directory_guard_blocks_uncertain_inventory(svc, make_doc, monkeypatch, fault):
+    dead = make_doc("root/dead.md", "Original evidence should survive.")
+    live = make_doc("root/live.md", "A second registered source.")
+    root = live.parent
+    svc.index(str(root), "notes")
+    before = svc.registry.get("notes")
+    dead.unlink()
+    if fault in {"unmounted", "missing"}:
+        root.rename(root.with_name("offline"))
+        if fault == "unmounted":
+            root.mkdir()
+    elif fault == "truncated":
+        monkeypatch.setattr(os, "walk", lambda *a, **kw: iter([(str(root), [], [])]))
+    elif fault == "listing":
+        iterdir = Path.iterdir
+
+        def denied_listing(path):
+            if path == root:
+                raise PermissionError("no listing")
+            return iterdir(path)
+
+        monkeypatch.setattr(Path, "iterdir", denied_listing)
+    elif fault == "partial":
+        walk = os.walk
+
+        def interrupted(path, *args, onerror=None, **kwargs):
+            yield from walk(path, *args, **kwargs)
+            if onerror:
+                onerror(PermissionError("partial walk"))
+
+        monkeypatch.setattr(os, "walk", interrupted)
+    else:
+        original = Path.stat
+
+        def denied(path, *args, **kwargs):
+            if path == (root if fault == "unreadable" else dead):
+                raise PermissionError("no access")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", denied)
+    failed = []
+    svc.index(str(root), "notes", failed=failed)
+    assert svc.registry.get("notes") == before
+    assert len(failed) == 1 and failed[0].startswith("source_loss_guard:")
+    assert str(dead) not in failed[0]
+
+
+@pytest.mark.parametrize("missing,total,blocked", [
+    (50, 51, False), (51, 51, True), (51, 1020, False), (51, 1019, True),
+])
+def test_source_loss_guard_threshold(missing, total, blocked):
+    assert _mass_loss(missing, total) is blocked
+
+
+def test_directory_guard_rechecks_before_pruning(svc, make_doc, monkeypatch):
+    dead = make_doc("docs/dead.md", "A previously indexed source.")
+    live = make_doc("docs/live.md", "An unchanged source survives.")
+    svc.index(str(dead.parent), "notes")
+    dead.unlink()
+    live.write_text("An update during this pass.")
+    upsert = svc.store.upsert
+
+    def swap_root(*args, **kwargs):
+        upsert(*args, **kwargs)
+        dead.parent.rename(dead.parent.with_name("offline"))
+        dead.parent.mkdir()
+
+    monkeypatch.setattr(svc.store, "upsert", swap_root)
+    failed = []
+    svc.index(str(dead.parent), "notes", failed=failed)
+    assert failed and failed[0].startswith("source_loss_guard:")
+    assert set(svc.registry.get("notes").sources) == {str(dead), str(live)}
+
+
+def test_directory_guard_preserves_registry_on_incomplete_source_list(svc, make_doc):
+    first = make_doc("docs/first.md", "Original source for the test.")
+    make_doc("docs/second.md", "Evidence omitted from the inventory.")
+    svc.index(str(first.parent), "notes")
+    damaged = svc.registry.get("notes")
+    damaged.sources.remove(str(first))
+    svc.registry.upsert(damaged)
+    first.unlink()
+    failed = []
+    svc.index(str(first.parent), "notes", failed=failed)
+    assert failed and "incomplete_registry" in failed[0]
+    assert svc.reconcile()[0]["action"] == "purge_refused"
+    assert svc.registry.get("notes") == damaged
+
+
+def test_directory_guard_verifies_removal_outside_include(svc, make_doc):
+    dead = make_doc("root/private.md", "---\nstatus: retired\n---\nWithheld evidence.")
+    live = make_doc("root/live.txt", "Ordinary surviving source.")
+    svc.index(str(dead.parent), "notes")
+    dead.unlink()
+    failed = []
+    svc.index(str(dead.parent), "notes", include="*.txt", failed=failed)
+    assert not failed
+    assert svc.registry.get("notes").sources == [str(live)]
+    assert svc.bm25.count("notes") == svc.store.count(_collection_for("notes")) == 1
+    svc.delete_source("notes", str(live))
+    assert not svc.registry.get("notes").sources
 
 
 def test_f_index_03_bm25_bulk_unlinks_dirty_marker_on_exception(tmp_path: Path):
@@ -211,3 +360,24 @@ def test_f_index_05_failed_force_index_leaves_embed_cache_bypass_stuck_true(tmp_
 
     # BUG: cached_backend.bypass was never restored to False!
     assert cached_backend.bypass is False
+
+
+def test_unrelated_bad_inputs_do_not_block_new_files(svc, make_doc):
+    good = make_doc("mixed/good.md", "an ordinary document")
+    make_doc("mixed/bad.md", "---\nstatus: draft\nstatus: retired\n---\ninvalid")
+    (good.parent / "broken.md").symlink_to(good.parent / "unavailable")
+    failed = []
+    svc.index(str(good.parent), "mixed", failed=failed)
+    assert svc.registry.get("mixed").sources == [str(good)]
+    assert failed
+
+
+def test_verified_subtree_removal_with_a_live_sibling(svc, make_doc):
+    kept = make_doc("tree/kept.md", "unchanged")
+    gone = make_doc("tree/old/gone.md", "retired project")
+    root = kept.parent
+    svc.index(str(root), "tree")
+    gone.parent.rename(root.parent / "elsewhere")
+    fresh = make_doc("tree/new.md", "additional project")
+    svc.index(str(root), "tree")
+    assert set(svc.registry.get("tree").sources) == {str(kept), str(fresh)}
