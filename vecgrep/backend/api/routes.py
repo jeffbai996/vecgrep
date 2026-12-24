@@ -343,7 +343,10 @@ def search(req: SearchRequest) -> SearchResponse:
                     for s in stubs
                 ],
                 calibration=Calibration(**svc.calibration(req.corpus)),
-                warnings=[SearchWarningOut(**asdict(w)) for w in warnings],
+                warnings=[
+                    SearchWarningOut(corpus=w.corpus, code=w.code, message=w.message)
+                    for w in warnings
+                ],
             )
         outcome = svc.search_with_diagnostics(
             req.query,
@@ -362,7 +365,10 @@ def search(req: SearchRequest) -> SearchResponse:
         took_ms=took(),
         hits=[_hit_out(r) for r in outcome.results],
         calibration=Calibration(**svc.calibration(req.corpus)),
-        warnings=[SearchWarningOut(**asdict(w)) for w in outcome.warnings],
+        warnings=[
+            SearchWarningOut(corpus=w.corpus, code=w.code, message=w.message)
+            for w in outcome.warnings
+        ],
         timings_ms=getattr(outcome, "timings_ms", {}) or {},
     )
 

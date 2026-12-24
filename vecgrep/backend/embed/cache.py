@@ -129,7 +129,7 @@ def _encode(vec: list[float]) -> bytes:
 def _decode(raw) -> list[float]:
     if isinstance(raw, (bytes, memoryview)):
         a = array("f")
-        a.frombytes(bytes(raw))
+        a.frombytes(raw)
         if sys.byteorder != "little":
             a.byteswap()
         return a.tolist()
@@ -754,10 +754,15 @@ class CachedBackend(EmbedBackend):
             self._cache.put_many(identity, texts, vectors, self.dim, hashes=shas)
             return vectors
         cached = self._cache.get_many(identity, texts, hashes=shas)
-        missing_idx = [i for i, s in enumerate(shas) if s not in cached]
-        if missing_idx:
-            missing_texts = [texts[i] for i in missing_idx]
-            missing_shas = [shas[i] for i in missing_idx]
+        # One entry per distinct missing text: a batch that repeats a text
+        # embeds it once and every occurrence shares the result.
+        missing: dict[str, str] = {}
+        for sha, text in zip(shas, texts):
+            if sha not in cached and sha not in missing:
+                missing[sha] = text
+        if missing:
+            missing_shas = list(missing)
+            missing_texts = list(missing.values())
             chunk_step = max(int(getattr(self._inner, "batch_size", 64) or 64) * 4, 256)
             for start in range(0, len(missing_texts), chunk_step):
                 end = start + chunk_step

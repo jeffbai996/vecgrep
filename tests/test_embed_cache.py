@@ -981,3 +981,31 @@ bm25.close_all()
              "VECGREP_BM25_MMAP_MB": "4"},
         check=True,
     )
+
+
+def test_cached_backend_deduplicates_repeated_missing_texts(tmp_path):
+    """CachedBackend.embed embeds each distinct missing text only once per batch."""
+    from vecgrep.backend.embed.base import EmbedBackend
+    from vecgrep.backend.embed.cache import CachedBackend
+
+    calls: list[list[str]] = []
+
+    class _CountingBackend(EmbedBackend):
+        name = "counting"
+        model = "test-model"
+        dim = 4
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            calls.append(list(texts))
+            return [[float(len(t)), 1.0, 2.0, 3.0] for t in texts]
+
+    cache = EmbedCache(tmp_path / "dedup.db")
+    try:
+        cb = CachedBackend(_CountingBackend(), cache)
+        vecs = cb.embed(["alpha", "beta", "alpha", "gamma", "beta", "alpha"])
+        assert len(vecs) == 6
+        assert calls == [["alpha", "beta", "gamma"]]
+        assert vecs[0] == vecs[2] == vecs[5]
+        assert vecs[1] == vecs[4]
+    finally:
+        cache.close()

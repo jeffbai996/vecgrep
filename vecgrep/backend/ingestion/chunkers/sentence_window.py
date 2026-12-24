@@ -7,12 +7,27 @@ offsets so context can be rebuilt at search time.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 
 from .base import Chunk, Chunker
 
 # Cheap sentence splitter. Handles ., !, ? and Chinese 。！？ — good enough
 # for general docs without spaCy. We deliberately don't pull in nltk.
-_SENT_SPLIT = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])\s*|\n{2,}")
+_SENT_SPLIT = re.compile(r"[.!?]\s+|[。！？]\s*|\n\n+")
+
+
+def _sentence_spans(text: str) -> Iterator[tuple[int, int]]:
+    # Match the punctuation itself so the regex can scan for boundary
+    # characters, then keep it in the sentence. Blank lines belong to neither.
+    start = 0
+    for match in _SENT_SPLIT.finditer(text):
+        end = match.start()
+        if text[end] != "\n":
+            end += 1
+        yield start, end
+        start = match.end()
+    if start < len(text):
+        yield start, len(text)
 
 
 class SentenceWindowChunker(Chunker):
@@ -61,16 +76,10 @@ class SentenceWindowChunker(Chunker):
 
     def _split_sentences(self, text: str) -> list[tuple[str, int, int]]:
         sents: list[tuple[str, int, int]] = []
-        cursor = 0
-        for piece in _SENT_SPLIT.split(text):
-            if not piece:
-                continue
-            idx = text.find(piece, cursor)
-            if idx == -1:
-                idx = cursor
+        for idx, stop in _sentence_spans(text):
+            piece = text[idx:stop]
             stripped = piece.strip()
             if not stripped:
-                cursor = idx + len(piece)
                 continue
             start = idx + (len(piece) - len(piece.lstrip()))
             end = start + len(stripped)
@@ -80,7 +89,6 @@ class SentenceWindowChunker(Chunker):
                     sents.append((sub_str, sub_start, sub_end))
             else:
                 sents.append((stripped, start, end))
-            cursor = end
         return sents
 
     def chunk(self, text: str) -> list[Chunk]:

@@ -94,24 +94,42 @@ _ASCII_FOLD = str.maketrans({
     )
     for i in range(128)
 })
-# Every pattern cuts after its first character.
-_ASCII_CUT_PATTERNS = ("aA", "AAa", "a0", "A0", "0a", "0A")
+# Every pattern cuts after its first character. Keyed by whether the text has
+# capitals and digits, so prose lacking either skips finds that cannot match.
+_ASCII_CUT_PATTERNS = {
+    (True, True): ("aA", "AAa", "a0", "A0", "0a", "0A"),
+    (True, False): ("aA", "AAa"),
+    (False, True): ("a0", "0a"),
+    (False, False): (),
+}
 # The only non-ASCII characters `_TOKEN` can put in a token are CJK and
 # Unicode decimal digits; `[^\D0-9]` is `\d` minus ASCII 0-9. Any other
 # non-ASCII character (accents, curly quotes, dashes, emoji) is a separator,
 # matching the "?" that encode("ascii", "replace") swaps in.
 _CJK_CHAR = re.compile(rf"[{_CJK}]")
 _NON_ASCII_DIGIT = re.compile(r"[^\D0-9]")
+_CJK_RUNS = re.compile(rf"([{_CJK}]+)")
+# Stand-in for a CJK run during the ASCII pass; the fold keeps it as a token.
+_CJK_MARK = "\x01"
+_CJK_MARK_FOLD = {**_ASCII_FOLD, ord(_CJK_MARK): _CJK_MARK}
+# Below this length the general loop is cheaper than the fast path's setup.
+_CJK_FAST_MIN_CHARS = 256
 
 
 def tokenize(text: str) -> list[str]:
     if not text.isascii():
-        if _CJK_CHAR.search(text) or _NON_ASCII_DIGIT.search(text):
+        if _CJK_CHAR.search(text):
+            return _tokenize_cjk(text)
+        if _NON_ASCII_DIGIT.search(text):
             return _tokenize_general(text)
         text = text.encode("ascii", "replace").decode("ascii")
+    return _tokenize_ascii(text)
+
+
+def _tokenize_ascii(text: str, fold: dict[int, str] = _ASCII_FOLD) -> list[str]:
     classes = text.translate(_ASCII_CLASSES)
     cuts: list[int] = []
-    for pattern in _ASCII_CUT_PATTERNS:
+    for pattern in _ASCII_CUT_PATTERNS["A" in classes, "0" in classes]:
         at = classes.find(pattern)
         while at != -1:
             cuts.append(at + 1)
@@ -119,7 +137,39 @@ def tokenize(text: str) -> list[str]:
     if cuts:
         cuts.sort()
         text = " ".join([text[i:j] for i, j in zip([0, *cuts], [*cuts, None])])
-    return text.translate(_ASCII_FOLD).split()
+    return text.translate(fold).split()
+
+
+def _tokenize_cjk(text: str) -> list[str]:
+    """Text holding CJK: one ASCII pass over everything between the CJK runs.
+
+    A CJK run never shares a token with its neighbours, so each one is swapped
+    for a stand-in separator that survives the ASCII pass as a token, then
+    replaced by the run's bigrams.
+    """
+    if len(text) < _CJK_FAST_MIN_CHARS:
+        return _tokenize_general(text)
+    # split() with one capture group alternates plain text and CJK runs. A
+    # literal stand-in in the text is an ordinary separator, so blank it first.
+    parts = _CJK_RUNS.split(text.replace(_CJK_MARK, " "))
+    plain = f" {_CJK_MARK} ".join(parts[::2])
+    if not plain.isascii():
+        if _NON_ASCII_DIGIT.search(plain):
+            return _tokenize_general(text)
+        plain = plain.encode("ascii", "replace").decode("ascii")
+    tokens = _tokenize_ascii(plain, _CJK_MARK_FOLD)
+    out: list[str] = []
+    start = 0
+    for run in parts[1::2]:
+        at = tokens.index(_CJK_MARK, start)
+        out += tokens[start:at]
+        start = at + 1
+        if len(run) == 1:
+            out.append(run)
+        else:
+            out += [run[i:i + 2] for i in range(len(run) - 1)]
+    out += tokens[start:]
+    return out
 
 
 def _tokenize_general(text: str) -> list[str]:

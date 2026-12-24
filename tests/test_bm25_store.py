@@ -802,6 +802,10 @@ def test_tokenize_ascii_fast_path_matches_general_reference() -> None:
         "混合CJK中文分词和CamelCase2026与日本語テスト",
         "Arabic-Indic digits ١٢٣ alongside ASCII 456",
         "MixedCase1234TokenXYZ",
+        ("混合CJK中文分词和CamelCase2026与日本語テスト\x01sep café " * 20),
+        ("all lowercase prose only words without digits or capitals " * 10),
+        ("lowercase with 1234 digits and 5678 numbers " * 10),
+        ("CamelCase HTTPServer without digits " * 10),
     ]
     for sample in samples:
         assert tokenize(sample) == _tokenize_general(sample), f"mismatch on {sample!r}"

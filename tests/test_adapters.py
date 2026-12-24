@@ -588,3 +588,30 @@ def test_export_fallback_titles_do_not_reveal_tokens_or_merge_conversations(svc,
     assert len(set(ids)) == 3 and f"{path.resolve()}#stable-id" in ids
     for title in titles:
         assert title not in repr(ids)
+
+
+def test_redact_secrets_prechecks_preserve_all_credential_shapes():
+    """Fast-path prechecks in redact_secrets must catch every token, URI, named, and env secret shape."""
+    from vecgrep.backend.ingestion.redact import REDACTION_MASK, redact_secrets
+
+    prose = "Ordinary sentence without any secrets or separators."
+    assert redact_secrets(prose) == prose
+
+    samples = [
+        "token sk-" + "a1b2c3d4e5" * 3,
+        "ghp_" + "A1b2C3d4E5" * 3,
+        "AIza" + "0123456789abcdefghijABCDEFGHIJ01234",
+        "AKIA" + "0123456789ABCDEF",
+        "xox" + "b-1234567890-abcdef",
+        "otpauth://totp/App:user?sec" + "ret=JBSWY3DPEHPK3PXP&issuer=App",
+        "TotpSec" + "ret: RealSecretVal99",
+        "MY_CUSTOM_API_" + "KEY=real_api_key_value_99",
+        "-----BEGIN " + "PRIVATE KEY-----\nSECRET_BODY\n-----END " + "PRIVATE KEY-----",
+    ]
+    for s in samples:
+        redacted = redact_secrets(s)
+        assert REDACTION_MASK in redacted, f"Missed redaction for: {s}"
+        assert "RealSecretVal99" not in redacted
+        assert "real_api_key_value_99" not in redacted
+        assert "JBSWY3DPEHPK3PXP" not in redacted
+        assert "SECRET_BODY" not in redacted

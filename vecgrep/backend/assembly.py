@@ -22,11 +22,13 @@ Two stages, run by service.search():
 """
 from __future__ import annotations
 
+import hashlib
+import threading
 from bisect import bisect_left
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard (service imports us)
     from .service import SearchResult
@@ -162,8 +164,8 @@ def _words(r: SearchResult) -> list[str]:
 
 
 def _shingles(
-    r: SearchResult, shared: dict[str, frozenset[str]] | None = None
-) -> frozenset[str]:
+    r: SearchResult, shared: dict[str, frozenset] | None = None
+) -> frozenset:
     """Token 8-gram shingles of the normalized text (cached). Only shingles
     long enough to be distinctive (>= MIN_CLONE_CHARS chars) are kept."""
     cached = r._asm_shingles
@@ -175,12 +177,24 @@ def _shingles(
             if cached is not None:
                 r._asm_shingles = cached
                 return cached
-        grams = set()
-        for i in range(max(0, len(toks) - SHINGLE_TOKENS + 1)):
-            g = " ".join(toks[i : i + SHINGLE_TOKENS])
-            if len(g) >= MIN_CLONE_CHARS:
-                grams.add(g)
-        cached = frozenset(grams)
+        n = len(toks)
+        k = SHINGLE_TOKENS
+        if n < k:
+            cached = frozenset()
+        else:
+            # Since `toks` is whitespace-split, joining k tokens adds exactly
+            # k - 1 spaces, and two k-tuples are equal iff their joined strings are.
+            min_tok_chars = MIN_CLONE_CHARS - (k - 1)
+            lens = [len(t) for t in toks]
+            win = sum(lens[:k])
+            grams = set()
+            if win >= min_tok_chars:
+                grams.add(tuple(toks[:k]))
+            for i in range(1, n - k + 1):
+                win += lens[i + k - 1] - lens[i - 1]
+                if win >= min_tok_chars:
+                    grams.add(tuple(toks[i : i + k]))
+            cached = frozenset(grams)
         if shared is not None and r._asm_norm is not None:
             shared[r._asm_norm] = cached
         r._asm_shingles = cached
@@ -248,6 +262,48 @@ def span_overlap_ratio(a: SearchResult, b: SearchResult) -> float:
     if shorter <= 0:
         return 0.0
     return (hi - lo) / shorter
+
+
+_Score = TypeVar("_Score", float, tuple[int, int, float])
+
+
+class TextScoreCache(Generic[_Score]):
+    """Bounded memo for pure text scores. Retain only digests and numbers."""
+
+    def __init__(self) -> None:
+        self._scores: OrderedDict[bytes, _Score] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: bytes) -> _Score | None:
+        with self._lock:
+            score = self._scores.get(key)
+            if score is not None:
+                self._scores.move_to_end(key)
+            return score
+
+    def put(self, key: bytes, score: _Score) -> None:
+        with self._lock:
+            self._scores[key] = score
+            self._scores.move_to_end(key)
+            if len(self._scores) > 8192:
+                self._scores.popitem(last=False)
+
+
+_similarity_scores = TextScoreCache[float]()
+
+
+def _cached_matching_ratio(a: str, b: str, counts: dict[str, int]) -> float:
+    # The exact ratio depends only on the two normalized texts. Order matters
+    # for tie breaking and autojunk. Keep no text across searches.
+    key = (
+        hashlib.sha256(a.encode("utf-8", "surrogatepass")).digest()
+        + hashlib.sha256(b.encode("utf-8", "surrogatepass")).digest()
+    )
+    ratio = _similarity_scores.get(key)
+    if ratio is None:
+        ratio = _matching_ratio(a, b, counts)
+        _similarity_scores.put(key, ratio)
+    return ratio
 
 
 def _matching_ratio(a: str, b: str, counts: dict[str, int]) -> float:
@@ -384,11 +440,11 @@ def _text_similarity(
     # Cache only the final, directional ratio. The gates above depend on
     # the current floor and populate the individual results' lazy fields.
     if ratios is None:
-        return _matching_ratio(na, nb, cb)
+        return _cached_matching_ratio(na, nb, cb)
     pair = (na, nb)
     ratio = ratios.get(pair)
     if ratio is None:
-        ratio = _matching_ratio(na, nb, cb)
+        ratio = _cached_matching_ratio(na, nb, cb)
         if len(ratios) < 4096:
             ratios[pair] = ratio
     return ratio
@@ -501,24 +557,36 @@ def mmr_select(
 
     one_minus_lambda = 1.0 - lambda_
     can_bound = 0.0 <= lambda_ <= 1.0
+    if can_bound:
+        # Descending by relevance (stable on ties) lets each round stop once
+        # lambda * rel[idx] drops below the current best non-clone MMR score.
+        remaining.sort(key=lambda idx: rel[idx], reverse=True)
 
     while remaining and len(selected) < k:
         best_pos = -1
+        best_idx = n
         best_mmr: float | None = None
         best_clone_pos = -1
+        best_clone_idx = n
         best_clone_mmr: float | None = None
         for pos, idx in enumerate(remaining):
             r = results[idx]
             cur = max_sim[idx]
             rel_term = lambda_ * rel[idx]
             if can_bound:
+                if best_pos != -1 and rel_term < best_mmr:  # type: ignore[operator]
+                    break
                 ub = rel_term - one_minus_lambda * cur
-                if best_pos != -1 and ub <= best_mmr:  # type: ignore[operator]
+                if best_pos != -1 and (
+                    ub < best_mmr or (ub == best_mmr and idx > best_idx)  # type: ignore[operator]
+                ):
                     continue
                 if cur >= exclude_sim:
                     if best_pos != -1:
                         continue
-                    if best_clone_pos != -1 and ub <= best_clone_mmr:  # type: ignore[operator]
+                    if best_clone_pos != -1 and (
+                        ub < best_clone_mmr or (ub == best_clone_mmr and idx > best_clone_idx)  # type: ignore[operator]
+                    ):
                         continue
 
             # Lazily evaluate similarity against newly selected same-source items.
@@ -533,11 +601,16 @@ def mmr_select(
                     c += 1
                     if can_bound:
                         ub = rel_term - one_minus_lambda * cur
-                        if best_pos != -1 and ub <= best_mmr:  # type: ignore[operator]
+                        if best_pos != -1 and (
+                            ub < best_mmr or (ub == best_mmr and idx > best_idx)  # type: ignore[operator]
+                        ):
                             break
                         if cur >= exclude_sim and (
                             best_pos != -1
-                            or (best_clone_pos != -1 and ub <= best_clone_mmr)  # type: ignore[operator]
+                            or (
+                                best_clone_pos != -1
+                                and (ub < best_clone_mmr or (ub == best_clone_mmr and idx > best_clone_idx))  # type: ignore[operator]
+                            )
                         ):
                             break
                 max_sim[idx] = cur
@@ -547,10 +620,10 @@ def mmr_select(
 
             mmr = rel_term - one_minus_lambda * cur
             if cur >= exclude_sim:
-                if best_clone_mmr is None or mmr > best_clone_mmr:
-                    best_clone_pos, best_clone_mmr = pos, mmr
-            elif best_mmr is None or mmr > best_mmr:
-                best_pos, best_mmr = pos, mmr
+                if best_clone_mmr is None or mmr > best_clone_mmr or (mmr == best_clone_mmr and idx < best_clone_idx):
+                    best_clone_pos, best_clone_idx, best_clone_mmr = pos, idx, mmr
+            elif best_mmr is None or mmr > best_mmr or (mmr == best_mmr and idx < best_idx):
+                best_pos, best_idx, best_mmr = pos, idx, mmr
 
         pick_pos = best_pos if best_pos != -1 else best_clone_pos
         if pick_pos == -1:

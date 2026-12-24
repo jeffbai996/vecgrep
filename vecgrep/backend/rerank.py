@@ -22,6 +22,7 @@ import os
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -239,17 +240,23 @@ _remote_clients: OrderedDict[str, _PooledRemoteClient] = OrderedDict()
 _remote_clients_lock = threading.Lock()
 
 
+_EMPTY_REMOTE_POOL_KEY = hashlib.sha256().hexdigest()
+
+
 def _remote_pool_key() -> str:
     """SHA-256 key of proxy/TLS env configuration without retaining raw proxy credentials."""
-    digest = hashlib.sha256()
+    env = os.environ
+    digest = None
     for name in _REMOTE_ENV_KEYS:
-        val = os.environ.get(name)
+        val = env.get(name)
         if val is not None:
+            if digest is None:
+                digest = hashlib.sha256()
             digest.update(name.encode("utf-8"))
             digest.update(b"=")
             digest.update(val.encode("utf-8", "replace"))
             digest.update(b"\x00")
-    return digest.hexdigest()
+    return _EMPTY_REMOTE_POOL_KEY if digest is None else digest.hexdigest()
 
 
 def _acquire_remote_client() -> _PooledRemoteClient:
@@ -1126,7 +1133,17 @@ def wait_ready(
 
 
 _score_cache: OrderedDict[str, float] = OrderedDict()
+_in_flight_scores: dict[str, Future[float]] = {}
 _score_lock = threading.Lock()
+
+
+def _score_key_prefix(model_name: str, query: str) -> Any:
+    digest = hashlib.sha256()
+    digest.update(model_name.encode("utf-8", "replace"))
+    digest.update(b"\x00")
+    digest.update(query.encode("utf-8", "replace"))
+    digest.update(b"\x00")
+    return digest
 
 
 def _score_key(model_name: str, query: str, text: str) -> str:
@@ -1137,10 +1154,9 @@ def _score_key(model_name: str, query: str, text: str) -> str:
     chunks. The query rides in the hash because the score depends on it —
     there is no lossless way to reuse a score across two different questions.
     """
-    digest = hashlib.sha256()
-    for part in (model_name, query, text):
-        digest.update(part.encode("utf-8", "replace"))
-        digest.update(b"\x00")
+    digest = _score_key_prefix(model_name, query)
+    digest.update(text.encode("utf-8", "replace"))
+    digest.update(b"\x00")
     return digest.hexdigest()
 
 
@@ -1212,6 +1228,30 @@ def _load(model_name: str):
     return model
 
 
+def _predict_scores(query: str, pending: list[str], model_name: str) -> list[float]:
+    fresh = _remote_predict(query, pending, model_name)
+    if fresh is None and RERANK_REMOTE_URLS and not _local_ready(model_name):
+        # Loading the local model here would hold the search for minutes.
+        # Start it in the background for later searches; this one keeps
+        # fusion order.
+        ensure_warm(model_name)
+        raise RerankerError("remote reranker unavailable and no local model loaded")
+    if fresh is not None:
+        return fresh
+    if RERANK_WORKER_ENABLED:
+        return _worker_predict(query, pending, model_name)
+    model = _load(model_name)
+    try:
+        return _predict_length_grouped(
+            model, query, pending, batch_size=RERANK_BATCH
+        )
+    finally:
+        # Release on the failure path too: a rerank that dies mid-batch
+        # is exactly when the card is most full and the next caller
+        # needs room.
+        _release_cuda_cache()
+
+
 def rerank(
     query: str,
     candidates: list[tuple[str, PayloadT]],
@@ -1224,41 +1264,80 @@ def rerank(
     if not candidates:
         return []
     texts = [text for text, _ in candidates]
-    keys = [_score_key(model_name, query, text) for text in texts]
+    if RERANK_SCORE_CACHE_SIZE <= 0:
+        fresh = _predict_scores(query, texts, model_name)
+        raw: list[float | None] = [float(score) for score in fresh]
+    else:
+        prefix = _score_key_prefix(model_name, query)
+        keys: list[str] = []
+        for text in texts:
+            digest = prefix.copy()
+            digest.update(text.encode("utf-8", "replace"))
+            digest.update(b"\x00")
+            keys.append(digest.hexdigest())
 
-    # Only the misses reach the model. A full hit never wakes the worker at
-    # all, which is most of what the repeat used to cost.
-    raw: list[float | None] = _score_cache_get_many(keys)
-    todo = [i for i, value in enumerate(raw) if value is None]
-    if todo:
-        pending = [texts[i] for i in todo]
-        fresh = _remote_predict(query, pending, model_name)
-        if fresh is None and RERANK_REMOTE_URLS and not _local_ready(model_name):
-            # Loading the local model here would hold the search for minutes.
-            # Start it in the background for later searches; this one keeps
-            # fusion order.
-            ensure_warm(model_name)
-            raise RerankerError("remote reranker unavailable and no local model loaded")
-        if fresh is not None:
-            pass
-        elif RERANK_WORKER_ENABLED:
-            fresh = _worker_predict(query, pending, model_name)
-        else:
-            model = _load(model_name)
+        raw = [None] * len(keys)
+        owned: list[tuple[str, str, Future[float]]] = []
+        owned_slots: dict[str, list[int]] = {}
+        waited: list[tuple[int, Future[float]]] = []
+        with _score_lock:
+            cache = _score_cache
+            in_flight = _in_flight_scores
+            for slot, (key, text) in enumerate(zip(keys, texts)):
+                cached = cache.get(key)
+                if cached is not None:
+                    cache.move_to_end(key)
+                    raw[slot] = cached
+                    continue
+                if key in owned_slots:
+                    owned_slots[key].append(slot)
+                    continue
+                existing = in_flight.get(key)
+                if existing is not None:
+                    waited.append((slot, existing))
+                    continue
+                fut: Future[float] = Future()
+                in_flight[key] = fut
+                owned.append((key, text, fut))
+                owned_slots[key] = [slot]
+
+        if owned:
+            # Resolve every owned key BEFORE awaiting any peer's future so
+            # overlapping concurrent requests can never form a wait cycle.
             try:
-                fresh = _predict_length_grouped(
-                    model, query, pending, batch_size=RERANK_BATCH)
-            finally:
-                # Release on the failure path too: a rerank that dies mid-batch
-                # is exactly when the card is most full and the next caller
-                # needs room.
-                _release_cuda_cache()
-        to_put: list[tuple[str, float]] = []
-        for slot, score in zip(todo, fresh):
-            value = float(score)
-            raw[slot] = value
-            to_put.append((keys[slot], value))
-        _score_cache_put_many(to_put)
+                fresh = _predict_scores(query, [text for _, text, _ in owned], model_name)
+                if len(fresh) != len(owned):
+                    raise RerankerError("Cross-encoder returned an incomplete score batch")
+                values = [float(score) for score in fresh]
+            except BaseException as exc:
+                with _score_lock:
+                    for key, _, fut in owned:
+                        if _in_flight_scores.get(key) is fut:
+                            _in_flight_scores.pop(key, None)
+                        if not fut.done():
+                            fut.set_exception(exc)
+                raise
+            else:
+                max_size = RERANK_SCORE_CACHE_SIZE
+                with _score_lock:
+                    cache = _score_cache
+                    for (key, _, fut), value in zip(owned, values):
+                        if max_size > 0:
+                            cache[key] = value
+                            cache.move_to_end(key)
+                        if _in_flight_scores.get(key) is fut:
+                            _in_flight_scores.pop(key, None)
+                        if not fut.done():
+                            fut.set_result(value)
+                    if max_size > 0:
+                        while len(cache) > max_size:
+                            cache.popitem(last=False)
+                for (key, _, _), value in zip(owned, values):
+                    for slot in owned_slots[key]:
+                        raw[slot] = value
+
+        for slot, fut in waited:
+            raw[slot] = fut.result()
 
     # bge-reranker emits raw logits; squashing through sigmoid puts them in
     # 0..1 which is more useful for percentage display than raw values.

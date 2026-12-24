@@ -23,21 +23,24 @@ _PRIVATE_KEY = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
     re.DOTALL,
 )
-_TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
-    _PRIVATE_KEY,
+_TOKEN_BODIES = (
     # OpenAI / Anthropic style API keys.
-    re.compile(r"\bsk-(?:ant-[a-z0-9]+-|proj-)?[A-Za-z0-9_-]{20,}\b"),
+    r"sk-(?:ant-[a-z0-9]+-|proj-)?[A-Za-z0-9_-]{20,}",
     # GitHub personal access and app tokens.
-    re.compile(r"\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{20,}\b"),
+    r"(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{20,}",
     # Google API keys.
-    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    r"AIza[0-9A-Za-z_-]{35}",
     # AWS access key IDs.
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    r"AKIA[0-9A-Z]{16}",
     # Slack bot/user tokens.
-    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    r"xox[baprs]-[A-Za-z0-9-]{10,}",
     # Three-segment base64/HMAC bot tokens.
-    re.compile(r"\b[MNO][A-Za-z\d_-]{23,27}\.[\w-]{6}\.[\w-]{27,38}\b"),
+    r"[MNO][A-Za-z\d_-]{23,27}\.[\w-]{6}\.[\w-]{27,38}",
 )
+# Without leading word boundaries the regex engine can scan for possible
+# initial characters in one pass. A body match still needs the exact rules.
+_TOKEN_CANDIDATE = re.compile("|".join(_TOKEN_BODIES))
+_TOKEN_PATTERNS = tuple(re.compile(rf"\b{body}\b") for body in _TOKEN_BODIES)
 
 # otpauth:// TOTP/HOTP provisioning URI secret parameter.
 _OTPAUTH_SECRET_RE = re.compile(
@@ -155,12 +158,19 @@ def redact_secrets(text: str) -> str:
     """Return `text` with credential-shaped values replaced by REDACTION_MASK."""
     if not text:
         return text
-    out = text
-    for pattern in _TOKEN_PATTERNS:
-        out = pattern.sub(REDACTION_MASK, out)
-    out = _OTPAUTH_SECRET_RE.sub(rf"\1{REDACTION_MASK}", out)
-    out = _NAMED_CREDENTIAL_RE.sub(_mask_kv, out)
-    out = _ENV_CREDENTIAL_RE.sub(_mask_kv, out)
+    out = _PRIVATE_KEY.sub(REDACTION_MASK, text)
+    if _TOKEN_CANDIDATE.search(out):
+        # A substitution can expose a new boundary for a later pattern.
+        for pattern in _TOKEN_PATTERNS:
+            out = pattern.sub(REDACTION_MASK, out)
+    # These patterns require literal separators. Avoid full regex scans of
+    # prose without them.
+    if "://" in out:
+        out = _OTPAUTH_SECRET_RE.sub(rf"\1{REDACTION_MASK}", out)
+    if ":" in out or "=" in out:
+        out = _NAMED_CREDENTIAL_RE.sub(_mask_kv, out)
+    if "=" in out:
+        out = _ENV_CREDENTIAL_RE.sub(_mask_kv, out)
     return out
 
 

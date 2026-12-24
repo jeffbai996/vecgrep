@@ -375,6 +375,18 @@ def _fanout_chunk_count(svc, args: dict, counts: list[int] | dict[str, int] | No
     for service objects that predate the helper (and for the API dict mirror).
     """
     names = args.get("corpora")
+    if counts is None and not names:
+        searchable = getattr(svc, "_searchable_corpora", None)
+        if callable(searchable):
+            corpora = searchable()
+            if isinstance(corpora, (list, tuple)) and all(
+                ("chunk_count" in c) if isinstance(c, dict) else hasattr(c, "chunk_count")
+                for c in corpora
+            ):
+                return sum(
+                    int((c.get("chunk_count") if isinstance(c, dict) else c.chunk_count) or 0)
+                    for c in corpora
+                )
     if counts is None:
         counts = _corpus_chunk_counts(svc)
     if isinstance(counts, dict):
@@ -513,9 +525,13 @@ def _run_search(args: dict) -> str:
     args = _resolve_search(args)
     svc = _svc()
     counts: dict[str, int] | None = None
-    if args.get("rerank") is None or args.get("budget") is None:
+    corpus_arg = args.get("corpus")
+    corpora_arg = args.get("corpora")
+    need_rerank_auto = args.get("rerank") is None and corpora_arg != []
+    need_budget_auto = args.get("budget") is None and bool(corpus_arg)
+    if need_budget_auto or (need_rerank_auto and (corpus_arg or corpora_arg)):
         try:
-            counts = _corpus_chunk_counts(svc, args.get("corpus"))
+            counts = _corpus_chunk_counts(svc, corpus_arg)
         except Exception:  # noqa: BLE001 -- fallback inside _should_* handles missing counts
             counts = None
     common = {
@@ -569,7 +585,10 @@ def _run_search(args: dict) -> str:
                 }
                 for s in stubs
             ],
-            "warnings": [asdict(w) for w in warnings],
+            "warnings": [
+                {"corpus": w.corpus, "code": w.code, "message": w.message}
+                for w in warnings
+            ],
         }
         if args.get("profile") == "lookup":
             payload["evidence_status"] = _lookup_evidence_status(payload["full"] + payload["stubs"])
@@ -600,7 +619,10 @@ def _run_search(args: dict) -> str:
     payload = {
         "hits": hits,
         "stubs": [],
-        "warnings": [asdict(w) for w in outcome.warnings],
+        "warnings": [
+            {"corpus": w.corpus, "code": w.code, "message": w.message}
+            for w in outcome.warnings
+        ],
     }
     if args.get("profile") == "lookup":
         payload["evidence_status"] = _lookup_evidence_status(hits)

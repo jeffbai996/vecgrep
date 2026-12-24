@@ -20,8 +20,11 @@ from .store.bm25_store import QUERY_STOPWORDS
 _VOWELS = frozenset("aeiouy")
 _DOUBLE_CONSONANTS = frozenset("bdfglmnprstz")
 _STRUCTURED_CODE_RE = re.compile(
-    r"(?<![A-Za-z0-9])([A-Za-z]{2,}-\d+(?:-[A-Za-z0-9]+)*)(?![A-Za-z0-9])"
+    r"(?<![A-Za-z0-9_])"
+    r"([A-Za-z]{2,}(?:[-_][A-Za-z0-9]+)*[-_][A-Za-z0-9]*\d[A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*)"
+    r"(?![A-Za-z0-9_])"
 )
+_QUOTED_PHRASE_RE = re.compile(r'"([^"\n]*)"|`([^`\n]*)`')
 
 # Discount applied to stem/inflection matches relative to exact token matches
 # (1.0) so exact lexical matches strictly outrank morphological variants.
@@ -34,6 +37,11 @@ EXACT_CODE_BOOST = 0.15       # literal structured code (e.g. ERR-1234) in text
 BIGRAM_PROXIMITY_BOOST = 0.25 # ordered adjacent (1.0) / 1-gap (0.6) query bigrams
 SPAN_TIGHTNESS_BOOST = 0.15   # compact window covering all query terms (tightness > 0.5)
 MAX_PROXIMITY_BOOST = 1.45
+
+# Multiplier headroom for exact literal structured codes or quoted phrases so
+# near-miss variants (one character or flag different) with higher dense
+# similarity cannot outrank an exact literal match.
+EXACT_LITERAL_BOOST = 0.85
 
 
 def _has_vowel(s: str) -> bool:
@@ -228,10 +236,18 @@ def lexical_coverage(
 
     morph = 0
     if allow_morph and unmatched:
-        doc_stems = {light_stem(dt) for dt in doc_set if len(dt) >= 4}
-        for qt in unmatched:
-            if len(qt) >= 4 and light_stem(qt) in doc_stems:
-                morph += 1
+        stem_unmatched = [
+            qt for qt in unmatched if len(qt) >= 4 and qt.isascii() and qt.isalpha()
+        ]
+        if stem_unmatched:
+            doc_stems = {
+                light_stem(dt)
+                for dt in doc_set
+                if len(dt) >= 4 and dt.isascii() and dt.isalpha()
+            }
+            for qt in stem_unmatched:
+                if light_stem(qt) in doc_stems:
+                    morph += 1
 
     eff = (exact + morph_weight * morph) / len(unique_q)
     return exact, morph, min(1.0, eff)
@@ -244,6 +260,7 @@ def merge_morph_hits(
     doc_words_fn: Callable[[str, dict], list[str]],
     *,
     penalty_exp: float,
+    coverage_fn: Callable[[str, dict], tuple[int, int, float]] | None = None,
 ) -> list[tuple[str, float, dict]]:
     """Combine exact BM25 hits with raw morphological rescue hits.
 
@@ -266,8 +283,13 @@ def merge_morph_hits(
         else:
             exact_score, payload = 0.0, morph_by_id[cid][1]
 
-        dt = doc_words_fn(cid, payload)
-        k_ex, k_mo, eff_cov = lexical_coverage(unique_q, dt, allow_morph=True)
+        # The service can reuse the same counts for rescue and hybrid fusion.
+        if coverage_fn is None:
+            k_ex, k_mo, eff_cov = lexical_coverage(
+                unique_q, doc_words_fn(cid, payload), allow_morph=True
+            )
+        else:
+            k_ex, k_mo, eff_cov = coverage_fn(cid, payload)
         if k_mo == 0:
             if cid in exact_by_id:
                 merged.append((cid, exact_score, payload))
@@ -295,10 +317,25 @@ def merge_morph_hits(
 
 
 def extract_structured_codes(raw_query: str) -> tuple[str, ...]:
-    """Extract literal hyphenated alphanumeric codes like ERR-1234 or CFG-5678."""
+    """Extract literal hyphenated/underscore alphanumeric codes like ERR-1234 or ERR_SG_4419."""
     return tuple(
         dict.fromkeys(m.group(1).lower() for m in _STRUCTURED_CODE_RE.finditer(raw_query))
     )
+
+
+def extract_quoted_phrases(raw_query: str) -> tuple[str, ...]:
+    """Extract literal double-quoted or backtick-quoted phrases (lowercased,
+    whitespace-collapsed). Empty or 1-character quoted spans are consumed
+    without mispairing subsequent quotes."""
+    if not raw_query or ('"' not in raw_query and "`" not in raw_query):
+        return ()
+    out: list[str] = []
+    for m in _QUOTED_PHRASE_RE.finditer(raw_query):
+        raw_span = m.group(1) if m.group(1) is not None else (m.group(2) or "")
+        phrase = " ".join(raw_span.lower().split())
+        if len(phrase) >= 2 and any(ch.isalnum() for ch in phrase) and phrase not in out:
+            out.append(phrase)
+    return tuple(out)
 
 
 def _min_covering_span(doc_tokens: list[str], target: set[str]) -> int | None:
@@ -331,10 +368,92 @@ def _min_covering_span(doc_tokens: list[str], target: set[str]) -> int | None:
     return best
 
 
-@functools.lru_cache(maxsize=4096)
+def _is_cjk_char(ch: str) -> bool:
+    codepoint = ord(ch)
+    return (
+        0x4E00 <= codepoint <= 0x9FFF
+        or 0x3400 <= codepoint <= 0x4DBF
+        or 0x3040 <= codepoint <= 0x30FF
+        or 0xAC00 <= codepoint <= 0xD7AF
+    )
+
+
 def _bounded_code_pattern(code: str) -> re.Pattern[str]:
-    """Compiled matcher for a lowercased code bounded by non-alphanumerics."""
-    return re.compile(rf"(?<![a-z0-9]){re.escape(code.lower())}(?![a-z0-9])")
+    """Compiled Unicode-boundary-aware matcher for a lowercased code.
+
+    Intentionally uncached so query literals are never retained across requests.
+    """
+    return re.compile(rf"(?<!\w){re.escape(code.lower())}(?!\w)")
+
+
+def _bounded_phrase_pattern(phrase: str) -> re.Pattern[str]:
+    """Compiled Unicode-boundary-aware matcher for a lowercased literal phrase.
+
+    Intentionally uncached so query literals are never retained across requests.
+    """
+    prefix = (
+        r"(?<!\w)"
+        if (phrase[0] == "_" or (phrase[0].isalnum() and not _is_cjk_char(phrase[0])))
+        else ""
+    )
+    suffix = (
+        r"(?!\w)"
+        if (phrase[-1] == "_" or (phrase[-1].isalnum() and not _is_cjk_char(phrase[-1])))
+        else ""
+    )
+    return re.compile(prefix + re.escape(phrase) + suffix)
+
+
+def has_structured_code(codes: tuple[str, ...], raw_text_lower: str) -> bool:
+    """Return True if any bounded structured code appears in `raw_text_lower`."""
+    if not codes or not raw_text_lower:
+        return False
+    return any(_bounded_code_pattern(code).search(raw_text_lower) for code in codes)
+
+
+def has_quoted_phrase(quoted_phrases: tuple[str, ...], raw_text_lower: str) -> bool:
+    """Return True if any bounded quoted phrase appears in `raw_text_lower`."""
+    if not quoted_phrases or not raw_text_lower:
+        return False
+    norm_text: str | None = None
+    for phrase in quoted_phrases:
+        pat = _bounded_phrase_pattern(phrase)
+        if pat.search(raw_text_lower):
+            return True
+        if norm_text is None:
+            norm_text = " ".join(raw_text_lower.split())
+        if pat.search(norm_text):
+            return True
+    return False
+
+
+def exact_literal_match_boost(
+    codes: tuple[str, ...],
+    quoted_phrases: tuple[str, ...],
+    raw_text_lower: str,
+) -> float:
+    """Multiplier in [1.0, 1.0 + EXACT_LITERAL_BOOST] for exact code/phrase hits."""
+    if not raw_text_lower or (not codes and not quoted_phrases):
+        return 1.0
+    total = len(codes) + len(quoted_phrases)
+    hits = 0
+    for code in codes:
+        if _bounded_code_pattern(code).search(raw_text_lower):
+            hits += 1
+    if quoted_phrases:
+        norm_text: str | None = None
+        for phrase in quoted_phrases:
+            pat = _bounded_phrase_pattern(phrase)
+            if pat.search(raw_text_lower):
+                hits += 1
+            else:
+                if norm_text is None:
+                    norm_text = " ".join(raw_text_lower.split())
+                if pat.search(norm_text):
+                    hits += 1
+    if hits == 0:
+        return 1.0
+    return 1.0 + EXACT_LITERAL_BOOST * (hits / total)
 
 
 def proximity_boost(

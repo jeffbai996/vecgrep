@@ -23,6 +23,8 @@ _CODE_FENCE = "```"
 def _has_table(text: str) -> bool:
     """A markdown table = a pipe row followed (within the chunk) by the
     |---|-style separator row. A stray `|` in prose doesn't count."""
+    if "|" not in text:
+        return False
     saw_pipe_row = False
     for line in text.splitlines():
         stripped = line.strip().lstrip("> ").strip()
@@ -52,11 +54,13 @@ def chunk_enrichment(
     """
     speakers: list[str] = []
     seen: set[str] = set()
-    for m in _EVENT_HEADER.finditer(text):
-        name = m.group("speaker").strip()
-        if name and name not in seen:
-            seen.add(name)
-            speakers.append(name)
+    # Every speaker header opens with a literal "**"; skip the scan without it.
+    if "**" in text:
+        for m in _EVENT_HEADER.finditer(text):
+            name = m.group("speaker").strip()
+            if name and name not in seen:
+                seen.add(name)
+                speakers.append(name)
     if not speakers and fallback_speaker:
         clean = fallback_speaker.strip()
         if clean:

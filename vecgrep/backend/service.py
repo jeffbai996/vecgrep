@@ -22,14 +22,13 @@ import weakref
 from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict
 from collections.abc import Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait as _wait_futures
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast, get_args
+from typing import Any, Literal, cast, get_args
 
-if TYPE_CHECKING:
-    from qdrant_client.http import models as qm
+from qdrant_client.http import models as qm
 
 from .aliases import aliases_path, expand_query, load_alias_map_cached
 from .assembly import (
@@ -37,6 +36,7 @@ from .assembly import (
     DEFAULT_MAX_TOTAL,
     DEFAULT_STUB_TOKEN_CEILING,
     ResultStub,
+    TextScoreCache,
     dedup_near_duplicates,
     mmr_select,
     split_full_and_stubs,
@@ -68,7 +68,11 @@ from .mutation_journal import MutationJournal
 from .source_labels import apply_labels, load_source_labels_cached, source_labels_path
 from .lexical import (
     build_morph_variants,
+    exact_literal_match_boost,
+    extract_quoted_phrases,
     extract_structured_codes,
+    has_quoted_phrase,
+    has_structured_code,
     lexical_coverage,
     merge_morph_hits,
     min_should_match,
@@ -218,6 +222,35 @@ class _StageTimer:
         self.vector_raw_hits = 0
         self.vector_kept_hits = 0
         self.vector_failed = False
+        # Optional per-search precomputed query/filter state reused across
+        # every corpus in a fan-out to avoid repeating identical work N times.
+        self.is_priv: bool | None = None
+        self.filters_validated = False
+        self.filter_now: float | None = None
+        self.compiled_filter: Any = None
+        self.base_qdrant_filter: Any = None
+        self.base_has_unpushed: bool | None = None
+        self.q_toks: list[str] | None = None
+        self.unique_q: list[str] | None = None
+        self.q_set: set[str] | None = None
+        self.structured_codes: tuple[str, ...] | None = None
+        self.quoted_phrases: tuple[str, ...] | None = None
+        self.symbols: Any = None
+        self.literal_query: bool | None = None
+        # Multi-corpus hybrid searches collect raw per-candidate fusion inputs
+        # here so search_with_diagnostics can re-fuse across corpora on one
+        # global rank and calibrated semantic confidence scale.
+        self.collect_fusion_meta = False
+        self.fusion_meta: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def record_fusion_meta(
+        self, corpus_name: str, entries: dict[str, dict[str, Any]]
+    ) -> None:
+        if not entries:
+            return
+        with self._lock:
+            for cid, info in entries.items():
+                self.fusion_meta[(corpus_name, cid)] = info
 
     def record_retired(self, corpus_name: str, source_id: str) -> None:
         with self._lock:
@@ -277,6 +310,14 @@ class _SearchRuntime:
             max_workers=self.workers,
             thread_name_prefix="vecgrep-corpus",
         )
+        # Dedicated bounded leaf executor for overlapping BM25 reads with
+        # embed+vector calls and fanning out contextualized _rerank_texts
+        # fetches. Leaf tasks never submit back into `executor` or
+        # `io_executor`, so waiting from a corpus worker cannot deadlock.
+        self.io_executor = ThreadPoolExecutor(
+            max_workers=self.workers,
+            thread_name_prefix="vecgrep-io",
+        )
         self._embedding_lock = threading.Lock()
         self._embedding_futures: dict[
             tuple[str, int, bytes], Future[list[float]]
@@ -322,6 +363,7 @@ class _SearchRuntime:
         # still running, so pending work is allowed to finish without blocking
         # the config-reload or garbage-collection thread.
         self.executor.shutdown(wait=False, cancel_futures=False)
+        self.io_executor.shutdown(wait=False, cancel_futures=False)
 
 
 _SEARCH_RUNTIMES_LOCK = threading.Lock()
@@ -465,9 +507,163 @@ RRF_BM25_REL_FLOOR = 0.25
 LEXICAL_GATE_FLOOR = 0.03
 # Width (calibrated-pct points) of the lexical gate's decay below the best dense hit.
 LEXICAL_GATE_TAU = 5.0
+# Calibrated natural-language (non-literal) hybrid fusion parameters:
+# - Lower vector floor preserves separation between strong and weak semantic hits.
+# - Bounded NL lexical scale keeps BM25 as a corroboration/tie-breaking signal
+#   rather than overpowering large dense confidence margins.
+# - Standardized logit decay (slope * (cos - center)) avoids sigmoid saturation
+#   at high confidence (90-99%) masking real cosine gaps.
+RRF_NL_VECTOR_FLOOR = 0.05
+NL_BM25_SCALE = 0.25
+LEXICAL_GATE_LOGIT_TAU = 0.18
 # Extra cosine-floor margin (COSINE_FLOOR_MARGIN units) for merged-scope
 # natural-language searches.
 MERGED_SCOPE_FLOOR_SLACK = 0.04
+
+
+def _hybrid_rrf_score(
+    *,
+    vec_pct: float | None,
+    vec_logit: float | None,
+    vec_rank: int | None,
+    ref_max_logit: float,
+    bm25_score: float | None,
+    bm25_rank: int | None,
+    ref_max_bm25: float,
+    eff_cov: float,
+    bm25_w: float,
+    prox: float,
+    lit_boost: float,
+    gate_lexical: bool,
+) -> float:
+    """Shared hybrid RRF formula used by both single-corpus fusion and
+    scope-level multi-corpus re-fusion so rankings stay corpus-partition
+    consistent.
+
+    When `gate_lexical` is True (natural-language query on a healthy calibrated
+    dense channel), phrase proximity multiplies only the dense-gated lexical
+    term — never the dense term — so keyword-stuffed traps cannot bypass dense
+    gating via bigram proximity. Literal queries and vector-degraded fallbacks
+    retain full lexical and proximity weight.
+    """
+    raw = 0.0
+    if vec_pct is not None and vec_rank is not None:
+        p_vec = vec_pct / 100.0
+        v_floor = RRF_NL_VECTOR_FLOOR if gate_lexical else RRF_VECTOR_FLOOR
+        vec_strength = v_floor + (1.0 - v_floor) * p_vec
+        raw += vec_strength / (RRF_K + vec_rank + 1)
+
+    if bm25_score is not None and bm25_rank is not None:
+        if ref_max_bm25 > 0.0:
+            bm25_rel = max(0.0, min(1.0, bm25_score / ref_max_bm25))
+            bm25_quality = eff_cov * (
+                RRF_BM25_REL_FLOOR + (1.0 - RRF_BM25_REL_FLOOR) * bm25_rel
+            )
+        else:
+            bm25_quality = RRF_BM25_REL_FLOOR * eff_cov
+
+        if gate_lexical:
+            p_dense = (vec_pct / 100.0) if vec_pct is not None else 0.0
+            gate = (
+                LEXICAL_GATE_FLOOR
+                + (1.0 - LEXICAL_GATE_FLOOR) * p_dense * p_dense
+            )
+            if (
+                vec_logit is not None
+                and LEXICAL_GATE_TAU > 0.0
+                and LEXICAL_GATE_LOGIT_TAU > 0.0
+            ):
+                gap_z = max(0.0, ref_max_logit - vec_logit)
+                gate *= math.exp(-gap_z / LEXICAL_GATE_LOGIT_TAU)
+            bm25_quality *= NL_BM25_SCALE * prox * gate
+        raw += (bm25_w * bm25_quality) / (RRF_K + bm25_rank + 1)
+
+    if not gate_lexical:
+        raw *= prox
+    if lit_boost != 1.0:
+        raw *= lit_boost
+    return raw
+
+
+def _refuse_cross_corpus_hybrid(
+    results: list[SearchResult],
+    fusion_meta: dict[tuple[str, str], dict[str, Any]],
+) -> None:
+    """Re-fuse multi-corpus hybrid candidates on one global rank and calibrated
+    semantic confidence scale (in-place, O(N log N), zero extra I/O).
+
+    Per-corpus RRF awards every irrelevant corpus its own vector rank #1, BM25
+    rank #1, local max_bm25, and local max dense confidence (yielding zero
+    lexical distance decay for traps inside irrelevant corpora). Computing
+    ranks and reference maxima across the merged candidate pool removes those
+    corpus-boundary artifacts while preserving per-corpus rank_weight,
+    bm25_weight, recency decay, and symbol definition boosts.
+    """
+    meta_rows: list[tuple[int, dict[str, Any]]] = []
+    for idx, r in enumerate(results):
+        info = fusion_meta.get((r.corpus, r.chunk_id))
+        if info is not None:
+            meta_rows.append((idx, info))
+    if len(meta_rows) < 2:
+        return
+    if len({results[idx].corpus for idx, _ in meta_rows}) < 2:
+        return
+
+    vec_rows = [
+        (idx, info) for idx, info in meta_rows if info["vec_pct"] is not None
+    ]
+    vec_rows.sort(
+        key=lambda item: (
+            item[1]["vec_logit"],
+            item[1]["vec_pct"],
+            item[1]["vec_cos"] or 0.0,
+        ),
+        reverse=True,
+    )
+    global_vec_rank: dict[int, int] = {
+        idx: rank for rank, (idx, _) in enumerate(vec_rows)
+    }
+    cal_logits = [
+        float(info["vec_logit"]) for _, info in vec_rows if info["gate_lexical"]
+    ]
+    global_max_logit = (
+        max(cal_logits)
+        if cal_logits
+        else (float(vec_rows[0][1]["vec_logit"]) if vec_rows else 0.0)
+    )
+
+    bm25_rows = [
+        (idx, info) for idx, info in meta_rows if info["bm25_score"] is not None
+    ]
+    bm25_rows.sort(key=lambda item: item[1]["bm25_score"], reverse=True)
+    global_bm25_rank: dict[int, int] = {
+        idx: rank for rank, (idx, _) in enumerate(bm25_rows)
+    }
+    global_max_bm25 = (
+        float(bm25_rows[0][1]["bm25_score"]) if bm25_rows else 0.0
+    )
+
+    for idx, info in meta_rows:
+        new_rrf = _hybrid_rrf_score(
+            vec_pct=info["vec_pct"],
+            vec_logit=info["vec_logit"],
+            vec_rank=global_vec_rank.get(idx),
+            ref_max_logit=global_max_logit,
+            bm25_score=info["bm25_score"],
+            bm25_rank=global_bm25_rank.get(idx),
+            ref_max_bm25=global_max_bm25,
+            eff_cov=float(info["eff_cov"]),
+            bm25_w=float(info["bm25_w"]),
+            prox=float(info["prox"]),
+            lit_boost=float(info["lit_boost"]),
+            gate_lexical=bool(info["gate_lexical"]),
+        )
+        r = results[idx]
+        decay = float(info["decay"])
+        weight = float(info["weight"])
+        def_boost = float(info["def_boost"])
+        r.explain["rrf"] = float(new_rrf)
+        r.score = float(new_rrf * decay * weight * def_boost)
 
 _LITERAL_TOKEN_RE = re.compile(
     r"[\"`]|\b\w*(?:[0-9_]\w*[A-Za-z]|[A-Za-z]\w*[0-9_])\w*\b|\b[a-z]+[A-Z]\w*|\b[A-Z][a-z0-9]+[A-Z]\w*|\w[.:/]\w"
@@ -567,6 +763,9 @@ _SECONDS_PER_DAY = 86400.0
 # Texts gathered across documents before one prewarm embed call: eight
 # 64-text windows, enough to keep two or three overflow hosts busy at once.
 _PREWARM_BATCH = 512
+# Most document text one index call carries from prewarm to the locked phase.
+# Files past it are read again, so a huge backfill does not sit in memory.
+_LOADED_DOCS_MAX_CHARS = 32 * 1024 * 1024
 _EXPLORER_CACHE_MAX_ENTRIES = 16
 
 # Lowest multiplier recency decay may apply (1.0 disables decay's effect,
@@ -685,6 +884,10 @@ class SearchResult:
         if pct >= RELEVANCE_RELATED_PCT:
             return "related"
         return "weak"
+
+
+_coverage_scores = TextScoreCache[tuple[int, int, float]]()
+_proximity_scores = TextScoreCache[float]()
 
 
 class VecgrepService:
@@ -1061,12 +1264,14 @@ class VecgrepService:
         *,
         include: str | None = None,
         refresh: bool = False,
+        loaded: _LoadedDocs | None = None,
     ) -> tuple[dict[tuple[str, str], list[Chunk]], dict[tuple[str, str], list[float]]]:
         """Warm EmbedCache for dirty chunks outside the corpus write lock so slow
         network/GPU embedding never blocks concurrent search readers.
 
         `refresh` also warms documents whose content hash is unchanged: their
-        chunk contexts may have changed, and that changes the embedded text."""
+        chunk contexts may have changed, and that changes the embedded text.
+        `loaded` collects the documents read here for the locked phase."""
         prewarmed_chunks: dict[tuple[str, str], list[Chunk]] = {}
         prewarmed_vectors: dict[tuple[str, str], list[float]] = {}
         if self.ephemeral or self._embed_cache is None:
@@ -1090,7 +1295,13 @@ class VecgrepService:
             chunker = self.chunker(chunker_name)
             context_store = (contextualize.ContextStore.default()
                              if corpus_name in contextualize.enabled_corpora() else None)
-            docs = _expand(source, adapter, include=include, exclude_dir=self.registry.sources_dir)
+            docs = _expand(
+                source,
+                adapter,
+                include=include,
+                exclude_dir=self.registry.sources_dir,
+                collect=loaded,
+            )
             recorded_hashes = corpus.source_hashes if corpus is not None else {}
             max_rows = getattr(self._embed_cache, "_max_rows", 0)
             # Texts from several documents share one embed call, so a backlog
@@ -1133,6 +1344,8 @@ class VecgrepService:
                         flush()
             flush()
         except Exception:  # noqa: BLE001 -- Prewarm is best-effort; canonical errors surface inside _index_locked.
+            if loaded is not None:
+                loaded.clear()
             return {}, {}
         return prewarmed_chunks, prewarmed_vectors
 
@@ -1170,13 +1383,19 @@ class VecgrepService:
         """
         prewarmed_chunks: dict[tuple[str, str], list[Chunk]] = {}
         prewarmed_vectors: dict[tuple[str, str], list[float]] = {}
+        loaded = _LoadedDocs()
         if (
             not force
             and not kwargs.get("bypass_embed_cache")
             and kwargs.get("resume_source_counts") is None
         ):
             prewarmed_chunks, prewarmed_vectors = self._prewarm_index_embeddings(
-                source, corpus_name, chunker_name, include=include, refresh=refresh
+                source,
+                corpus_name,
+                chunker_name,
+                include=include,
+                refresh=refresh,
+                loaded=loaded,
             )
         with self._index_admission(corpus_name, "index"):
             self._recover_corpus_locked(corpus_name)
@@ -1196,6 +1415,7 @@ class VecgrepService:
                 refresh=refresh,
                 prewarmed_chunks=prewarmed_chunks,
                 prewarmed_vectors=prewarmed_vectors,
+                loaded=loaded,
                 **kwargs,
             )
 
@@ -1220,10 +1440,16 @@ class VecgrepService:
             return 0, 0, 0
         prewarmed_chunks: dict[tuple[str, str], list[Chunk]] = {}
         prewarmed_vectors: dict[tuple[str, str], list[float]] = {}
+        loaded = _LoadedDocs()
         if not force:
             for src in cleaned:
                 pc, pv = self._prewarm_index_embeddings(
-                    src, corpus_name, chunker_name, include=include, refresh=refresh
+                    src,
+                    corpus_name,
+                    chunker_name,
+                    include=include,
+                    refresh=refresh,
+                    loaded=loaded,
                 )
                 prewarmed_chunks.update(pc)
                 prewarmed_vectors.update(pv)
@@ -1256,6 +1482,7 @@ class VecgrepService:
                                 refresh=refresh,
                                 prewarmed_chunks=prewarmed_chunks,
                                 prewarmed_vectors=prewarmed_vectors,
+                                loaded=loaded,
                             )
                         except (AdapterError, CorpusError) as exc:
                             if failed is not None:
@@ -1343,6 +1570,7 @@ class VecgrepService:
         refresh: bool = False,
         prewarmed_chunks: dict[tuple[str, str], list[Chunk]] | None = None,
         prewarmed_vectors: dict[tuple[str, str], list[float]] | None = None,
+        loaded: _LoadedDocs | None = None,
     ) -> tuple[int, int, int]:
         """Index a source into a corpus. Returns (docs, chunks, skipped).
 
@@ -1464,6 +1692,7 @@ class VecgrepService:
                 docs = _expand(
                     source, adapter, include=include, exclude_dir=self.registry.sources_dir,
                     inventory=inventory if root is not None else None, failed=failed,
+                    reuse=loaded,
                 )
             except OSError:
                 if root is None:
@@ -2175,6 +2404,7 @@ class VecgrepService:
         timer.raw_query = raw_query
         timer.allow_retired = allow_retired
         timer.defer_abstention = len(corpora) > 1 and mode == "hybrid"
+        timer.collect_fusion_meta = len(corpora) > 1 and mode == "hybrid"
         if user_filters and _has_invalid_filter(user_filters):
             return SearchOutcome(
                 [],
@@ -2198,6 +2428,30 @@ class VecgrepService:
             f.removeprefix("-").startswith(("source:", "source_path:"))
             for f in (user_filters or ())
         )
+        filter_now = time.time()
+        timer.is_priv = is_priv
+        timer.filters_validated = True
+        timer.filter_now = filter_now
+        timer.compiled_filter = _compile_payload_filter(
+            effective_filters, default_active=True, now=filter_now
+        )
+        if not has_source_filter:
+            timer.base_qdrant_filter, timer.base_has_unpushed = _build_qdrant_filter(
+                effective_filters, allowed_sources=None, now=filter_now
+            )
+        if len(corpora) > 1:
+            q_toks = query_tokens(query)
+            unique_q = list(dict.fromkeys(q_toks))
+            structured_codes = extract_structured_codes(raw_query)
+            quoted_phrases = extract_quoted_phrases(raw_query)
+            symbols = extract_query_symbols(raw_query)
+            timer.q_toks = q_toks
+            timer.unique_q = unique_q
+            timer.q_set = set(unique_q)
+            timer.structured_codes = structured_codes
+            timer.quoted_phrases = quoted_phrases
+            timer.symbols = symbols
+            timer.literal_query = _is_literal_query(raw_query, symbols, structured_codes)
 
         results: list[SearchResult] = []
         warnings: list[SearchWarning] = []
@@ -2315,6 +2569,9 @@ class VecgrepService:
             # Every corpus that produced candidates abstained on its own:
             # the scope as a whole has no credible evidence.
             results = []
+
+        if timer.collect_fusion_meta and results and not timer.vector_failed:
+            _refuse_cross_corpus_hybrid(results, timer.fusion_meta)
 
         # Collapse near-duplicate chunks from the same source before selecting,
         # so adjacent sentence-windows and repeated messages (bot alert spam,
@@ -3351,21 +3608,23 @@ class VecgrepService:
         if not enabled:
             return {}
         by_corpus: dict[str, list[str]] = {}
+        seen_by_corpus: dict[str, set[str]] = {}
         for c in candidates:
             if c.chunk_id and c.corpus in enabled:
-                by_corpus.setdefault(c.corpus, []).append(c.chunk_id)
+                seen = seen_by_corpus.get(c.corpus)
+                if seen is None:
+                    seen = set()
+                    seen_by_corpus[c.corpus] = seen
+                    by_corpus[c.corpus] = []
+                if c.chunk_id not in seen:
+                    seen.add(c.chunk_id)
+                    by_corpus[c.corpus].append(c.chunk_id)
         if not by_corpus:
             return {}
         items = list(by_corpus.items())
-        use_pool = (
-            len(items) > 1
-            and not self.ephemeral
-            and bool(self.settings.qdrant_url)
-            and self._search_runtime().workers > 1
-            and not threading.current_thread().name.startswith("vecgrep-corpus")
-        )
-        if use_pool:
-            pool = self._search_runtime().executor
+        runtime = self._search_runtime() if len(items) > 1 else None
+        if runtime is not None and runtime.workers > 1:
+            pool = runtime.io_executor
             pending = [
                 pool.submit(
                     self.store.get_many_by_id,
@@ -3375,12 +3634,16 @@ class VecgrepService:
                 )
                 for corpus_name, ids in items[1:]
             ]
-            batches = [
-                self.store.get_many_by_id(
+            try:
+                first_batch = self.store.get_many_by_id(
                     _collection_for(items[0][0]), items[0][1], fields=("search_text",)
-                ),
-                *(fut.result() for fut in pending),
-            ]
+                )
+                batches = [first_batch, *(fut.result() for fut in pending)]
+            except BaseException:
+                for fut in pending:
+                    fut.cancel()
+                _wait_futures(pending)
+                raise
         else:
             batches = [
                 self.store.get_many_by_id(
@@ -3609,13 +3872,18 @@ class VecgrepService:
         timer = timer or _StageTimer()
         fetch_k = max(CANDIDATE_POOL, top_k)
 
+        bm25_known_empty = False
         if mode in ("hybrid", "bm25") and isinstance(self.bm25, BM25SqliteStore):
             with timer.measure("bm25"):
                 expected = corpus.chunk_count or self.store.count(collection)
-                consistent = not expected or (
-                    self.bm25.exists(corpus.name)
-                    and self.bm25.count(corpus.name) == expected
-                )
+                if not expected:
+                    consistent = True
+                    bm25_known_empty = True
+                else:
+                    consistent = (
+                        self.bm25.exists(corpus.name)
+                        and self.bm25.count(corpus.name) == expected
+                    )
             if not consistent:
                 raise CorpusError(
                     f"BM25 SQLite index missing or inconsistent for {corpus.name}; "
@@ -3626,17 +3894,21 @@ class VecgrepService:
         qdrant_filter = None
         has_unpushed = False
         if user_filters:
-            if _has_invalid_filter(user_filters):
+            if not timer.filters_validated and _has_invalid_filter(user_filters):
                 return []
             if not _corpus_matches_filters(corpus.name, user_filters):
                 return []
             allowed_sources = _filter_corpus_sources(corpus, user_filters)
             if allowed_sources is not None and not allowed_sources:
                 return []
-        filter_now = time.time()
-        qdrant_filter, has_unpushed = _build_qdrant_filter(
-            effective_filters or [], allowed_sources=allowed_sources, now=filter_now
-        )
+        filter_now = timer.filter_now if timer.filter_now is not None else time.time()
+        if allowed_sources is None and timer.base_has_unpushed is not None:
+            qdrant_filter = timer.base_qdrant_filter
+            has_unpushed = timer.base_has_unpushed
+        else:
+            qdrant_filter, has_unpushed = _build_qdrant_filter(
+                effective_filters or [], allowed_sources=allowed_sources, now=filter_now
+            )
 
         qdrant_fetch_k = (
             max(fetch_k * 8, 400) if has_unpushed else fetch_k
@@ -3652,19 +3924,23 @@ class VecgrepService:
             )
         )
 
-        is_priv = private_audience()
+        is_priv = timer.is_priv if timer.is_priv is not None else private_audience()
         allow_retired = bool(timer.allow_retired) and is_priv
         can_skip_payload_filter = is_priv and (
             allow_retired or "meta.status=active" in (effective_filters or ())
         )
-        compiled_filter = _compile_payload_filter(
-            effective_filters or [], default_active=True, now=filter_now
+        compiled_filter = (
+            timer.compiled_filter
+            if timer.compiled_filter is not None
+            else _compile_payload_filter(
+                effective_filters or [], default_active=True, now=filter_now
+            )
         )
 
         def _payload_visible(payload: dict, fallback_id: str = "") -> bool:
             meta = payload.get("metadata") or {}
             sid = str(payload.get("source_id") or fallback_id)
-            if "expires_at" in meta and is_expired(meta):
+            if is_expired(meta):
                 timer.record_expired(corpus.name, sid)
                 return False
             if opt_in_withheld(meta):
@@ -3680,12 +3956,22 @@ class VecgrepService:
             return compiled_filter(payload)
 
         raw_query = getattr(timer, "raw_query", None) or query
-        q_toks = query_tokens(query)
-        unique_q = list(dict.fromkeys(q_toks))
-        q_set = set(unique_q)
-        structured_codes = extract_structured_codes(raw_query)
-        symbols = extract_query_symbols(raw_query)
-        literal_query = _is_literal_query(raw_query, symbols, structured_codes)
+        if timer.q_toks is not None and timer.unique_q is not None and timer.q_set is not None:
+            q_toks = timer.q_toks
+            unique_q = timer.unique_q
+            q_set = timer.q_set
+            structured_codes = timer.structured_codes or ()
+            quoted_phrases = timer.quoted_phrases or ()
+            symbols = timer.symbols
+            literal_query = bool(timer.literal_query)
+        else:
+            q_toks = query_tokens(query)
+            unique_q = list(dict.fromkeys(q_toks))
+            q_set = set(unique_q)
+            structured_codes = extract_structured_codes(raw_query)
+            quoted_phrases = extract_quoted_phrases(raw_query)
+            symbols = extract_query_symbols(raw_query)
+            literal_query = _is_literal_query(raw_query, symbols, structured_codes)
         # Merged natural-language searches judge dense noise at scope level
         # (see _StageTimer.defer_abstention): a hard per-corpus cosine cliff
         # would hide a near-floor semantic match in one corpus while keyword
@@ -3697,20 +3983,69 @@ class VecgrepService:
             if mode == "hybrid" and timer.defer_abstention and not literal_query
             else 0.0
         )
+        # Only lexical features depend solely on the ordered query tokens,
+        # literal codes and chunk text. Never reuse eligibility or final ranks.
+        query_digest = hashlib.sha256(
+            json.dumps((q_toks, structured_codes)).encode()
+        ).digest()
+        word_sources: dict[str, tuple[str, bytes]] = {}
         chunk_words: dict[str, list[str]] = {}
+        coverage_local: dict[str, tuple[int, int, float]] = {}
+        prox_local: dict[str, float] = {}
+
+        def _word_source(cid: str, payload: dict) -> tuple[str, bytes]:
+            source = word_sources.get(cid)
+            if source is None:
+                text = _lexical_text(payload)
+                key = hashlib.sha256(
+                    query_digest + text.encode("utf-8", "surrogatepass")
+                )
+                source = word_sources[cid] = (text, key.digest())
+            return source
 
         def _chunk_words(cid: str, payload: dict) -> list[str]:
             words = chunk_words.get(cid)
             if words is None:
-                words = tokenize(payload.get("search_text") or payload.get("text") or "")
+                text, _ = _word_source(cid, payload)
+                words = tokenize(text)
                 chunk_words[cid] = words
             return words
+
+        def _coverage_for(cid: str, payload: dict) -> tuple[int, int, float]:
+            score = coverage_local.get(cid)
+            if score is not None:
+                return score
+            _, key = _word_source(cid, payload)
+            score = _coverage_scores.get(key)
+            if score is None:
+                score = lexical_coverage(
+                    unique_q, _chunk_words(cid, payload), allow_morph=True
+                )
+                _coverage_scores.put(key, score)
+            coverage_local[cid] = score
+            return score
 
         def _prox_for(cid: str, payload: dict) -> float:
             if not structured_codes and len(q_toks) < 2:
                 return 1.0
-            raw_text = (payload.get("search_text") or payload.get("text") or "").lower()
+            local_boost = prox_local.get(cid)
+            if local_boost is not None:
+                return local_boost
+            text = _lexical_text(payload)
+            # A vector hit may supply different raw text for the same ID.
+            # Preserve BM25's token source even when coverage was a cache hit.
+            word_text, key = _word_source(cid, payload)
+            if text != word_text:
+                key += hashlib.sha256(
+                    text.encode("utf-8", "surrogatepass")
+                ).digest()
+            cached = _proximity_scores.get(key)
+            if cached is not None:
+                prox_local[cid] = cached
+                return cached
+            raw_text = text.lower()
             if not raw_text:
+                prox_local[cid] = 1.0
                 return 1.0
             if not structured_codes:
                 hits = 0
@@ -3720,10 +4055,21 @@ class VecgrepService:
                         if hits >= 2:
                             break
                 if hits < 2:
+                    _proximity_scores.put(key, 1.0)
+                    prox_local[cid] = 1.0
                     return 1.0
-            return proximity_boost(
+            boost = proximity_boost(
                 structured_codes, q_toks, q_set, _chunk_words(cid, payload), raw_text
             )
+            _proximity_scores.put(key, boost)
+            prox_local[cid] = boost
+            return boost
+
+        def _lit_boost_for(payload: dict) -> float:
+            if not structured_codes and not quoted_phrases:
+                return 1.0
+            raw_text = _lexical_text(payload).lower()
+            return exact_literal_match_boost(structured_codes, quoted_phrases, raw_text)
 
         def _filter_bm25_hits(
             hits_local: list[tuple[str, float, dict]],
@@ -3783,7 +4129,7 @@ class VecgrepService:
             cov_mode, cov_exp, cov_disabled = coverage_config()
             if unique_q and not cov_disabled and cov_mode == "penalty":
                 has_full_exact = any(
-                    len(q_set & set(_chunk_words(cid, payload))) >= len(unique_q)
+                    _coverage_for(cid, payload)[0] == len(unique_q)
                     for cid, _score, payload in hits_local[:12]
                 )
                 if not has_full_exact:
@@ -3804,6 +4150,7 @@ class VecgrepService:
                             unique_q,
                             _chunk_words,
                             penalty_exp=cov_exp,
+                            coverage_fn=_coverage_for,
                         )
             return hits_local[:fetch_k]
 
@@ -3862,11 +4209,7 @@ class VecgrepService:
                             not user_filters
                             and "status" not in (h.metadata or {})
                         )
-                        or _passes_filters(
-                            _hit_to_filter_stub(h),
-                            effective_filters,
-                            default_active=True,
-                        )
+                        or compiled_filter(_hit_payload(h))
                     ]
                 timer.record_vector(raw=raw_count, kept=after_floor, failed=False)
                 return hits_local[:fetch_k]
@@ -3891,15 +4234,32 @@ class VecgrepService:
         vector_hits: list[StoredHit] = []
         bm25_hits: list[tuple[str, float, dict]] = []
 
-        if mode == "hybrid" and query_vectors is not None and not query_vectors.is_ready(corpus):
-            # Embedding is still in flight on the calling thread (`prefetch_distinct`);
-            # run BM25 immediately instead of parking this worker behind HTTP.
-            bm25_hits = _run_bm25()
-            vector_hits = _run_vector()
-        else:
-            if mode in ("hybrid", "vector"):
+        if mode == "hybrid":
+            if bm25_known_empty or (supports_raw_bm25 and not q_toks):
                 vector_hits = _run_vector()
-            if mode in ("hybrid", "bm25"):
+            elif query_vectors is None and self._search_runtime().workers > 1:
+                bm25_fut = self._search_runtime().io_executor.submit(
+                    contextvars.copy_context().run, _run_bm25
+                )
+                try:
+                    vector_hits = _run_vector()
+                    bm25_hits = bm25_fut.result()
+                except BaseException:
+                    bm25_fut.cancel()
+                    _wait_futures((bm25_fut,))
+                    raise
+            elif query_vectors is not None and not query_vectors.is_ready(corpus):
+                # Embedding is still in flight on the calling thread (`prefetch_distinct`);
+                # run BM25 immediately instead of parking this worker behind HTTP.
+                bm25_hits = _run_bm25()
+                vector_hits = _run_vector()
+            else:
+                vector_hits = _run_vector()
+                bm25_hits = _run_bm25()
+        elif mode == "vector":
+            vector_hits = _run_vector()
+        elif mode == "bm25":
+            if not bm25_known_empty:
                 bm25_hits = _run_bm25()
 
         half_life = corpus.decay_half_life_days
@@ -3933,7 +4293,8 @@ class VecgrepService:
                 decay = _recency_factor(payload.get("doc_timestamp"), half_life, now)
                 dboost = definition_boost(symbols, payload)
                 prox = _prox_for(cid, payload)
-                weighted = float(score) * decay * weight * dboost * prox
+                lit_boost = _lit_boost_for(payload)
+                weighted = float(score) * decay * weight * dboost * prox * lit_boost
                 scored_bm25.append((weighted, dboost, rank, cid, score, payload))
             scored_bm25.sort(key=lambda item: (item[0], item[1]), reverse=True)
             selected = scored_bm25[:top_k]
@@ -3970,18 +4331,22 @@ class VecgrepService:
 
         cal_center, cal_slope = _calibration_for(corpus.embed_model)
         max_vec_pct = 0.0
+        max_vec_logit = -60.0
         vec_pct_by_id: dict[str, float] = {}
+        vec_logit_by_id: dict[str, float] = {}
         for rank, hit in enumerate(vector_hits):
             cid = _id_for(hit)
             if not cid:
                 continue
+            cos_clamped = max(-1.0, min(1.0, float(hit.score)))
+            vec_logit = cal_slope * (cos_clamped - cal_center)
             vec_pct = _cosine_to_pct(hit.score, center=cal_center, slope=cal_slope)
             if vec_pct > max_vec_pct:
                 max_vec_pct = vec_pct
+            if vec_logit > max_vec_logit:
+                max_vec_logit = vec_logit
             vec_pct_by_id[cid] = vec_pct
-            p_vec = vec_pct / 100.0
-            vec_strength = RRF_VECTOR_FLOOR + (1.0 - RRF_VECTOR_FLOOR) * p_vec
-            rrf[cid] = rrf.get(cid, 0.0) + vec_strength / (RRF_K + rank + 1)
+            vec_logit_by_id[cid] = vec_logit
             sources.setdefault(cid, []).append("vector")
             payloads_by_id[cid] = _hit_payload(hit)
             vector_score_by_id[cid] = hit.score
@@ -3998,6 +4363,10 @@ class VecgrepService:
         # phrases) keep full lexical weight.
         gate_lexical = (
             not vector_failed
+            and (
+                corpus.embed_backend != "stub"
+                or _is_calibrated_model(corpus.embed_model)
+            )
             and _cosine_floor(corpus.embed_model) > 0.0
             and not literal_query
         )
@@ -4008,43 +4377,31 @@ class VecgrepService:
         required_terms = 0 if vector_failed else min_should_match(len(unique_q))
         has_lexical_evidence = False
         has_joint_evidence = False
+        bm25_eff_cov_by_id: dict[str, float] = {}
         for rank, (cid, score, payload) in enumerate(bm25_hits):
-            dt = _chunk_words(cid, payload)
-            n_exact, n_morph, eff_cov = lexical_coverage(unique_q, dt, allow_morph=True)
+            n_exact, n_morph, eff_cov = _coverage_for(cid, payload)
             has_code = _has_query_code(structured_codes, payload)
+            has_quoted = bool(quoted_phrases) and has_quoted_phrase(
+                quoted_phrases,
+                _lexical_text(payload).lower(),
+            )
+            has_exact_lit = has_code or has_quoted
             meets_minimum = n_exact + n_morph >= required_terms
             if (
                 not meets_minimum
                 and cid not in vector_score_by_id
-                and not has_code
+                and not has_exact_lit
             ):
                 continue
-            if eff_cov >= BM25_LONG_QUERY_COVERAGE or has_code:
+            if eff_cov >= BM25_LONG_QUERY_COVERAGE or has_exact_lit:
                 has_lexical_evidence = True
             if meets_minimum and vec_pct_by_id.get(cid, 0.0) >= RELEVANCE_RELATED_PCT:
                 has_joint_evidence = True
-            if max_bm25 > 0.0:
-                bm25_rel = max(0.0, min(1.0, score / max_bm25))
-                bm25_quality = eff_cov * (
-                    RRF_BM25_REL_FLOOR + (1.0 - RRF_BM25_REL_FLOOR) * bm25_rel
-                )
-            else:
-                bm25_quality = RRF_BM25_REL_FLOOR * eff_cov
-            if gate_lexical:
-                p_dense = vec_pct_by_id.get(cid, 0.0) / 100.0
-                gate = LEXICAL_GATE_FLOOR + (1.0 - LEXICAL_GATE_FLOOR) * p_dense * p_dense
-                if p_dense > 0.0 and LEXICAL_GATE_TAU > 0.0:
-                    # Lexical credit also decays with the chunk's distance
-                    # below the best dense hit: a keyword look-alike clearly
-                    # less similar than the semantic leader must not borrow
-                    # the leader's rank.
-                    gate *= math.exp(-(max_vec_pct - p_dense * 100.0) / LEXICAL_GATE_TAU)
-                bm25_quality *= gate
-            rrf[cid] = rrf.get(cid, 0.0) + (bm25_w * bm25_quality) / (RRF_K + rank + 1)
             sources.setdefault(cid, []).append("bm25")
             payloads_by_id.setdefault(cid, payload)
             bm25_score_by_id[cid] = score
             bm25_rank_by_id[cid] = rank + 1
+            bm25_eff_cov_by_id[cid] = eff_cov
 
         # For long prose, a below-center cosine can reflect a single incidental
         # word. Accept that borderline band only when the SAME related chunk
@@ -4079,19 +4436,70 @@ class VecgrepService:
         # search (curated shelves above the transcript firehose).
         decay_by_id: dict[str, float] = {}
         decayed: dict[str, float] = {}
-        # Fold phrase proximity into pre-decay `rrf[cid]` before applying
-        # recency decay so `score == explain["rrf"] * explain["decay"]` holds.
+        prox_by_id: dict[str, float] = {}
+        lit_boost_by_id: dict[str, float] = {}
+        def_boost_by_id: dict[str, float] = {}
+        # Fold phrase proximity and exact literal boosts into pre-decay
+        # `rrf[cid]` before applying recency decay so
+        # `score == explain["rrf"] * explain["decay"]` holds.
         # A definition of the queried symbol outranks lines that only mention it.
-        for cid, raw in list(rrf.items()):
-            pl = payloads_by_id.get(cid, {})
-            pre_decay = raw * _prox_for(cid, pl)
+        for cid, pl in payloads_by_id.items():
+            # Under dense-gated NL fusion, proximity only scales the gated BM25
+            # term, so skip tokenizing vector-only chunks.
+            prox = (
+                _prox_for(cid, pl)
+                if (not gate_lexical or cid in bm25_score_by_id)
+                else 1.0
+            )
+            lit_boost = _lit_boost_for(pl)
+            vr_one = vector_rank_by_id.get(cid)
+            br_one = bm25_rank_by_id.get(cid)
+            pre_decay = _hybrid_rrf_score(
+                vec_pct=vec_pct_by_id.get(cid),
+                vec_logit=vec_logit_by_id.get(cid),
+                vec_rank=(vr_one - 1) if vr_one is not None else None,
+                ref_max_logit=max_vec_logit,
+                bm25_score=bm25_score_by_id.get(cid),
+                bm25_rank=(br_one - 1) if br_one is not None else None,
+                ref_max_bm25=max_bm25,
+                eff_cov=bm25_eff_cov_by_id.get(cid, 0.0),
+                bm25_w=bm25_w,
+                prox=prox,
+                lit_boost=lit_boost,
+                gate_lexical=gate_lexical,
+            )
             rrf[cid] = pre_decay
+            prox_by_id[cid] = prox
+            lit_boost_by_id[cid] = lit_boost
             ts = pl.get("doc_timestamp")
             factor = _recency_factor(ts, half_life, now)
             decay_by_id[cid] = factor
-            decayed[cid] = pre_decay * factor * weight * definition_boost(symbols, pl)
+            dboost = definition_boost(symbols, pl)
+            def_boost_by_id[cid] = dboost
+            decayed[cid] = pre_decay * factor * weight * dboost
 
         fused = sorted(decayed.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
+        if timer.collect_fusion_meta and fused:
+            timer.record_fusion_meta(
+                corpus.name,
+                {
+                    cid: {
+                        "vec_pct": vec_pct_by_id.get(cid),
+                        "vec_logit": vec_logit_by_id.get(cid),
+                        "vec_cos": vector_score_by_id.get(cid),
+                        "bm25_score": bm25_score_by_id.get(cid),
+                        "eff_cov": bm25_eff_cov_by_id.get(cid, 0.0),
+                        "bm25_w": bm25_w,
+                        "prox": prox_by_id[cid],
+                        "lit_boost": lit_boost_by_id[cid],
+                        "gate_lexical": gate_lexical,
+                        "decay": decay_by_id[cid],
+                        "weight": weight,
+                        "def_boost": def_boost_by_id[cid],
+                    }
+                    for cid, _ in fused
+                },
+            )
         missing = [
             cid for cid, _ in fused
             if "context_before" not in payloads_by_id[cid]
@@ -5687,9 +6095,58 @@ _IGNORED_WALK_DIRS = frozenset({
 })
 
 
+class _LoadedDocs:
+    """Documents prewarm read, handed once to the locked phase of the same call.
+
+    Reading, parsing and redacting every file a second time was nearly all the
+    cost of re-indexing an unchanged directory. An entry is handed over only
+    while the file's stat is what it was before prewarm read it, so an edit
+    made while the call waited for the write lock is still picked up.
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[str, tuple[tuple[int, ...], list[Document]]] = {}
+        self._chars = 0
+
+    @staticmethod
+    def version(source: str) -> tuple[int, ...] | None:
+        try:
+            st = os.stat(source)
+        except OSError:
+            return None
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._chars = 0
+
+    def take(self, source: str, version: tuple[int, ...] | None) -> list[Document] | None:
+        entry = self._entries.pop(source, None)
+        if entry is None:
+            return None
+        self._chars -= sum(len(d.text) for d in entry[1])
+        return entry[1] if entry[0] == version else None
+
+    def put(self, source: str, version: tuple[int, ...] | None, docs: list[Document]) -> None:
+        # Visual enrichment comes from a queue, not from the file's own bytes.
+        if version is None or any("visual_state" in d.metadata for d in docs):
+            return
+        chars = sum(len(d.text) for d in docs)
+        if self._chars + chars <= _LOADED_DOCS_MAX_CHARS:
+            self._entries[source] = version, docs
+            self._chars += chars
+
+
 def _expand(
-    source: str, adapter, include: str | None = None, *, exclude_dir: Path | None = None,
-    inventory: _SourceInventory | None = None, failed: list[str] | None = None,
+    source: str,
+    adapter,
+    include: str | None = None,
+    *,
+    exclude_dir: Path | None = None,
+    inventory: _SourceInventory | None = None,
+    failed: list[str] | None = None,
+    collect: _LoadedDocs | None = None,
+    reuse: _LoadedDocs | None = None,
 ) -> list[Document]:
     """Adapters yield one or more docs. For directories, walk and re-detect.
 
@@ -5697,6 +6154,7 @@ def _expand(
     so a single index call can mix file types. `include` is an optional glob
     (fnmatch against the filename) to restrict which files are indexed — e.g.
     `*.md` to index only markdown and skip sibling `.jsonl` raws. None = all.
+    `collect` keeps local files' redacted documents for a later call to `reuse`.
     """
     p = Path(source) if not source.startswith(("http://", "https://")) else None
     if p and (inventory is not None or p.is_dir()):
@@ -5756,8 +6214,19 @@ def _expand(
             ):
                 inventory.reason = "incomplete_walk"
         for sub in sorted(candidates):
+            path_str = str(sub)
+            version = (
+                _LoadedDocs.version(path_str)
+                if collect is not None or reuse is not None
+                else None
+            )
+            if reuse is not None:
+                known = reuse.take(path_str, version)
+                if known is not None:
+                    docs.extend(known)
+                    continue
             try:
-                sub_adapter_cls = detect_adapter(str(sub))
+                sub_adapter_cls = detect_adapter(path_str)
             except AdapterError:
                 # Unsupported file types are normal in mixed directories.
                 continue
@@ -5765,11 +6234,32 @@ def _expand(
                 unreadable(sub)
                 continue
             try:
-                docs.extend(sub_adapter_cls().load(str(sub)))
+                raw_docs = list(sub_adapter_cls().load(path_str))
             except Exception:  # noqa: BLE001 -- A failed load cannot authorize pruning.
                 unreadable(sub)
-        return [redact_document(doc) for doc in docs]
-    return [redact_document(doc) for doc in adapter.load(source)]
+                continue
+            # Redact outside the adapter catch so a redaction error aborts
+            # ingestion instead of silently dropping the file.
+            redacted = [redact_document(doc) for doc in raw_docs]
+            docs.extend(redacted)
+            if collect is not None:
+                collect.put(path_str, version, redacted)
+        return docs
+    if p is None:
+        collect = reuse = None
+    version = (
+        _LoadedDocs.version(source)
+        if collect is not None or reuse is not None
+        else None
+    )
+    if reuse is not None:
+        known = reuse.take(source, version)
+        if known is not None:
+            return list(known)
+    redacted = [redact_document(doc) for doc in adapter.load(source)]
+    if collect is not None:
+        collect.put(source, version, redacted)
+    return redacted
 
 
 # Cosine-to-percentage calibration.
@@ -5822,6 +6312,18 @@ def _calibration_base_name(model: str) -> str:
     the lookup.
     """
     return model.split(":", 1)[0]
+
+
+def _is_calibrated_model(model: str | None) -> bool:
+    """Whether `model` has an empirically calibrated cosine distribution.
+
+    Uncalibrated or synthetic test embedders (e.g. `stub-1`) do not emit
+    calibrated semantic probabilities, so dense-only suppression of BM25
+    evidence must not trust their raw cosines over exact lexical matches.
+    """
+    if not model:
+        return False
+    return model in _MODEL_CALIBRATION or _calibration_base_name(model) in _MODEL_CALIBRATION
 
 
 def _calibration_for(model: str | None) -> tuple[float, float]:
@@ -5936,12 +6438,16 @@ def _hit_to_result(h: StoredHit, matched_by: list[str], model: str | None = None
     )
 
 
+def _lexical_text(payload: dict) -> str:
+    return payload.get("search_text") or payload.get("text") or ""
+
+
 def _has_query_code(codes: tuple[str, ...], payload: dict) -> bool:
     """Whether the chunk text contains one of the query's literal structured codes."""
     if not codes:
         return False
-    text = (payload.get("search_text") or payload.get("text") or "").lower()
-    return any(code in text for code in codes)
+    text = _lexical_text(payload).lower()
+    return has_structured_code(codes, text)
 
 
 def _bm25_to_result(
@@ -6176,8 +6682,6 @@ def _build_qdrant_filter(
 ) -> tuple[qm.Filter | None, bool]:
     """Translate user filter clauses into a Qdrant Filter plus a flag indicating
     whether any clause still requires post-retrieval Python evaluation."""
-    from qdrant_client.http import models as qm
-
     must: list = []
     must_not: list = []
     has_unpushed = False

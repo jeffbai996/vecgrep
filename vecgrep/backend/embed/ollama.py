@@ -126,8 +126,8 @@ def make_http_client(
 ) -> httpx.Client:
     """Create a cookie-rejecting keep-alive httpx.Client using stock transports."""
     eff_limits = limits or httpx.Limits(
-        max_connections=32,
-        max_keepalive_connections=16,
+        max_connections=64,
+        max_keepalive_connections=32,
         keepalive_expiry=120.0,
     )
     cookies = http.cookiejar.CookieJar(policy=_NoCookiePolicy())

@@ -879,3 +879,40 @@ def test_cross_encoder_keeps_default_dtype_without_cuda(monkeypatch):
 class _FakeModel_rerank_warm:
     def predict(self, pairs, **kwargs):  # kwargs: batch_size, see rerank.RERANK_BATCH
         return [float(i) for i in range(len(pairs))]
+
+
+def test_rerank_singleflight_deduplicates_concurrent_overlapping_batches(monkeypatch):
+    """Concurrent rerank calls with overlapping texts share in-flight scoring without deadlocking."""
+    import concurrent.futures
+
+    R.clear_score_cache()
+    barrier = threading.Barrier(2, timeout=5.0)
+    calls: list[list[str]] = []
+    calls_lock = threading.Lock()
+
+    def _fake_predict(query: str, pending: list[str], model_name: str) -> list[float]:
+        with calls_lock:
+            calls.append(list(pending))
+        if len(pending) >= 2:
+            try:
+                barrier.wait(timeout=0.3)
+            except threading.BrokenBarrierError:
+                pass
+        return [float(len(t)) for t in pending]
+
+    monkeypatch.setattr(R, "_predict_scores", _fake_predict)
+    monkeypatch.setattr(R, "RERANK_SCORE_CACHE_SIZE", 256)
+
+    batch_a = [("shared_one", "a1"), ("only_a", "a2")]
+    batch_b = [("shared_one", "b1"), ("only_b", "b2")]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(R.rerank, "overlap query", batch_a, "test-reranker")
+        f2 = pool.submit(R.rerank, "overlap query", batch_b, "test-reranker")
+        res_a = f1.result(timeout=5.0)
+        res_b = f2.result(timeout=5.0)
+
+    assert len(res_a) == 2 and len(res_b) == 2
+    scored_texts = [t for batch in calls for t in batch]
+    assert scored_texts.count("shared_one") == 1
+    assert set(scored_texts) == {"shared_one", "only_a", "only_b"}

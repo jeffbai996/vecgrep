@@ -381,3 +381,44 @@ def test_verified_subtree_removal_with_a_live_sibling(svc, make_doc):
     fresh = make_doc("tree/new.md", "additional project")
     svc.index(str(root), "tree")
     assert set(svc.registry.get("tree").sources) == {str(kept), str(fresh)}
+
+
+def test_redaction_failure_aborts_directory_index_instead_of_dropping_file(svc, make_doc, monkeypatch):
+    """A failure inside redact_document during a directory walk must abort indexing, never silently drop the file."""
+    from vecgrep.backend import service as service_mod
+
+    first = make_doc("redact_err/a.md", "first clean document content")
+    second = make_doc("redact_err/b.md", "second document triggering redaction error")
+
+    orig_redact = service_mod.redact_document
+
+    def _failing_redact(doc):
+        if doc.source_id.endswith("b.md"):
+            raise RuntimeError("simulated redaction crash")
+        return orig_redact(doc)
+
+    monkeypatch.setattr(service_mod, "redact_document", _failing_redact)
+    with pytest.raises(RuntimeError, match="simulated redaction crash"):
+        svc.index(str(first.parent), "redact_err")
+    assert not svc.registry.has("redact_err") or str(second) not in svc.registry.get("redact_err").sources
+
+
+def test_prewarm_loaded_docs_revalidates_on_file_edit(svc, make_doc):
+    """Incremental re-index reuses prewarmed docs when unchanged and picks up edits when modified."""
+    a = make_doc("reuse/a.md", "initial alpha body text")
+    b = make_doc("reuse/b.md", "initial beta body text")
+    root = a.parent
+
+    d1, c1, s1 = svc.index(str(root), "reuse")
+    assert d1 == 2 and c1 >= 2 and s1 == 0
+
+    # Unchanged re-index skips both cleanly.
+    d2, c2, s2 = svc.index(str(root), "reuse")
+    assert d2 == 0 and c2 == 0 and s2 == 2
+
+    # Editing a file invalidates stat version and updates indexed content.
+    a.write_text("updated alpha gamma unique_marker_42\n", encoding="utf-8")
+    d3, c3, s3 = svc.index(str(root), "reuse")
+    assert d3 == 1 and c3 >= 1 and s3 == 1
+    hits = svc.search("unique_marker_42", "reuse", mode="bm25")
+    assert any(h.source_id == str(a) for h in hits)
