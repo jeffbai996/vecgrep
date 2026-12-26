@@ -184,6 +184,21 @@ def confirm(
         )
 
 
+def _index_corpus_file(svc, target_path: str, corpus: str) -> None:
+    """Re-index one file while preserving the corpus's configured chunker."""
+    registry = getattr(svc, "registry", None)
+    chunker: str | None = None
+    if registry is not None and registry.has(corpus):
+        try:
+            chunker = registry.get(corpus, include_sources=False).chunker
+        except TypeError:
+            chunker = registry.get(corpus).chunker
+    if chunker:
+        svc.index(target_path, corpus, chunker_name=chunker)
+    else:
+        svc.index(target_path, corpus)
+
+
 def _confirm_locked(
     proposal_id: str,
     store: ProposalStore,
@@ -345,7 +360,7 @@ def _confirm_locked(
     # index() also retires any older registered spelling of this file, so the
     # edit replaces the doc's chunks instead of adding a second copy.
     try:
-        svc.index(str(target), corpus)
+        _index_corpus_file(svc, str(target), corpus)
     except Exception as e:  # noqa: BLE001 -- Write failures become explicit confirmation results instead of losing the user operation.
         # The file is on disk (truth); flag the embed failure rather than
         # pretending success. A re-index later recovers it.

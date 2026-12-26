@@ -585,6 +585,199 @@ def test_registry_is_saved_once_per_index_run_not_once_per_source(persistent_svc
     sidecars = persistent_svc.registry.sources_dir
     assert not any(Path(sid).is_relative_to(sidecars) for sid in persistent_svc.registry.get("notes").sources)
 
+
+class _SimulatedSigkill(BaseException):
+    pass
+
+
+def _make_sqlite_service(vg_home: Path, stub_backend):
+    from vecgrep.backend.config import Settings
+    from vecgrep.backend.embed.cache import CachedBackend
+    from vecgrep.backend.service import VecgrepService
+
+    settings = Settings(home=vg_home, bm25_backend="sqlite")
+    service = VecgrepService(settings=settings, ephemeral=False)
+    assert service._embed_cache is not None
+    service._backend_cache["auto"] = CachedBackend(stub_backend, service._embed_cache)
+    return service
+
+
+def test_deferred_saves_hard_crash_between_sources_recovers_existing_corpus_with_sqlite_bm25(
+    vg_home, tmp_path, stub_backend
+):
+    """A SIGKILL between source N's mutations.finish() and source N+1's
+    mutations.write() leaves Qdrant and SQLite BM25 ahead of corpora.json with
+    no pending mutation journal. Startup recovery must reconcile corpora.json
+    from the durable deferred-save marker so hybrid/BM25 search never bricks."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    doc_a = docs / "01_a.md"
+    doc_a.write_text("Initial baseline document about basalt formations.")
+
+    svc = _make_sqlite_service(vg_home, stub_backend)
+    svc.index(str(doc_a), "notes")
+    stale_corpora_bytes = svc.settings.corpora_file.read_bytes()
+    stale_sidecars = {
+        p.name: p.read_bytes() for p in svc.registry.sources_dir.glob("*.json")
+    }
+    stale_count = svc.registry.get("notes").chunk_count
+    assert stale_count > 0
+
+    doc_b = docs / "02_b.md"
+    doc_b.write_text("Second document about obsidian volcanic glass.")
+    doc_c = docs / "03_c.md"
+    doc_c.write_text("Third document about granite batholiths.")
+
+    # Simulate indexing doc_b inside deferred_saves, finishing its mutation
+    # journal, and suffering SIGKILL before doc_c writes its journal or
+    # deferred_saves flushes corpora.json.
+    real_finish = svc.mutations.finish
+    snapshot: dict[str, bytes] = {}
+
+    def kill_after_first_finish(corpus_name: str) -> None:
+        real_finish(corpus_name)
+        if not snapshot:
+            # Capture on-disk state at the exact post-finish crash boundary:
+            # Qdrant + SQLite committed, journal unlinked, corpora.json stale,
+            # dirty registry marker present.
+            assert not svc.mutations.has(corpus_name)
+            assert svc.registry.is_dirty(corpus_name)
+            dirty_path = svc.registry._dirty_path(corpus_name)
+            snapshot["dirty"] = dirty_path.read_bytes()
+            raise _SimulatedSigkill("simulated SIGKILL before source N+1")
+
+    svc.mutations.finish = kill_after_first_finish  # type: ignore[method-assign]
+    with pytest.raises(_SimulatedSigkill, match="simulated SIGKILL"):
+        svc.index(str(docs), "notes")
+
+    # Undo deferred_saves's normal Python finally flush to reproduce a true
+    # SIGKILL where finally never executed: restore stale corpora.json + its
+    # sidecars and keep the dirty marker already fsynced before mutations.finish().
+    svc.settings.corpora_file.write_bytes(stale_corpora_bytes)
+    for p in svc.registry.sources_dir.glob("*.json"):
+        p.unlink()
+    for fname, raw in stale_sidecars.items():
+        (svc.registry.sources_dir / fname).write_bytes(raw)
+    dirty_path = svc.registry._dirty_path("notes")
+    dirty_path.parent.mkdir(parents=True, exist_ok=True)
+    dirty_path.write_bytes(snapshot["dirty"])
+    svc.bm25.close_all()
+    svc.store.client.close()
+
+    # Restart: recover_pending_mutations() must repair corpora.json from Qdrant.
+    svc2 = _make_sqlite_service(vg_home, stub_backend)
+    try:
+        assert not svc2.registry.is_dirty("notes")
+        corpus = svc2.registry.get("notes")
+        live = svc2.store.count(_col("notes"))
+        assert live > stale_count
+        assert corpus.chunk_count == live
+        assert corpus.doc_count == 2
+        assert str(doc_b.resolve()) in corpus.sources
+        assert str(doc_b.resolve()) in corpus.source_hashes
+        assert svc2.diagnose() == []
+        hybrid_hits = svc2.search("obsidian volcanic", "notes", mode="hybrid")
+        bm25_hits = svc2.search("obsidian volcanic", "notes", mode="bm25")
+        assert hybrid_hits and any("02_b.md" in h.source_id for h in hybrid_hits)
+        assert bm25_hits and any("02_b.md" in h.source_id for h in bm25_hits)
+    finally:
+        svc2.bm25.close_all()
+        svc2.store.client.close()
+
+
+def test_deferred_saves_hard_crash_between_sources_recovers_new_corpus_instead_of_orphaning(
+    vg_home, tmp_path, stub_backend
+):
+    """A SIGKILL mid-batch on a brand-new corpus must not leave an orphan Qdrant
+    collection and SQLite sidecar absent from corpora.json."""
+    docs = tmp_path / "fresh"
+    docs.mkdir()
+    doc_1 = docs / "01_one.md"
+    doc_1.write_text("# First Section\n\nQuartzite ridge mapped on day one.\n")
+    doc_2 = docs / "02_two.md"
+    doc_2.write_text("# Second Section\n\nFeldspar seam mapped on day two.\n")
+
+    svc = _make_sqlite_service(vg_home, stub_backend)
+    real_finish = svc.mutations.finish
+    captured_dirty: dict[str, bytes] = {}
+
+    def kill_after_first(corpus_name: str) -> None:
+        real_finish(corpus_name)
+        if not captured_dirty:
+            assert not svc.mutations.has(corpus_name)
+            assert svc.registry.is_dirty(corpus_name)
+            captured_dirty["bytes"] = svc.registry._dirty_path(corpus_name).read_bytes()
+            raise _SimulatedSigkill("simulated SIGKILL on new corpus")
+
+    svc.mutations.finish = kill_after_first  # type: ignore[method-assign]
+    with pytest.raises(_SimulatedSigkill, match="simulated SIGKILL"):
+        svc.index(str(docs), "brandnew", chunker_name="markdown_section")
+
+    # Simulate SIGKILL bypassing deferred_saves's finally flush: corpora.json
+    # still has no entry for "brandnew", while the dirty marker survives.
+    if svc.settings.corpora_file.exists():
+        svc.settings.corpora_file.unlink()
+    dirty_path = svc.registry._dirty_path("brandnew")
+    dirty_path.parent.mkdir(parents=True, exist_ok=True)
+    dirty_path.write_bytes(captured_dirty["bytes"])
+    svc.bm25.close_all()
+    svc.store.client.close()
+
+    svc2 = _make_sqlite_service(vg_home, stub_backend)
+    try:
+        assert svc2.registry.has("brandnew")
+        corpus = svc2.registry.get("brandnew")
+        assert corpus.chunker == "markdown_section"
+        assert corpus.doc_count == 1
+        assert corpus.chunk_count == svc2.store.count(_col("brandnew")) > 0
+        assert not svc2.registry.is_dirty("brandnew")
+        assert svc2.diagnose() == []
+        hits = svc2.search("quartzite ridge", "brandnew", mode="hybrid")
+        assert hits and any("01_one.md" in h.source_id for h in hits)
+    finally:
+        svc2.bm25.close_all()
+        svc2.store.client.close()
+
+
+def test_search_lazily_recovers_dirty_deferred_registry_without_restart(
+    vg_home, tmp_path, stub_backend
+):
+    """A long-lived server that does not restart must still recover when an
+    external writer dies mid-deferred_saves and releases its file lock."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    doc_a = docs / "a.md"
+    doc_a.write_text("Alpha document about dolomite limestone.")
+    doc_b = docs / "b.md"
+    doc_b.write_text("Beta document about travertine terraces.")
+
+    svc = _make_sqlite_service(vg_home, stub_backend)
+    try:
+        svc.index(str(doc_a), "notes")
+        stale_bytes = svc.settings.corpora_file.read_bytes()
+        stale_sidecars = {
+            p.name: p.read_bytes() for p in svc.registry.sources_dir.glob("*.json")
+        }
+        svc.index(str(doc_b), "notes")
+        # Simulate another process crashing after committing doc_b to Qdrant and
+        # SQLite BM25 and leaving the dirty marker, with corpora.json still stale.
+        svc.registry._mark_dirty(svc.registry.get("notes"))
+        svc.settings.corpora_file.write_bytes(stale_bytes)
+        for p in svc.registry.sources_dir.glob("*.json"):
+            p.unlink()
+        for fname, raw in stale_sidecars.items():
+            (svc.registry.sources_dir / fname).write_bytes(raw)
+        svc.registry._loaded = False
+
+        hits = svc.search("travertine terraces", "notes", mode="hybrid")
+        assert hits and any("b.md" in h.source_id for h in hits)
+        assert not svc.registry.is_dirty("notes")
+        assert svc.registry.get("notes").doc_count == 2
+        assert svc.diagnose() == []
+    finally:
+        svc.bm25.close_all()
+        svc.store.client.close()
+
 # ── test_search_lock_timeout ──
 
 @pytest.fixture

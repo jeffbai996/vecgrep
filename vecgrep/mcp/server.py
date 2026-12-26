@@ -1433,7 +1433,7 @@ def _commit_direct_write(corpus: str, content: str, title: str | None,
         # the confirm path uses. The service lock is re-entrant here.
         index_note = ""
         try:
-            svc.index(str(target), corpus)
+            _index_corpus_file(svc, str(target), corpus)
         except Exception as e:  # noqa: BLE001 - never lose the write over an embed
             index_note = (f" (not yet searchable: {e}; "
                           f"`vecgrep index` will reconcile)")
@@ -1556,7 +1556,7 @@ def _run_temp_renew(doc_id: str, expires: str | None) -> str:
         _atomic_write_private(target, rendered)
         index_note = ""
         try:
-            svc.index(str(target), corpus)
+            _index_corpus_file(svc, str(target), corpus)
         except Exception as e:  # noqa: BLE001 - the file is the source of truth
             index_note = f" (index not refreshed: {e}; `vecgrep index` will reconcile)"
     return json.dumps({
@@ -1705,7 +1705,7 @@ def _commit_direct_edit(corpus: str, doc_id: str, content: str | None,
 
         index_note = ""
         try:
-            svc.index(str(target), corpus)
+            _index_corpus_file(svc, str(target), corpus)
         except Exception as e:  # noqa: BLE001 - the file on disk is the truth
             index_note = (f" (index stale: {e}; `vecgrep index` will reconcile)")
 
@@ -1835,6 +1835,21 @@ def _load_direct_doc(svc, corpus: str, doc_id: str):
     return target, text, meta
 
 
+def _index_corpus_file(svc, target_path: str, corpus: str) -> None:
+    """Re-index one file while preserving the corpus's configured chunker."""
+    registry = getattr(svc, "registry", None)
+    chunker: str | None = None
+    if registry is not None and registry.has(corpus):
+        try:
+            chunker = registry.get(corpus, include_sources=False).chunker
+        except TypeError:
+            chunker = registry.get(corpus).chunker
+    if chunker:
+        svc.index(target_path, corpus, chunker_name=chunker)
+    else:
+        svc.index(target_path, corpus)
+
+
 def _save_direct_doc(svc, corpus: str, target, doc_id: str, text: str,
                      meta: dict) -> str:
     """Rewrite the doc's frontmatter, keep its body, re-index. Returns a note
@@ -1843,7 +1858,7 @@ def _save_direct_doc(svc, corpus: str, target, doc_id: str, text: str,
 
     _atomic_write_private(target, _P.render_doc(doc_id, _P._body_of(text), meta))
     try:
-        svc.index(str(target), corpus)
+        _index_corpus_file(svc, str(target), corpus)
     except Exception as e:  # noqa: BLE001 - the file on disk is the truth
         return f" (index not refreshed: {e}; `vecgrep index` will reconcile)"
     return ""

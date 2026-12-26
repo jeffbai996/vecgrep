@@ -682,3 +682,31 @@ def test_bm25_sqlite_enables_mmap_on_disk(tmp_path):
         assert mmap_size == 32 * 1024 * 1024
     finally:
         lite.close_all()
+
+
+def test_stale_registry_chunk_count_does_not_brick_consistent_sqlite_bm25_or_rebuild(
+    sqlite_svc, make_doc
+):
+    """When Qdrant and SQLite BM25 agree on the live count, stale chunk_count
+    drift in corpora.json must not make hybrid/BM25 search or bm25 rebuild
+    permanently fail; dropping BM25 still fails until rebuilt."""
+    sqlite_svc.index(str(make_doc("a.txt", "Unique token ALABASTER in doc one.")), "notes")
+    sqlite_svc.index(str(make_doc("b.txt", "Unique token MALACHITE in doc two.")), "notes")
+    corpus = sqlite_svc.registry.get("notes")
+    assert corpus.chunk_count >= 2
+
+    # Inject stale chunk_count in corpora.json while Qdrant and SQLite BM25 agree.
+    corpus.chunk_count = 1
+    sqlite_svc.registry.upsert(corpus)
+
+    hits = sqlite_svc.search("MALACHITE", corpus_name="notes", mode="hybrid")
+    assert hits
+    bm25_hits = sqlite_svc.search("MALACHITE", corpus_name="notes", mode="bm25")
+    assert bm25_hits
+
+    # Dropping BM25 still raises CorpusError, and rebuild_bm25() actually clears it.
+    sqlite_svc.bm25.drop("notes")
+    with pytest.raises(CorpusError, match="BM25.*rebuild"):
+        sqlite_svc.search("MALACHITE", corpus_name="notes", mode="hybrid")
+    assert sqlite_svc.rebuild_bm25("notes") >= 2
+    assert sqlite_svc.search("MALACHITE", corpus_name="notes", mode="hybrid")

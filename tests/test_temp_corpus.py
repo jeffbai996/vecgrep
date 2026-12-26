@@ -217,3 +217,34 @@ def test_cli_sweep_removes_expired_temp_docs(vg_home, monkeypatch):
     assert r.exit_code == 0, r.output
     assert "swept 1" in r.output
     assert not old.exists()
+
+
+def test_temp_write_and_renew_preserve_non_default_corpus_chunker(
+    persistent_svc, vg_home, monkeypatch
+):
+    """write_temp and renew_temp must re-index with the temp corpus's chunker."""
+    pytest.importorskip("mcp")
+    from vecgrep.mcp import server as S
+
+    monkeypatch.setenv("VECGREP_TEMP_CORPUS", "temp")
+    monkeypatch.setattr(S, "_svc", lambda: persistent_svc)
+
+    seed = vg_home / "write" / "temp" / "temp-0.md"
+    seed.parent.mkdir(parents=True, exist_ok=True)
+    future = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+    seed.write_text(f"---\nid: temp-0\nstatus: active\nexpires_at: {future}\n---\n\n# Seed\n\nSeed entry.\n")
+    persistent_svc.index(str(seed), "temp", chunker_name="markdown_section")
+
+    written = json.loads(
+        S._run_temp_write("# Temp Note\n\nCalcite vein reminder for tomorrow.\n", "3d")
+    )
+    assert written.get("committed") is True, written
+    assert "not yet searchable" not in written["status"]
+    assert any(
+        written["doc_id"] in h.source_id
+        for h in persistent_svc.search("calcite vein", "temp", top_k=5)
+    )
+
+    renewed = json.loads(S._run_temp_renew(written["doc_id"], "5d"))
+    assert renewed.get("renewed") is True, renewed
+    assert "index not refreshed" not in renewed["status"]

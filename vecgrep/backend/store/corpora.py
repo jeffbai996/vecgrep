@@ -145,7 +145,9 @@ class CorpusRegistry:
         self.in_memory = in_memory
         self.locks = locks or CorpusLocks(path.parent / "locks")
         self.sources_dir = path.parent / "corpora_sources"
+        self.dirty_dir = path.parent / "corpora_dirty"
         self._deferred: dict[str, Corpus | None] = {}
+        self._dirty_marked: set[str] = set()
         self._pending_save: dict[str, Corpus | None] = {}
         self._corpora: dict[str, Corpus] = {}
         self._legacy_inline: set[str] = set()
@@ -358,12 +360,99 @@ class CorpusRegistry:
         with self._read_state():
             return self._deferred.get(name) is not None or name in self._corpora
 
+    @staticmethod
+    def _safe_dirty_name(name: str) -> str:
+        return "".join(c if c.isalnum() or c in "-_" else "_" for c in name)
+
+    def _dirty_path(self, name: str) -> Path:
+        return self.dirty_dir / f"{self._safe_dirty_name(name)}.dirty"
+
+    def _mark_dirty(self, c: Corpus) -> None:
+        if self.in_memory:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.dirty_dir.is_dir():
+            self.dirty_dir.mkdir(mode=0o700, exist_ok=True)
+            _sync_directory(self.path.parent)
+        metadata = {key: getattr(c, key) for key in _METADATA_FIELDS}
+        _atomic_write_json(self._dirty_path(c.name), metadata)
+
+    def is_deferred(self, name: str) -> bool:
+        with self._cache_lock:
+            return name in self._deferred
+
+    def is_dirty(self, name: str) -> bool:
+        if self.in_memory:
+            return False
+        return self._dirty_path(name).exists()
+
+    def read_dirty(self, name: str) -> dict | None:
+        if self.in_memory:
+            return None
+        path = self._dirty_path(name)
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise CorpusError(
+                f"dirty registry marker at {path} is unreadable ({exc})"
+            ) from exc
+        if not isinstance(data, dict) or data.get("name") != name:
+            raise CorpusError(f"dirty registry marker at {path} is malformed")
+        return data
+
+    def dirty_corpora(self) -> list[str]:
+        if self.in_memory or not self.dirty_dir.is_dir():
+            return []
+        out: list[str] = []
+        for path in sorted(self.dirty_dir.glob("*.dirty")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            except (OSError, json.JSONDecodeError) as exc:
+                raise CorpusError(
+                    f"dirty registry marker at {path} is unreadable ({exc})"
+                ) from exc
+            corpus_name = data.get("name") if isinstance(data, dict) else None
+            if not isinstance(corpus_name, str) or not corpus_name:
+                raise CorpusError(f"dirty registry marker at {path} is malformed")
+            out.append(corpus_name)
+        return out
+
+    def clear_dirty(self, name: str) -> None:
+        if self.in_memory:
+            return
+        path = self._dirty_path(name)
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return
+        if self.dirty_dir.is_dir():
+            _sync_directory(self.dirty_dir)
+
+    def _clear_all_dirty(self) -> None:
+        if self.in_memory or not self.dirty_dir.is_dir():
+            return
+        removed = False
+        for path in self.dirty_dir.glob("*.dirty"):
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+                removed = True
+        if removed:
+            _sync_directory(self.dirty_dir)
+
     @contextlib.contextmanager
     def deferred_saves(self, name: str) -> Iterator[None]:
         """Persist this corpus's pending upserts once at the end of an index run.
 
         The caller holds the corpus write lock. Other corpora keep saving
-        immediately. Partial progress is saved even on an exceptional exit.
+        immediately. Partial progress is saved even on an exceptional exit, and
+        a metadata-only crash marker stays on disk until corpora.json commits so
+        a hard kill mid-run is recovered from Qdrant on next access or startup.
         """
         with self._cache_lock:
             defer_here = not self.in_memory and name not in self._deferred
@@ -377,18 +466,35 @@ class CorpusRegistry:
         finally:
             with self._cache_lock:
                 pending = self._deferred.pop(name, None)
+                was_marked = name in self._dirty_marked
+                self._dirty_marked.discard(name)
             if pending is not None:
                 self.upsert(pending)
+            if was_marked:
+                self.clear_dirty(name)
 
     def upsert(self, c: Corpus) -> None:
         self.validate_name(c.name)
+        deferred_copy: Corpus | None = None
         with self._cache_lock:
             if self.in_memory:
                 self._corpora[c.name] = _copy_corpus(c)
                 return
             if c.name in self._deferred:
-                self._deferred[c.name] = _copy_corpus(c)
-                return
+                deferred_copy = _copy_corpus(c)
+                if c.name in self._dirty_marked:
+                    self._deferred[c.name] = deferred_copy
+                    return
+        if deferred_copy is not None:
+            # Persist the crash marker before advertising the deferred update so
+            # the caller never retires a per-source mutation journal without a
+            # durable recovery trail on disk.
+            self._mark_dirty(deferred_copy)
+            with self._cache_lock:
+                if c.name in self._deferred:
+                    self._deferred[c.name] = deferred_copy
+                    self._dirty_marked.add(c.name)
+                    return
         with self.locks.registry_write(), self._cache_lock:
             self._refresh_locked()
             self._apply({c.name: c})
@@ -405,6 +511,7 @@ class CorpusRegistry:
             if name not in self._corpora:
                 raise CorpusError(f"No such corpus: {name}")
             self._apply({name: None})
+        self.clear_dirty(name)
 
     def restore_inline(self, data: dict) -> None:
         """Restore a self-contained backup, replacing the active registry."""
@@ -414,6 +521,7 @@ class CorpusRegistry:
             for name, payload in data.items():
                 changes[name] = Corpus(**{k: v for k, v in payload.items() if k in _CORPUS_FIELDS})
             self._apply(changes)
+        self._clear_all_dirty()
 
     _write = _save
     save = upsert

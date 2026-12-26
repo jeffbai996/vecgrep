@@ -207,3 +207,26 @@ def test_cli_sweep_purges_old_retirements(vg_home, monkeypatch):
     assert r.exit_code == 0, r.output
     assert "swept 1" in r.output
     assert not old.exists()
+
+
+def test_retire_and_unretire_preserve_non_default_corpus_chunker(
+    direct, persistent_svc, vg_home
+):
+    """retire and unretire must re-index using the corpus's configured chunker."""
+    seed = vg_home / "write" / "external" / "external-0.md"
+    seed.parent.mkdir(parents=True, exist_ok=True)
+    seed.write_text("---\nid: external-0\nstatus: active\n---\n\n# Seed\n\nInitial slate entry.\n")
+    persistent_svc.index(str(seed), "external", chunker_name="markdown_section")
+
+    doc_id = _seed(direct, "# Osprey\n\nOsprey nest spotted on south piling.\n")
+    assert _found(persistent_svc, "osprey nest", doc_id)
+
+    retired = json.loads(direct._run_retire(doc_id, "nest relocated"))
+    assert retired.get("retired") is True, retired
+    assert "index not refreshed" not in retired["status"]
+    assert not _found(persistent_svc, "osprey nest", doc_id)
+
+    unretired = json.loads(direct._run_unretire(doc_id))
+    assert unretired.get("unretired") is True, unretired
+    assert "index not refreshed" not in unretired["status"]
+    assert _found(persistent_svc, "osprey nest", doc_id)

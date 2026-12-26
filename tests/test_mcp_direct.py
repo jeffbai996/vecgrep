@@ -387,3 +387,42 @@ def test_edit_can_include_its_plain_language_description_in_the_same_call(home_m
     assert result['change_summary']=='Corrected the project start date.'
     rejected=json.loads(S._run_direct_edit(doc_id,content='Must not be written',change_summary='x'*301))
     assert 'error' in rejected and 'Must not be written' not in _body_on_disk(doc_id)
+
+
+def test_direct_write_and_edit_preserve_non_default_corpus_chunker(
+    persistent_svc, vg_home, monkeypatch
+):
+    """Direct write and edit must re-index with the corpus's configured chunker."""
+    from vecgrep.mcp import server as S
+
+    monkeypatch.setenv("VECGREP_DIRECT_WRITE_CORPUS", "external")
+    monkeypatch.setattr(S, "_svc", lambda: persistent_svc)
+
+    seed = vg_home / "write" / "external" / "external-0.md"
+    seed.parent.mkdir(parents=True, exist_ok=True)
+    seed.write_text("---\nid: external-0\nstatus: active\n---\n\n# Seed\n\nInitial schist note.\n")
+    persistent_svc.index(str(seed), "external", chunker_name="markdown_section")
+
+    written = json.loads(
+        S._run_direct_write("# Entry\n\nDiorite outcrop logged at ridge.\n", source_kind="fact")
+    )
+    assert written.get("committed") is True, written
+    assert "not yet searchable" not in written["status"]
+    assert any(
+        written["doc_id"] in h.source_id
+        for h in persistent_svc.search("diorite outcrop", "external", top_k=5)
+    )
+
+    edited = json.loads(
+        S._run_direct_edit(
+            written["doc_id"],
+            old_str="Diorite outcrop logged at ridge.",
+            new_str="Gabbro intrusion logged at summit.",
+        )
+    )
+    assert edited.get("committed") is True, edited
+    assert "index stale" not in edited["status"]
+    assert any(
+        written["doc_id"] in h.source_id
+        for h in persistent_svc.search("gabbro intrusion", "external", top_k=5)
+    )

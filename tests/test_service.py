@@ -947,3 +947,192 @@ def test_quantization_persists_across_datatype_migration_and_reindex(
 
     persistent_svc.index(str(make_doc("b.md", "delta epsilon")), "c1")
     assert persistent_svc.registry.get("c1").quantization == "int8"
+
+
+def test_diagnose_waits_for_active_writer_instead_of_observing_deferred_save_drift(
+    persistent_svc, tmp_path, monkeypatch
+):
+    """diagnose() takes a corpus read lock so it waits out an active multi-file
+    index's deferred_saves window instead of observing transient count_drift."""
+    import threading
+    import time
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    first = docs / "01_first.md"
+    first.write_text("First stable document about porphyry copper.")
+    persistent_svc.index(str(first), "notes")
+
+    second = docs / "02_second.md"
+    second.write_text("Second document about chalcopyrite ore.")
+    third = docs / "03_third.md"
+    third.write_text("Third document about bornite veins.")
+
+    paused = threading.Event()
+    release = threading.Event()
+    real_finish = persistent_svc.mutations.finish
+    finish_calls = 0
+
+    def pause_mid_batch(corpus_name: str) -> None:
+        nonlocal finish_calls
+        real_finish(corpus_name)
+        finish_calls += 1
+        if finish_calls == 1:
+            paused.set()
+            assert release.wait(5)
+
+    monkeypatch.setattr(persistent_svc.mutations, "finish", pause_mid_batch)
+    writer_errors: list[BaseException] = []
+
+    def writer() -> None:
+        try:
+            persistent_svc.index(str(docs), "notes")
+        except BaseException as exc:  # noqa: BLE001
+            writer_errors.append(exc)
+
+    w = threading.Thread(target=writer, daemon=True)
+    w.start()
+    assert paused.wait(5)
+
+    diag_done = threading.Event()
+    observed_issues: list[dict] = []
+
+    def run_diagnose() -> None:
+        observed_issues.extend(persistent_svc.diagnose(corpora={"notes"}))
+        diag_done.set()
+
+    d = threading.Thread(target=run_diagnose, daemon=True)
+    d.start()
+    time.sleep(0.15)
+    assert not diag_done.is_set(), "diagnose() crossed an active writer holding deferred_saves"
+    release.set()
+    w.join(5)
+    d.join(5)
+    assert not writer_errors
+    assert diag_done.is_set()
+    assert observed_issues == []
+
+
+def test_reconcile_bm25_rebuild_serializes_against_concurrent_indexer(
+    persistent_svc, tmp_path, monkeypatch
+):
+    """reconcile() and _rebuild_bm25_from_store() hold the corpus write lock so
+    a concurrent indexer cannot mutate Qdrant mid-scroll and trigger bm25.drop."""
+    import threading
+    import time
+
+    first = tmp_path / "first.md"
+    first.write_text("Quartzite anchor document for concurrent rebuild test.")
+    second = tmp_path / "second.md"
+    second.write_text("Serpentine concurrent document added during reconcile.")
+    persistent_svc.index(str(first), "notes")
+    persistent_svc.bm25.drop("notes")
+
+    in_scroll = threading.Event()
+    release_scroll = threading.Event()
+    real_iter = persistent_svc.store.iter_payloads
+
+    def paused_iter(*args, **kwargs):
+        in_scroll.set()
+        assert release_scroll.wait(5)
+        yield from real_iter(*args, **kwargs)
+
+    monkeypatch.setattr(persistent_svc.store, "iter_payloads", paused_iter)
+
+    reconcile_out: list[dict] = []
+    reconcile_errors: list[BaseException] = []
+
+    def do_reconcile() -> None:
+        try:
+            reconcile_out.extend(persistent_svc.reconcile(corpora={"notes"}))
+        except BaseException as exc:  # noqa: BLE001
+            reconcile_errors.append(exc)
+
+    r_thread = threading.Thread(target=do_reconcile, daemon=True)
+    r_thread.start()
+    assert in_scroll.wait(5)
+
+    writer_done = threading.Event()
+    writer_errors: list[BaseException] = []
+
+    def do_write() -> None:
+        try:
+            persistent_svc.index(str(second), "notes")
+        except BaseException as exc:  # noqa: BLE001
+            writer_errors.append(exc)
+        finally:
+            writer_done.set()
+
+    w_thread = threading.Thread(target=do_write, daemon=True)
+    w_thread.start()
+    time.sleep(0.15)
+    assert not writer_done.is_set(), "concurrent indexer mutated Qdrant during BM25 rebuild"
+
+    release_scroll.set()
+    r_thread.join(5)
+    w_thread.join(5)
+    assert not reconcile_errors
+    assert not writer_errors
+    assert reconcile_out == [{"corpus": "notes", "kind": "missing_bm25", "action": "rebuilt_bm25"}]
+    assert persistent_svc.bm25.exists("notes")
+    assert persistent_svc.diagnose(corpora={"notes"}) == []
+    assert persistent_svc.search("quartzite", "notes", mode="bm25")
+    assert persistent_svc.search("serpentine", "notes", mode="bm25")
+
+
+@pytest.mark.parametrize(
+    "chunker_name, filename, content, query",
+    [
+        (
+            "markdown_section",
+            "guide.md",
+            "# Heading One\n\nRhyolite domes form from viscous magma.\n\n# Heading Two\n\nPumice floats on water.\n",
+            "rhyolite domes",
+        ),
+        (
+            "turn_window",
+            "chat.md",
+            "**Alice** · 10:00\nDid we confirm the rhyolite sample coordinates?\n\n**Bob** · 10:01\nYes, north ridge marker four.\n",
+            "rhyolite sample",
+        ),
+    ],
+)
+def test_reconcile_reindex_preserves_non_default_chunker_name(
+    persistent_svc, make_doc, vg_home, chunker_name, filename, content, query
+):
+    """reconcile(reindex=True) must pass corpus.chunker into self.index() so
+    non-sentence_window corpora rebuild cleanly instead of raising CorpusError."""
+    doc = make_doc(filename, content)
+    persistent_svc.index(str(doc), "custom", chunker_name=chunker_name)
+    persistent_svc.store.drop_collection(_collection_for("custom"))
+
+    actions = persistent_svc.reconcile(reindex=True, corpora={"custom"})
+
+    assert any(a["action"] == "reindexed" for a in actions)
+    assert persistent_svc.registry.get("custom").chunker == chunker_name
+    assert persistent_svc.diagnose(corpora={"custom"}) == []
+    progress = json.loads((vg_home / "recovery-progress.json").read_text())
+    assert progress["corpus"] == "custom"
+    assert progress["active"] is False
+    assert persistent_svc.search(query, "custom", top_k=3)
+
+
+def test_reconcile_reindex_failure_clears_recovery_progress_active_flag(
+    persistent_svc, make_doc, vg_home, monkeypatch
+):
+    """If rebuild_qdrant_only() fails mid-recovery, recovery-progress.json must
+    still be updated to active=False via try/finally."""
+    doc = make_doc("doc.md", "Andesite strata exposed along the canyon wall.")
+    persistent_svc.index(str(doc), "failing")
+    persistent_svc.store.drop_collection(_collection_for("failing"))
+
+    def fail_upsert(*_args, **_kwargs):
+        raise RuntimeError("simulated qdrant outage during reindex")
+
+    monkeypatch.setattr(persistent_svc.store, "upsert", fail_upsert)
+    with pytest.raises(RuntimeError, match="simulated qdrant outage"):
+        persistent_svc.reconcile(reindex=True, corpora={"failing"})
+
+    progress = json.loads((vg_home / "recovery-progress.json").read_text())
+    assert progress["corpus"] == "failing"
+    assert progress["active"] is False

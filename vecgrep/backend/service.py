@@ -960,14 +960,25 @@ class VecgrepService:
         writer this waits; once that writer commits the record disappears and
         there is nothing to recover.
 
-        Also rebuilds any BM25 sidecar left `.dirty` by a bulk index that
-        died before its single deferred persist (see BM25Store.bulk): qdrant
-        is canonical, so the sidecar is regenerated from it.
+        Also reconciles any corpus whose deferred corpora.json flush was
+        interrupted (see CorpusRegistry.deferred_saves) and rebuilds any BM25
+        sidecar left `.dirty` by a bulk index that died before its single
+        deferred persist (see BM25Store.bulk): qdrant is canonical, so both
+        derivatives are regenerated from it.
         """
         recovered: list[str] = []
         for corpus_name in self.mutations.pending_corpora():
             with self.locks.write(corpus_name):
                 if self._recover_corpus_locked(corpus_name):
+                    recovered.append(corpus_name)
+        for corpus_name in self.registry.dirty_corpora():
+            with self.locks.write(corpus_name):
+                if (
+                    not self.registry.is_dirty(corpus_name)
+                    or self.registry.is_deferred(corpus_name)
+                ):
+                    continue    # the live writer finished while we waited
+                if self._recover_corpus_locked(corpus_name) and corpus_name not in recovered:
                     recovered.append(corpus_name)
         for corpus_name in self.bm25.dirty_corpora():
             with self.locks.write(corpus_name):
@@ -978,7 +989,8 @@ class VecgrepService:
                 else:
                     self.bm25.drop(corpus_name)
                 self.bm25.clear_dirty(corpus_name)
-                recovered.append(corpus_name)
+                if corpus_name not in recovered:
+                    recovered.append(corpus_name)
         return recovered
 
     def rebuild_bm25(self, corpus_name: str) -> int:
@@ -995,46 +1007,146 @@ class VecgrepService:
     def _rebuild_bm25_from_store(self, corpus: Corpus) -> None:
         """Regenerate one corpus's BM25 sidecar from qdrant, the canonical
         payload store. Raises if the point count read back differs."""
-        collection = _collection_for(corpus.name)
-        expected = self.store.count(collection)
+        with self.locks.write(corpus.name):
+            collection = _collection_for(corpus.name)
+            expected = self.store.count(collection)
 
-        def records():
-            for point_id, payload in self.store.iter_payloads(
-                collection,
-                exclude_payload_fields={"source_text"},
-            ):
+            def records():
+                for point_id, payload in self.store.iter_payloads(
+                    collection,
+                    exclude_payload_fields={"source_text"},
+                ):
+                    text = payload.get("text")
+                    if not isinstance(text, str):
+                        raise RuntimeError(  # noqa: TRY004 -- Malformed persisted chunk data retains the RuntimeError contract.
+                            f"cannot rebuild BM25 for {corpus.name}: {point_id} has no chunk text"
+                        )
+                    # Qdrant is the canonical source payload store. The scroll
+                    # omits source_text, which would otherwise repeat the same
+                    # large transcript once per chunk in both RAM and the pickle.
+                    # Index what ingest indexed: a code chunk's search_text carries
+                    # its qualified name, which the display text does not.
+                    yield point_id, payload.get("search_text") or text, payload
+
+            rebuilt = self.bm25.replace(corpus.name, records())
+            if rebuilt != expected:
+                self.bm25.drop(corpus.name)
+                raise RuntimeError(
+                    f"BM25 rebuild for {corpus.name} read {rebuilt} points; expected {expected}"
+                )
+
+    def _has_pending_recovery(self, corpus_name: str) -> bool:
+        return self.mutations.has(corpus_name) or (
+            self.registry.is_dirty(corpus_name)
+            and not self.registry.is_deferred(corpus_name)
+        )
+
+    def _recover_if_pending(
+        self, corpus_name: str, *, timeout: float | None = None
+    ) -> None:
+        if not self._has_pending_recovery(corpus_name):
+            return
+        with self.locks.write(corpus_name, timeout=timeout):
+            self._recover_corpus_locked(corpus_name)
+
+    def _sync_corpus_from_store_locked(
+        self, corpus: Corpus, *, rebuild_bm25: bool = True
+    ) -> None:
+        corpus_name = corpus.name
+        collection = _collection_for(corpus_name)
+        sources: list[str] = []
+        seen_sources: set[str] = set()
+        source_hashes: dict[str, str] = {}
+        chunk_count = 0
+
+        def _recovery_records():
+            nonlocal chunk_count
+            for point_id, payload in self.store.iter_payloads(collection):
                 text = payload.get("text")
                 if not isinstance(text, str):
-                    raise RuntimeError(  # noqa: TRY004 -- Malformed persisted chunk data retains the RuntimeError contract.
-                        f"cannot rebuild BM25 for {corpus.name}: {point_id} has no chunk text"
+                    raise CorpusError(
+                        f"cannot recover {corpus_name}: {point_id} has no chunk text"
                     )
-                # Qdrant is the canonical source payload store. The scroll
-                # omits source_text, which would otherwise repeat the same
-                # large transcript once per chunk in both RAM and the pickle.
-                # Index what ingest indexed: a code chunk's search_text carries
-                # its qualified name, which the display text does not.
-                yield point_id, payload.get("search_text") or text, payload
+                sid = payload.get("source_id")
+                if isinstance(sid, str):
+                    # Dedup the source list on its own. Gating it on the hash
+                    # (as this used to) appends a source once per chunk whenever
+                    # the hash can't be taken — which is now every non-carrier
+                    # chunk, since only chunk 0 holds the document.
+                    if sid not in seen_sources:
+                        seen_sources.add(sid)
+                        sources.append(sid)
+                    source_text = payload.get("source_text")
+                    if isinstance(source_text, str) and source_text and sid not in source_hashes:
+                        source_hashes[sid] = hashlib.sha256(
+                            source_text.encode("utf-8")
+                        ).hexdigest()
+                compact_payload = (
+                    {k: v for k, v in payload.items() if k != "source_text"}
+                    if "source_text" in payload
+                    else dict(payload)
+                )
+                chunk_count += 1
+                # Same document ingest indexed: search_text when the chunk has one.
+                yield point_id, payload.get("search_text") or text, compact_payload
 
-        rebuilt = self.bm25.replace(corpus.name, records())
-        if rebuilt != expected:
-            self.bm25.drop(corpus.name)
-            raise RuntimeError(
-                f"BM25 rebuild for {corpus.name} read {rebuilt} points; expected {expected}"
-            )
-
-    def _recover_if_pending(self, corpus_name: str) -> None:
-        if not self.mutations.has(corpus_name):
-            return
-        with self.locks.write(corpus_name):
-            self._recover_corpus_locked(corpus_name)
+        if rebuild_bm25:
+            self.bm25.replace(corpus_name, _recovery_records())
+        else:
+            for _ in _recovery_records():
+                pass
+            if (
+                (chunk_count > 0 and (not self.bm25.exists(corpus_name) or self.bm25.count(corpus_name) != chunk_count))
+                or (chunk_count == 0 and self.bm25.exists(corpus_name) and self.bm25.count(corpus_name) != 0)
+            ):
+                self._rebuild_bm25_from_store(corpus)
+        # The catalog is derived. Invalidate it here and let the next Browse
+        # request backfill from the freshly recovered BM25 sidecar.
+        self._drop_explorer_catalog(corpus_name)
+        corpus.sources = sources
+        corpus.source_hashes = source_hashes
+        corpus.doc_count = len(sources)
+        corpus.chunk_count = chunk_count
+        corpus.updated_at = time.time()
+        self.registry.upsert(corpus)
 
     def _recover_corpus_locked(self, corpus_name: str) -> bool:
         record = self.mutations.read(corpus_name)
+        collection = _collection_for(corpus_name)
         if record is None:
-            return False
+            if self.registry.is_deferred(corpus_name):
+                return False
+            dirty_meta = self.registry.read_dirty(corpus_name)
+            if dirty_meta is None:
+                return False
+            live_count = self.store.count(collection)
+            if live_count == 0 and not self.registry.has(corpus_name):
+                self.store.drop_collection(collection)
+                self.bm25.drop(corpus_name)
+                self.bm25.clear_dirty(corpus_name)
+                self._drop_explorer_catalog(corpus_name)
+                self.registry.clear_dirty(corpus_name)
+                return True
+            known_fields = {f.name for f in fields(Corpus)}
+            corpus = (
+                self.registry.get(corpus_name, include_sources=False)
+                if self.registry.has(corpus_name)
+                else Corpus(**{k: v for k, v in dirty_meta.items() if k in known_fields})
+            )
+            bm25_is_dirty = corpus_name in self.bm25.dirty_corpora()
+            need_bm25 = (
+                bm25_is_dirty
+                or (live_count > 0 and (not self.bm25.exists(corpus_name) or self.bm25.count(corpus_name) != live_count))
+                or (live_count == 0 and self.bm25.exists(corpus_name) and self.bm25.count(corpus_name) != 0)
+            )
+            self._sync_corpus_from_store_locked(corpus, rebuild_bm25=need_bm25)
+            if bm25_is_dirty:
+                self.bm25.clear_dirty(corpus_name)
+            self.registry.clear_dirty(corpus_name)
+            return True
+
         operation = record.get("operation")
         phase = record.get("phase")
-        collection = _collection_for(corpus_name)
 
         if operation == "promote_corpus":
             self._promote_corpus(record)
@@ -1043,9 +1155,11 @@ class VecgrepService:
         if operation == "delete_corpus":
             self.store.drop_collection(collection)
             self.bm25.drop(corpus_name)
+            self.bm25.clear_dirty(corpus_name)
             self._drop_explorer_catalog(corpus_name)
             if self.registry.has(corpus_name):
                 self.registry.delete(corpus_name)
+            self.registry.clear_dirty(corpus_name)
             self.mutations.finish(corpus_name)
             return True
 
@@ -1107,9 +1221,11 @@ class VecgrepService:
         if metadata is None and live_count == 0:
             self.store.drop_collection(collection)
             self.bm25.drop(corpus_name)
+            self.bm25.clear_dirty(corpus_name)
             self._drop_explorer_catalog(corpus_name)
             if self.registry.has(corpus_name):
                 self.registry.delete(corpus_name)
+            self.registry.clear_dirty(corpus_name)
             self.mutations.finish(corpus_name)
             return True
         if metadata is None:
@@ -1118,52 +1234,9 @@ class VecgrepService:
             )
 
         corpus = Corpus(**metadata)
-        sources: list[str] = []
-        seen_sources: set[str] = set()
-        source_hashes: dict[str, str] = {}
-        chunk_count = 0
-
-        def _recovery_records():
-            nonlocal chunk_count
-            for point_id, payload in self.store.iter_payloads(collection):
-                text = payload.get("text")
-                if not isinstance(text, str):
-                    raise CorpusError(
-                        f"cannot recover {corpus_name}: {point_id} has no chunk text"
-                    )
-                sid = payload.get("source_id")
-                if isinstance(sid, str):
-                    # Dedup the source list on its own. Gating it on the hash
-                    # (as this used to) appends a source once per chunk whenever
-                    # the hash can't be taken — which is now every non-carrier
-                    # chunk, since only chunk 0 holds the document.
-                    if sid not in seen_sources:
-                        seen_sources.add(sid)
-                        sources.append(sid)
-                    source_text = payload.get("source_text")
-                    if isinstance(source_text, str) and source_text and sid not in source_hashes:
-                        source_hashes[sid] = hashlib.sha256(
-                            source_text.encode("utf-8")
-                        ).hexdigest()
-                compact_payload = (
-                    {k: v for k, v in payload.items() if k != "source_text"}
-                    if "source_text" in payload
-                    else dict(payload)
-                )
-                chunk_count += 1
-                # Same document ingest indexed: search_text when the chunk has one.
-                yield point_id, payload.get("search_text") or text, compact_payload
-
-        self.bm25.replace(corpus_name, _recovery_records())
-        # The catalog is derived. Invalidate it here and let the next Browse
-        # request backfill from the freshly recovered BM25 sidecar.
-        self._drop_explorer_catalog(corpus_name)
-        corpus.sources = sources
-        corpus.source_hashes = source_hashes
-        corpus.doc_count = len(sources)
-        corpus.chunk_count = chunk_count
-        corpus.updated_at = time.time()
-        self.registry.upsert(corpus)
+        self._sync_corpus_from_store_locked(corpus, rebuild_bm25=True)
+        self.bm25.clear_dirty(corpus_name)
+        self.registry.clear_dirty(corpus_name)
         self.mutations.finish(corpus_name)
         return True
 
@@ -2361,10 +2434,18 @@ class VecgrepService:
             if not corpus_names:
                 raise CorpusError("corpora cannot be empty")
             names = list(dict.fromkeys(corpus_names))
+            timeout = self._search_admission_timeout()
+            for name in names:
+                if not self.registry.has(name) and self._has_pending_recovery(name):
+                    self._recover_if_pending(name, timeout=timeout)
             # Resolve every requested name before beginning any search. This
             # avoids a typo returning a misleading partial result.
             corpora = [self.registry.get(name, include_sources=False) for name in names]
         elif corpus_name:
+            if not self.registry.has(corpus_name) and self._has_pending_recovery(corpus_name):
+                self._recover_if_pending(
+                    corpus_name, timeout=self._search_admission_timeout()
+                )
             # An explicitly named corpus is always searched, exclusions or not
             # -- otherwise the eval harness could not query its own build.
             corpora = [self.registry.get(corpus_name, include_sources=False)]
@@ -3807,7 +3888,7 @@ class VecgrepService:
         queued = time.monotonic()
         needs_recovery = False
         with self.locks.read(corpus.name, timeout=timeout):
-            if self.mutations.has(corpus.name):
+            if self._has_pending_recovery(corpus.name):
                 needs_recovery = True
             else:
                 waited = time.monotonic() - queued
@@ -3885,6 +3966,16 @@ class VecgrepService:
                         self.bm25.exists(corpus.name)
                         and self.bm25.count(corpus.name) == expected
                     )
+                    if not consistent and corpus.chunk_count:
+                        # Fast path used cached registry chunk_count; verify against
+                        # Qdrant (canonical) before rejecting search so stale
+                        # count_drift does not mask a consistent SQLite sidecar.
+                        live = self.store.count(collection)
+                        if live > 0:
+                            consistent = (
+                                self.bm25.exists(corpus.name)
+                                and self.bm25.count(corpus.name) == live
+                            )
             if not consistent:
                 raise CorpusError(
                     f"BM25 SQLite index missing or inconsistent for {corpus.name}; "
@@ -4924,17 +5015,18 @@ class VecgrepService:
         Read-only. `reconcile()` acts on what this reports."""
         issues: list[dict] = []
         selected = set(corpora or ())
-        registered = {
-            c.name: c
-            for c in self.registry.list()
+        all_corpora = self.registry.list(include_sources=False)
+        registered_names = [
+            c.name
+            for c in all_corpora
             if not selected or c.name in selected
-        }
+        ]
 
         # Majority is taken over EVERY corpus, not just the selected ones, so
         # `--corpora x` still compares x against the install rather than
         # against itself.
         by_backend: dict[str, list] = {}
-        for c in self.registry.list():
+        for c in all_corpora:
             by_backend.setdefault(c.embed_backend, []).append(c)
         majority: dict[str, str] = {}
         for backend, group in by_backend.items():
@@ -4942,86 +5034,92 @@ class VecgrepService:
             if len(set(models)) > 1:
                 majority[backend] = max(set(models), key=models.count)
 
-        for name, c in registered.items():
-            inventory = _source_inventory(c, self._indexed_dirs.get(name, {}))
-            if inventory.reason:
-                issues.append({
-                    "corpus": name,
-                    "kind": "source_loss_guard",
-                    "detail": f"refused={inventory.refused} reason={inventory.reason}",
-                    "refused": inventory.refused,
-                    "fixable": False,
-                })
-            want = majority.get(c.embed_backend)
-            if want is not None and c.embed_model != want:
-                issues.append({
-                    "corpus": name,
-                    "kind": "embed_model_split",
-                    "detail": f"embed_model {c.embed_model!r} differs from the "
-                              f"{c.embed_backend!r} majority {want!r}; every "
-                              f"search crossing the two reloads the model",
-                    "fixable": False,
-                })
-            live = self.store.count(_collection_for(name))
-            if live == 0 and c.chunk_count > 0:
-                srcs = list(c.sources or [])
-                have = len(srcs) - inventory.refused
-                issues.append({
-                    "corpus": name,
-                    "kind": "missing_collection",
-                    "detail": f"registry has {c.chunk_count} chunks, vector store has 0"
-                              + (f"; {have}/{len(srcs)} sources available" if srcs else "; no source paths recorded"),
-                    "fixable": bool(srcs) and have == len(srcs) and not inventory.reason,
-                })
-            elif live != c.chunk_count:
-                issues.append({
-                    "corpus": name,
-                    "kind": "count_drift",
-                    "detail": f"registry {c.chunk_count} vs vector store {live}",
-                    "fixable": not inventory.reason,
-                })
-            if not inventory.reason:
-                for src_id in inventory.missing:
+        seen_registered: set[str] = set()
+        for name in registered_names:
+            with self.locks.read(name):
+                if not self.registry.has(name):
+                    continue
+                c = self.registry.get(name)
+                seen_registered.add(name)
+                inventory = _source_inventory(c, self._indexed_dirs.get(name, {}))
+                if inventory.reason:
                     issues.append({
                         "corpus": name,
-                        "kind": "orphaned_source",
-                        "source_id": src_id,
-                        "detail": f"source no longer exists: {src_id}",
-                        "fixable": True,
+                        "kind": "source_loss_guard",
+                        "detail": f"refused={inventory.refused} reason={inventory.reason}",
+                        "refused": inventory.refused,
+                        "fixable": False,
                     })
-
-            groups = _source_path_aliases(
-                list(set(c.sources or []) | set(c.source_hashes or {}))
-            )
-            if groups:
-                extra = sum(len(group["source_ids"]) - 1 for group in groups)
-                issues.append({
-                    "corpus": name,
-                    "kind": "source_path_aliases",
-                    "detail": f"{len(groups)} file(s) registered under multiple "
-                              f"path spellings ({extra} extra source IDs)",
-                    "fixable": False,
-                    "extra_sources": extra,
-                    "groups": groups,
-                })
-
-            if c.chunk_count > 0:
-                if not self.bm25.exists(name):
+                want = majority.get(c.embed_backend)
+                if want is not None and c.embed_model != want:
                     issues.append({
                         "corpus": name,
-                        "kind": "missing_bm25",
-                        "detail": f"registry has {c.chunk_count} chunks but the BM25 index is absent",
-                        "fixable": live > 0 and not inventory.reason,
+                        "kind": "embed_model_split",
+                        "detail": f"embed_model {c.embed_model!r} differs from the "
+                                  f"{c.embed_backend!r} majority {want!r}; every "
+                                  f"search crossing the two reloads the model",
+                        "fixable": False,
                     })
-                elif live > 0:
-                    bm25_count = self.bm25.count(name)
-                    if bm25_count != live:
+                live = self.store.count(_collection_for(name))
+                if live == 0 and c.chunk_count > 0:
+                    srcs = list(c.sources or [])
+                    have = len(srcs) - inventory.refused
+                    issues.append({
+                        "corpus": name,
+                        "kind": "missing_collection",
+                        "detail": f"registry has {c.chunk_count} chunks, vector store has 0"
+                                  + (f"; {have}/{len(srcs)} sources available" if srcs else "; no source paths recorded"),
+                        "fixable": bool(srcs) and have == len(srcs) and not inventory.reason,
+                    })
+                elif live != c.chunk_count:
+                    issues.append({
+                        "corpus": name,
+                        "kind": "count_drift",
+                        "detail": f"registry {c.chunk_count} vs vector store {live}",
+                        "fixable": not inventory.reason,
+                    })
+                if not inventory.reason:
+                    for src_id in inventory.missing:
                         issues.append({
                             "corpus": name,
-                            "kind": "bm25_count_drift",
-                            "detail": f"vector store {live} vs BM25 {bm25_count}",
-                            "fixable": not inventory.reason,
+                            "kind": "orphaned_source",
+                            "source_id": src_id,
+                            "detail": f"source no longer exists: {src_id}",
+                            "fixable": True,
                         })
+
+                groups = _source_path_aliases(
+                    list(set(c.sources or []) | set(c.source_hashes or {}))
+                )
+                if groups:
+                    extra = sum(len(group["source_ids"]) - 1 for group in groups)
+                    issues.append({
+                        "corpus": name,
+                        "kind": "source_path_aliases",
+                        "detail": f"{len(groups)} file(s) registered under multiple "
+                                  f"path spellings ({extra} extra source IDs)",
+                        "fixable": False,
+                        "extra_sources": extra,
+                        "groups": groups,
+                    })
+
+                if c.chunk_count > 0:
+                    if not self.bm25.exists(name):
+                        issues.append({
+                            "corpus": name,
+                            "kind": "missing_bm25",
+                            "detail": f"registry has {c.chunk_count} chunks but the BM25 index is absent",
+                            "fixable": live > 0 and not inventory.reason,
+                        })
+                    elif live > 0:
+                        bm25_count = self.bm25.count(name)
+                        if bm25_count != live:
+                            issues.append({
+                                "corpus": name,
+                                "kind": "bm25_count_drift",
+                                "detail": f"vector store {live} vs BM25 {bm25_count}",
+                                "fixable": not inventory.reason,
+                            })
 
         # Orphan collections: in Qdrant under our prefix, absent from registry.
         for coll in self.store.list_collections():
@@ -5029,15 +5127,19 @@ class VecgrepService:
             if (
                 cname
                 and (not selected or cname in selected)
-                and cname not in registered
-                and self.store.count(coll) > 0
+                and cname not in seen_registered
             ):
-                issues.append({
-                    "corpus": cname,
-                    "kind": "orphan_collection",
-                    "detail": f"{self.store.count(coll)} points in vector store, no registry entry",
-                    "fixable": False,  # needs the source to rebuild the registry row
-                })
+                with self.locks.read(cname):
+                    if self.registry.has(cname):
+                        continue
+                    live = self.store.count(coll)
+                    if live > 0:
+                        issues.append({
+                            "corpus": cname,
+                            "kind": "orphan_collection",
+                            "detail": f"{live} points in vector store, no registry entry",
+                            "fixable": False,  # needs the source to rebuild the registry row
+                        })
         return issues
 
     def reconcile(
@@ -5056,57 +5158,80 @@ class VecgrepService:
         - orphan_collection → left alone (rebuilding the registry row needs the
           original source; reported for a human to `vecgrep index` it back)."""
         def rebuild_qdrant_only(corpus: Corpus) -> None:
-            resume_source_counts = self.store.source_counts(_collection_for(corpus.name))
+            collection = _collection_for(corpus.name)
+            resume_source_counts = self.store.source_counts(collection)
             sources = list(corpus.sources or [])
+            completed = 0
+            finished = False
             self._record_recovery_progress(
                 corpus,
                 source_done=0,
                 sources_total=len(sources),
-                chunks_done=self.store.count(_collection_for(corpus.name)),
+                chunks_done=self.store.count(collection),
                 active=True,
             )
-            for source_done, src in enumerate(sources, start=1):
-                self.index(
-                    src,
-                    corpus.name,
-                    force=True,
-                    bypass_embed_cache=False,
-                    update_bm25=False,
-                    update_registry=False,
-                    resume_source_counts=resume_source_counts,
-                )
-                # Every source is a durable resume point. Avoid thousands of
-                # point-count calls during a normal run while still updating a
-                # monitor much more often than its ten-minute stale threshold.
-                if source_done % 16 == 0 or source_done == len(sources):
-                    self._record_recovery_progress(
-                        corpus,
-                        source_done=source_done,
-                        sources_total=len(sources),
-                        chunks_done=self.store.count(_collection_for(corpus.name)),
-                        active=True,
+            try:
+                for source_done, src in enumerate(sources, start=1):
+                    self.index(
+                        src,
+                        corpus.name,
+                        chunker_name=corpus.chunker,
+                        force=True,
+                        bypass_embed_cache=False,
+                        update_bm25=False,
+                        update_registry=False,
+                        resume_source_counts=resume_source_counts,
                     )
-            # Publish health against the current sources only. Another
-            # writer may have changed this corpus between recovered files.
-            with self.locks.write(corpus.name):
-                current = self.registry.get(corpus.name)
-                check = _source_inventory(current, self._indexed_dirs.get(corpus.name, {}))
-                if current.sources != sources or check.reason or check.missing:
-                    raise CorpusError("Sources changed during reindex. Verify the corpus before retrying.")
-                # Commit registry health only after every source has completed.
-                current.chunk_count = self.store.count(_collection_for(current.name))
-                current.doc_count = len(current.sources)
-                current.updated_at = time.time()
-                self.registry.upsert(current)
-                self._record_recovery_progress(
-                    current,
-                    source_done=len(sources),
-                    sources_total=len(sources),
-                    chunks_done=current.chunk_count,
-                    active=False,
-                )
-
-        rebuild_bm25_only = self._rebuild_bm25_from_store
+                    completed = source_done
+                    # Every source is a durable resume point. Avoid thousands of
+                    # point-count calls during a normal run while still updating a
+                    # monitor much more often than its ten-minute stale threshold.
+                    if source_done % 16 == 0 or source_done == len(sources):
+                        self._record_recovery_progress(
+                            corpus,
+                            source_done=source_done,
+                            sources_total=len(sources),
+                            chunks_done=self.store.count(collection),
+                            active=True,
+                        )
+                # Publish health against the current sources only. Another
+                # writer may have changed this corpus between recovered files.
+                with self.locks.write(corpus.name):
+                    current = self.registry.get(corpus.name)
+                    check = _source_inventory(current, self._indexed_dirs.get(corpus.name, {}))
+                    if current.sources != sources or check.reason or check.missing:
+                        raise CorpusError("Sources changed during reindex. Verify the corpus before retrying.")
+                    # Commit registry health only after every source has completed.
+                    current.chunk_count = self.store.count(_collection_for(current.name))
+                    current.doc_count = len(current.sources)
+                    current.updated_at = time.time()
+                    self.registry.upsert(current)
+                    self._record_recovery_progress(
+                        current,
+                        source_done=len(sources),
+                        sources_total=len(sources),
+                        chunks_done=current.chunk_count,
+                        active=False,
+                    )
+                    finished = True
+            finally:
+                if not finished:
+                    try:
+                        chunks_done = self.store.count(collection)
+                    except Exception:  # noqa: BLE001 -- Best-effort progress clear on abort.
+                        chunks_done = 0
+                    try:
+                        self._record_recovery_progress(
+                            corpus,
+                            source_done=completed,
+                            sources_total=len(sources),
+                            chunks_done=chunks_done,
+                            active=False,
+                        )
+                    except Exception:  # noqa: BLE001 -- Never mask the original failure.
+                        logger.warning(
+                            "failed to clear recovery progress for %s", corpus.name
+                        )
 
         actions: list[dict] = []
 
@@ -5141,9 +5266,11 @@ class VecgrepService:
                     kind = issue["kind"]
                     if kind == "count_drift":
                         c = self.registry.get(name)
+                        live = self.store.count(_collection_for(name))
+                        if live == c.chunk_count:
+                            continue
                         sources = list(c.sources or [])
                         all_sources_exist = bool(sources) and not inventory.missing
-                        live = self.store.count(_collection_for(name))
                         if reindex and live < c.chunk_count and all_sources_exist:
                             rebuild = c
                             action = "reindexed"
@@ -5154,8 +5281,12 @@ class VecgrepService:
                             action = "recounted"
                         actions.append({"corpus": name, "kind": kind, "action": action})
                     elif kind == "missing_collection":
-                        if reindex and issue["fixable"] and not inventory.missing:
-                            c = self.registry.get(name)
+                        c = self.registry.get(name)
+                        live = self.store.count(_collection_for(name))
+                        if live > 0 or c.chunk_count == 0:
+                            continue
+                        fixable = bool(c.sources) and not inventory.missing
+                        if reindex and fixable:
                             rebuild = c
                             actions.append({"corpus": name, "kind": kind, "action": "reindexed"})
                         else:
@@ -5163,15 +5294,16 @@ class VecgrepService:
                     elif kind in {"missing_bm25", "bm25_count_drift"}:
                         if rebuild is not None:
                             continue  # Recheck against the completed vector index below.
+                        c = self.registry.get(name)
                         live = self.store.count(_collection_for(name))
-                        if not live and not self.registry.get(name).chunk_count:
+                        if not live and not c.chunk_count:
                             # Removing the final source obsoletes this issue.
                             continue
-                        if kind == "bm25_count_drift" and self.bm25.count(name) == live:
-                            # An earlier repair already restored the count.
+                        if live > 0 and self.bm25.exists(name) and self.bm25.count(name) == live:
+                            # An earlier repair or concurrent writer already restored consistency.
                             continue
-                        if issue["fixable"]:
-                            rebuild_bm25_only(self.registry.get(name))
+                        if live > 0:
+                            self.rebuild_bm25(name)
                             actions.append({"corpus": name, "kind": kind, "action": "rebuilt_bm25"})
                         else:
                             actions.append({"corpus": name, "kind": kind, "action": "needs_reindex"})
@@ -5196,7 +5328,10 @@ class VecgrepService:
                             "corpus": name, "kind": kind,
                             "action": "needs_source_deduplication",
                         })
-                    else:  # orphan_collection
+                    elif kind == "orphan_collection":
+                        if not self.registry.has(name):
+                            actions.append({"corpus": name, "kind": kind, "action": "needs_manual_index"})
+                    else:
                         actions.append({"corpus": name, "kind": kind, "action": "needs_manual_index"})
             if rebuild is not None:
                 rebuild_qdrant_only(rebuild)
@@ -5205,10 +5340,16 @@ class VecgrepService:
                     check = _source_inventory(current, self._indexed_dirs.get(name, {}))
                     if check.reason or check.missing:
                         refuse(name, check.refused)
-                    elif self.bm25.count(name) != self.store.count(_collection_for(name)):
-                        rebuild_bm25_only(current)
-                        actions.append({"corpus": name, "kind": "bm25_count_drift",
-                                        "action": "rebuilt_bm25"})
+                    else:
+                        live = self.store.count(_collection_for(name))
+                        bm25_missing = live > 0 and not self.bm25.exists(name)
+                        if bm25_missing or self.bm25.count(name) != live:
+                            self.rebuild_bm25(name)
+                            actions.append({
+                                "corpus": name,
+                                "kind": "missing_bm25" if bm25_missing else "bm25_count_drift",
+                                "action": "rebuilt_bm25",
+                            })
         return actions
 
     def calibration(self, corpus_name: str | None) -> dict:

@@ -980,3 +980,35 @@ def test_writethrough_merge_checks_absorbed_docs_in_real_mirror_directory(
 
     assert called is False
     assert store.get(proposal.proposal_id) is not None
+
+
+def test_confirm_preserves_non_default_corpus_chunker(persistent_svc, vg_home):
+    """confirm() must pass the corpus's configured chunker to svc.index()."""
+    corpus_dir = vg_home / "write" / "notes"
+    corpus_dir.mkdir(parents=True, exist_ok=True)
+    seed = corpus_dir / "notes-0.md"
+    seed.write_text("---\nid: notes-0\nstatus: active\n---\n\n# Seed\n\nInitial gneiss sample.\n")
+    persistent_svc.index(str(seed), "notes", chunker_name="markdown_section")
+
+    proposal = proposal_module.propose(
+        "notes",
+        "# Confirmed Entry\n\nPegmatite crystals confirmed in north quarry.\n",
+        corpus_dir,
+        meta={"origin": "human"},
+    )
+    store = confirm_module.ProposalStore(vg_home / "write" / "_pending")
+    store.put(proposal)
+
+    res = confirm_module.confirm(
+        proposal.proposal_id,
+        store,
+        persistent_svc,
+        "notes",
+        corpus_dir,
+        confirmed_by="owner",
+    )
+
+    assert res.ok is True, res.message
+    assert persistent_svc.registry.get("notes").chunker == "markdown_section"
+    hits = persistent_svc.search("pegmatite crystals", "notes", top_k=5)
+    assert any(proposal.doc_id in h.source_id for h in hits)
