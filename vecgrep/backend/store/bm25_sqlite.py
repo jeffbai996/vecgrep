@@ -1220,16 +1220,30 @@ class BM25SqliteStore:
                     ranked = ranked[:top_k]
                 out: list[tuple[str, float, dict]] = []
                 any_rejected = False
-                batch_size = max(top_k, 64)
+                batch_size = 64
                 for start in range(0, len(ranked), batch_size):
                     batch = ranked[start : start + batch_size]
                     positions = [pos for _, pos in batch]
                     placeholders = ",".join("?" for _ in positions)
-                    rows = conn.execute(
-                        f"SELECT pos, cid, payload FROM chunks WHERE pos IN ({placeholders})",
+                    # sqlite3 releases and reacquires the GIL on every row.
+                    # Fetch one bounded batch per step so parallel corpora
+                    # don't contend for it on every hit. JSON strings escape
+                    # NUL, so payloads can stay opaque until their turn in rank
+                    # order, including when a filter rejects early winners.
+                    keys, payloads = conn.execute(
+                        "SELECT json_group_array(json_array(pos, cid)), "
+                        "group_concat(payload, char(0)) "
+                        f"FROM chunks WHERE pos IN ({placeholders})",
                         positions,
-                    )
-                    by_row = {pos: (str(cid), raw) for pos, cid, raw in rows}
+                    ).fetchone()
+                    if payloads is None:
+                        continue
+                    by_row = {
+                        pos: (str(cid), raw)
+                        for (pos, cid), raw in zip(
+                            json.loads(keys), payloads.split("\0"), strict=True
+                        )
+                    }
                     for score, pos in batch:
                         if pos not in by_row:
                             continue

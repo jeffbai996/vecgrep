@@ -758,6 +758,7 @@ COSINE_FLOOR_MARGIN = float(os.environ.get("VECGREP_COSINE_FLOOR_MARGIN", "0.10"
 # chunks deterministically — re-indexing a source with the same content
 # regenerates the same IDs.
 _ID_NAMESPACE = uuid.UUID("3a7d9e5f-0c1b-4a2e-9f4d-abcdef000001")
+_chunk_ids = TextScoreCache[str]()
 
 _SECONDS_PER_DAY = 86400.0
 # Texts gathered across documents before one prewarm embed call: eight
@@ -5871,7 +5872,15 @@ def _source_exists(source_id: str) -> bool:
 
 
 def _chunk_id(corpus_name: str, source_id: str, chunk_index: int) -> str:
-    return str(uuid.uuid5(_ID_NAMESPACE, f"{corpus_name}|{source_id}|{chunk_index}"))
+    # Vector fusion and result construction derive the same UUID independently.
+    # Memoize only that pure mapping, never source paths or document state.
+    name = f"{corpus_name}|{source_id}|{chunk_index}"
+    key = hashlib.sha256(name.encode("utf-8")).digest()
+    cid = _chunk_ids.get(key)
+    if cid is None:
+        cid = str(uuid.uuid5(_ID_NAMESPACE, name))
+        _chunk_ids.put(key, cid)
+    return cid
 
 
 def _id_for(hit: StoredHit) -> str:

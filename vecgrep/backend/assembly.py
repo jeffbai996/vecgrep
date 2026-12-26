@@ -264,11 +264,11 @@ def span_overlap_ratio(a: SearchResult, b: SearchResult) -> float:
     return (hi - lo) / shorter
 
 
-_Score = TypeVar("_Score", float, tuple[int, int, float])
+_Score = TypeVar("_Score", float, tuple[int, int, float], str)
 
 
 class TextScoreCache(Generic[_Score]):
-    """Bounded memo for pure text scores. Retain only digests and numbers."""
+    """Bounded memo for pure text scores and IDs. Never store the input text."""
 
     def __init__(self) -> None:
         self._scores: OrderedDict[bytes, _Score] = OrderedDict()
