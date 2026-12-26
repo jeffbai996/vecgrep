@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 from array import array
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from functools import lru_cache
 from pathlib import Path
 
@@ -60,6 +60,19 @@ EMBED_CACHE_JOURNAL_SIZE_LIMIT_BYTES = max(
     int(os.environ.get("VECGREP_EMBED_CACHE_JOURNAL_SIZE_LIMIT_MB", "32")) * 1024 * 1024,
 )
 _SWEEP_COMMIT_EVERY = 5000
+_SWEEP_BATCH = 500
+_INSERT_BATCH = 128  # Two shared parameters and two per row, below SQLite's 999 limit.
+
+
+@lru_cache(maxsize=_INSERT_BATCH)
+def _insert_sql(size: int) -> str:
+    # Pure qmark placeholders avoid Python 3.12+ named/positional warnings
+    # while preserving input order (the LRU tie-breaker) below SQLite's 999 limit.
+    values = ",".join(["(?,?,?,?)"] * size)
+    return (
+        "INSERT OR REPLACE INTO embed_cache "
+        f"(identity, last_used, text_sha, vector) VALUES {values}"
+    )
 
 
 _SCHEMA = """
@@ -434,10 +447,21 @@ class EmbedCache:
         if not valid_pairs:
             return
         now = self._now()
-        rows = [
-            (identity, h, _encode(v), now)
-            for h, v in valid_pairs
-        ]
+        # Keep the one-row statement for small puts. For bulk writes, bind
+        # a flat batch at a time and do all packing before taking the lock.
+        size = min(len(valid_pairs), _INSERT_BATCH) if len(valid_pairs) >= 8 else 1
+        rows: list[tuple[str | int | bytes, ...]]
+        if size == 1:
+            rows = [(identity, now, h, _encode(v)) for h, v in valid_pairs]
+        else:
+            rows = []
+            for i in range(0, len(valid_pairs), size):
+                params: list[str | int | bytes] = []
+                for h, v in valid_pairs[i : i + size]:
+                    params.extend((identity, now, h, _encode(v)))
+                rows.append(tuple(params))
+        tail = len(valid_pairs) % size
+        remainder = rows.pop() if tail else None
         with self._lock:
             try:
                 # Acquire the SQLite write lock BEFORE checking (inode, data_version)
@@ -448,13 +472,11 @@ class EmbedCache:
                 # _hot on the very next read.
                 self._conn.execute("BEGIN IMMEDIATE")
                 hot_ok = self._validate_hot_locked()
-                self._conn.executemany(
-                    "INSERT OR REPLACE INTO embed_cache "
-                    "(identity, text_sha, vector, last_used) VALUES (?, ?, ?, ?)",
-                    rows,
-                )
+                self._conn.executemany(_insert_sql(size), rows)
+                if remainder is not None:
+                    self._conn.execute(_insert_sql(tail), remainder)
                 if self._approx_rows is not None:
-                    self._approx_rows += len(rows)
+                    self._approx_rows += len(valid_pairs)
                 evicted = self._evict_over_cap_locked()
                 self._conn.commit()
                 if evicted > 0 or not hot_ok:
@@ -640,14 +662,34 @@ class EmbedCache:
                 if identities is not None and ident not in identities:
                     continue
                 keep_shas = keep.get(ident, set())
+                if dry_run:
+                    if not keep_shas:
+                        out[ident] = self._conn.execute(
+                            "SELECT COUNT(*) FROM embed_cache WHERE identity = ?", (ident,)
+                        ).fetchone()[0]
+                    else:
+                        cur = self._conn.execute(
+                            "SELECT text_sha FROM embed_cache WHERE identity = ?", (ident,))
+                        out[ident] = sum(sha not in keep_shas for (sha,) in cur)
+                    continue
+                # The covering index already contains the rowid. Group nearby
+                # victims in the same commit so we don't rewrite the same
+                # vector pages in every batch. Delete by key, since a writer
+                # can reuse a rowid between commits.
                 cur = self._conn.execute(
-                    "SELECT text_sha FROM embed_cache WHERE identity = ?", (ident,))
-                shas = [row[0] for row in cur.fetchall()]
-                scoped_rows += len(shas)
-                victims = [s for s in shas if s not in keep_shas]
+                    "SELECT rowid, text_sha FROM embed_cache WHERE identity = ?", (ident,))
+                # Bucket by row range instead of retaining and sorting one
+                # (rowid, sha) pair per victim in a multi-million-row cache.
+                groups: dict[int, list[str]] = defaultdict(list)
+                for rowid, sha in cur:
+                    scoped_rows += 1
+                    if sha not in keep_shas:
+                        groups[rowid // _SWEEP_BATCH].append(sha)
+                victims = [sha for group in sorted(groups) for sha in groups[group]]
+                groups.clear()
                 out[ident] = len(victims)
                 victims_by_ident[ident] = victims
-            total_victims = sum(len(v) for v in victims_by_ident.values())
+            total_victims = sum(out.values())
             if (
                 not dry_run
                 and max_delete_fraction is not None
@@ -667,8 +709,8 @@ class EmbedCache:
                     if not victims:
                         continue
                     since_commit = 0
-                    for i in range(0, len(victims), 500):
-                        part = victims[i:i + 500]
+                    for i in range(0, len(victims), _SWEEP_BATCH):
+                        part = victims[i:i + _SWEEP_BATCH]
                         self._conn.execute(
                             f"DELETE FROM embed_cache WHERE identity = ? AND text_sha IN "
                             f"({','.join('?' * len(part))})",

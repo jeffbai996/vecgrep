@@ -822,6 +822,22 @@ class BM25SqliteStore:
         return int(row[0])
 
     @staticmethod
+    def _delete_matching(conn: sqlite3.Connection, predicate: str, params: list[str]) -> int:
+        """Remove the same rows from all three tables inside a write transaction."""
+        matches = f"FROM chunks WHERE {predicate}"
+        # External-content FTS5 needs the original tokens. Feed them directly
+        # from chunks before deleting the corresponding content rows. Visit
+        # them in rowid order so FTS5 needn't flush on backwards rowid jumps
+        # when the cid index returns matches in lexical order.
+        conn.execute(
+            "INSERT INTO chunks_fts(chunks_fts, rowid, tokens) "
+            f"SELECT 'delete', pos, tokens {matches} ORDER BY pos",
+            params,
+        )
+        conn.execute(f"DELETE FROM chunks_meta WHERE pos IN (SELECT pos {matches})", params)
+        return conn.execute(f"DELETE {matches}", params).rowcount
+
+    @staticmethod
     def _insert_records(
         conn: sqlite3.Connection, records: Iterable[tuple[int, str, str, dict]]
     ) -> int:
@@ -841,6 +857,9 @@ class BM25SqliteStore:
                 chunk_rows.append((pos, cid, sid, tokens, json.dumps(clean)))
                 meta_rows.append((pos, sid, *_extract_meta_fields(clean)))
                 fts_rows.append((pos, tokens))
+            # Existing cids can be updated in arbitrary order. As on delete,
+            # feed FTS5 increasing rowids without changing any positions.
+            fts_rows.sort()
             for insert, placeholders, rows in (
                 ("INSERT INTO chunks(pos, cid, source_id, tokens, payload)",
                  "(?,?,?,?,?)", chunk_rows),
@@ -889,17 +908,8 @@ class BM25SqliteStore:
             old_cids = list(old_by_cid)
             for i in range(0, len(old_cids), 500):
                 batch = old_cids[i : i + 500]
-                placeholders = ",".join("?" for _ in batch)
-                matches = f"FROM chunks WHERE cid IN ({placeholders})"
-                # External-content FTS5 needs the original tokens to remove a
-                # posting. Read them before deleting the corresponding chunks.
-                conn.execute(
-                    "INSERT INTO chunks_fts(chunks_fts, rowid, tokens) "
-                    f"SELECT 'delete', pos, tokens {matches}",
-                    batch,
-                )
-                conn.execute(f"DELETE FROM chunks_meta WHERE pos IN (SELECT pos {matches})", batch)
-                conn.execute(f"DELETE {matches}", batch)
+                placeholders = ",".join("?" * len(batch))
+                self._delete_matching(conn, f"cid IN ({placeholders})", batch)
 
             def positioned_records() -> Iterator[tuple[int, str, str, dict]]:
                 next_pos = pos
@@ -928,18 +938,8 @@ class BM25SqliteStore:
             return n
 
     def delete_by_source(self, corpus: str, source_id: str) -> None:
-        with self._corpus_lock(corpus):
-            conn = self._conn(corpus)
-            rows = [r[0] for r in conn.execute(
-                "SELECT pos FROM chunks WHERE source_id = ?", (source_id,))]
-            if not rows:
-                return
-            del_pos = [(r,) for r in rows]
-            conn.executemany("DELETE FROM chunks_fts WHERE rowid = ?", del_pos)
-            conn.execute("DELETE FROM chunks_meta WHERE source_id = ?", (source_id,))
-            conn.execute("DELETE FROM chunks WHERE source_id = ?", (source_id,))
-            if corpus not in self._bulk:
-                conn.commit()
+        with self.bulk(corpus, checkpoint=False):
+            self._delete_matching(self._conn(corpus), "source_id = ?", [source_id])
             self._counts.pop(corpus, None)
 
     def patch_payload(
@@ -1010,34 +1010,17 @@ class BM25SqliteStore:
         if not cids:
             return
         cid_list = list(cids)
-        batch_size = 500
         with self._corpus_lock(corpus):
             conn = self._conn(corpus)
-            deleted_any = False
-            for i in range(0, len(cid_list), batch_size):
-                batch = cid_list[i : i + batch_size]
-                placeholders = ",".join("?" for _ in batch)
-                rows = [
-                    r[0]
-                    for r in conn.execute(
-                        f"SELECT pos FROM chunks WHERE cid IN ({placeholders})",
-                        batch,
-                    )
-                ]
-                if not rows:
-                    continue
-                deleted_any = True
-                del_pos = [(r,) for r in rows]
-                conn.executemany("DELETE FROM chunks_fts WHERE rowid = ?", del_pos)
-                conn.executemany("DELETE FROM chunks_meta WHERE pos = ?", del_pos)
-                conn.execute(
-                    f"DELETE FROM chunks WHERE cid IN ({placeholders})",
-                    batch,
-                )
-            if deleted_any and corpus not in self._bulk:
-                conn.commit()
+            deleted = 0
+            with self.bulk(corpus, checkpoint=False):
+                for i in range(0, len(cid_list), 500):
+                    batch = cid_list[i : i + 500]
+                    placeholders = ",".join("?" * len(batch))
+                    deleted += self._delete_matching(conn, f"cid IN ({placeholders})", batch)
+                self._counts.pop(corpus, None)
+            if deleted and corpus not in self._bulk:
                 self._checkpoint(corpus, conn)
-            self._counts.pop(corpus, None)
 
     def drop(self, corpus: str) -> None:
         self.close(corpus)

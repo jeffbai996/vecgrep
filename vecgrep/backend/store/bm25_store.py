@@ -17,6 +17,8 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
+from functools import lru_cache
+from itertools import pairwise
 from pathlib import Path
 
 from rank_bm25 import BM25Okapi
@@ -79,21 +81,19 @@ BM25_COVERAGE_PENALTY_EXPONENT = 2.0
 #   "a0" "A0" "0a" "0A"  letter/digit edges   md5 -> md|5
 # Cutting there, folding A-Z to a-z and every separator to a space, and
 # splitting on whitespace yields the exact same tokens as the general loop.
-_ASCII_CLASSES = str.maketrans({
-    chr(i): (
-        "a" if "a" <= chr(i) <= "z"
-        else "A" if "A" <= chr(i) <= "Z"
-        else "0" if "0" <= chr(i) <= "9"
-        else " "
-    )
-    for i in range(128)
-})
-_ASCII_FOLD = str.maketrans({
-    chr(i): (
-        chr(i).lower() if chr(i).isascii() and chr(i).isalnum() else " "
-    )
-    for i in range(128)
-})
+# bytes.translate uses a direct table lookup for each byte, even on short
+# inputs where constructing a Unicode translation table is relatively costly.
+_ASCII_CLASSES = bytes(
+    ord("a") if "a" <= chr(i) <= "z"
+    else ord("A") if "A" <= chr(i) <= "Z"
+    else ord("0") if "0" <= chr(i) <= "9"
+    else ord(" ")
+    for i in range(256)
+)
+_ASCII_FOLD = bytes(
+    ord(chr(i).lower()) if chr(i).isascii() and chr(i).isalnum() else ord(" ")
+    for i in range(256)
+)
 # Every pattern cuts after its first character. Keyed by whether the text has
 # capitals and digits, so prose lacking either skips finds that cannot match.
 _ASCII_CUT_PATTERNS = {
@@ -111,9 +111,11 @@ _NON_ASCII_DIGIT = re.compile(r"[^\D0-9]")
 _CJK_RUNS = re.compile(rf"([{_CJK}]+)")
 # Stand-in for a CJK run during the ASCII pass; the fold keeps it as a token.
 _CJK_MARK = "\x01"
-_CJK_MARK_FOLD = {**_ASCII_FOLD, ord(_CJK_MARK): _CJK_MARK}
+_CJK_MARK_FOLD = bytes(
+    i if i == ord(_CJK_MARK) else value for i, value in enumerate(_ASCII_FOLD)
+)
 # Below this length the general loop is cheaper than the fast path's setup.
-_CJK_FAST_MIN_CHARS = 256
+_CJK_FAST_MIN_CHARS = 96
 
 
 def tokenize(text: str) -> list[str]:
@@ -122,12 +124,11 @@ def tokenize(text: str) -> list[str]:
             return _tokenize_cjk(text)
         if _NON_ASCII_DIGIT.search(text):
             return _tokenize_general(text)
-        text = text.encode("ascii", "replace").decode("ascii")
     return _tokenize_ascii(text)
 
 
-def _tokenize_ascii(text: str, fold: dict[int, str] = _ASCII_FOLD) -> list[str]:
-    classes = text.translate(_ASCII_CLASSES)
+def _ascii_cuts(layout: bytes) -> tuple[int, ...]:
+    classes = layout.decode("ascii")
     cuts: list[int] = []
     for pattern in _ASCII_CUT_PATTERNS["A" in classes, "0" in classes]:
         at = classes.find(pattern)
@@ -136,8 +137,23 @@ def _tokenize_ascii(text: str, fold: dict[int, str] = _ASCII_FOLD) -> list[str]:
             at = classes.find(pattern, at + 1)
     if cuts:
         cuts.sort()
-        text = " ".join([text[i:j] for i, j in zip([0, *cuts], [*cuts, None])])
-    return text.translate(fold).split()
+        return (0, *cuts, len(classes))
+    return ()
+
+
+# Repeated identifier layouts (including changing numbers) have identical
+# boundaries. Retain only character classes and offsets, never input or tokens.
+_cached_ascii_cuts = lru_cache(maxsize=256)(_ascii_cuts)
+
+
+def _tokenize_ascii(text: str, fold: bytes = _ASCII_FOLD) -> list[str]:
+    raw = text.encode("ascii", "replace")
+    classes = raw.translate(_ASCII_CLASSES)
+    cuts = _cached_ascii_cuts(classes) if len(classes) <= 1024 else _ascii_cuts(classes)
+    folded = raw.translate(fold).decode("ascii")
+    if cuts:
+        folded = " ".join([folded[i:j] for i, j in pairwise(cuts)])
+    return folded.split()
 
 
 def _tokenize_cjk(text: str) -> list[str]:
@@ -153,10 +169,8 @@ def _tokenize_cjk(text: str) -> list[str]:
     # literal stand-in in the text is an ordinary separator, so blank it first.
     parts = _CJK_RUNS.split(text.replace(_CJK_MARK, " "))
     plain = f" {_CJK_MARK} ".join(parts[::2])
-    if not plain.isascii():
-        if _NON_ASCII_DIGIT.search(plain):
-            return _tokenize_general(text)
-        plain = plain.encode("ascii", "replace").decode("ascii")
+    if not plain.isascii() and _NON_ASCII_DIGIT.search(plain):
+        return _tokenize_general(text)
     tokens = _tokenize_ascii(plain, _CJK_MARK_FOLD)
     out: list[str] = []
     start = 0
