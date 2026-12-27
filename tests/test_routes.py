@@ -85,6 +85,16 @@ def test_a_hybrid_search_reports_every_retrieval_stage(svc, make_doc) -> None:
     assert t["total"] >= t["retrieve"]
 
 
+def test_search_log_distinguishes_retrieval_and_reranker_work_without_text(svc, make_doc, caplog) -> None:
+    _index(svc, make_doc, "a.md", "notes")
+    _index(svc, make_doc, "b.md", "docs")
+    with caplog.at_level(logging.INFO, logger="vecgrep.backend.service"):
+        svc.search_with_diagnostics("alpha beta", mode="bm25")
+    line, = [r.getMessage() for r in caplog.records if "cross-corpus search" in r.getMessage()]
+    assert "retrieve_ms=" in line and "rerank_wait_ms=" in line and "rerank_ms=" in line
+    assert "alpha beta" not in line
+
+
 def test_stage_times_sum_across_corpora_in_an_unscoped_search(svc, make_doc) -> None:
     _index(svc, make_doc, "a.md", "notes")
     _index(svc, make_doc, "b.md", "chats")

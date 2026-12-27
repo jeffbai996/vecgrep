@@ -266,6 +266,52 @@ def test_sqlite_bulk_is_one_atomic_transaction(tmp_path):
     assert lite.dirty_corpora() == []
 
 
+def test_counts_after_external_changes_do_not_walk_chunks(tmp_path):
+    _, writer = _both(tmp_path)
+    reader = BM25SqliteStore(tmp_path / "db")
+    assert reader.count("c") == len(DOCS)
+    trace = []
+    reader._conn("c").set_trace_callback(trace.append)
+    with pytest.raises(RuntimeError), writer.bulk("c"):
+        writer.delete_by_source("c", "/code")
+        assert reader.count("c") == len(DOCS)
+        raise RuntimeError("rollback")
+    writer.upsert("c", ["c1", "new"], ["replacement", "novel"], [
+        _payload("/code", 7), _payload("/new", 8),
+    ])
+    assert reader.count("c") == len(DOCS) + 1
+    assert reader.search("c", "novel", 2)[0][0] == "new"
+    writer.delete_by_source("c", "/code")
+    assert reader.count("c") == len(DOCS) - 1
+    writer.replace("c", [("only", "single", _payload("/one", 1))])
+    assert reader.count("c") == 1
+    assert not any("COUNT(*) FROM CHUNKS" in sql.upper() for sql in trace)
+
+
+def test_count_migrates_sparse_legacy_rows_and_tracks_existing_connections(tmp_path):
+    from vecgrep.backend.store.bm25_sqlite import _SCHEMA
+
+    reader = BM25SqliteStore(tmp_path)
+    with sqlite3.connect(reader._path("c")) as old:
+        old.executescript(_SCHEMA)
+        old.execute("INSERT INTO chunks VALUES (9,'a','s','alpha','{}')")
+        old.commit()
+        assert reader.count("c") == 1
+        old.execute("INSERT INTO chunks VALUES (99,'b','s','beta','{}')")
+        old.commit()
+        assert reader.count("c") == 2
+        old.execute("DELETE FROM chunks WHERE pos=9")
+        old.rollback()
+        assert reader.count("c") == 2
+        old.execute("DELETE FROM chunks WHERE pos=9")
+        old.commit()
+        assert reader.count("c") == 1
+        old.execute("INSERT OR REPLACE INTO chunks VALUES (99,'b','s','gamma','{}')")
+        old.commit()
+        assert reader.count("c") == 1
+        assert BM25SqliteStore(tmp_path).count("c") == 1
+
+
 def test_sqlite_connection_sets_explicit_wal_bounds(tmp_path):
     from vecgrep.backend.store import bm25_sqlite as module
 

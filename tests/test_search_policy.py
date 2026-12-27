@@ -110,6 +110,43 @@ def _evidence(full_count=6, stub_count=90, words=250):
     }
 
 
+def test_heavy_trimming_preserves_the_ranked_prefix_in_bounded_passes(monkeypatch):
+    original = _evidence(full_count=60, stub_count=40, words=80)
+    for result in original['full']:
+        result.update(context_before='above ' * 120, context_after='below ' * 120)
+    encoder = tiktoken.get_encoding('cl100k_base')
+    encode = encoder.encode
+    sizes = []
+
+    def counted(text, **kwargs):
+        sizes.append(len(text))
+        return encode(text, **kwargs)
+
+    monkeypatch.setattr(encoder, 'encode', counted)
+    text = bounded_payload(original, 1200, {})
+    data = json.loads(text)
+    assert len(encode(text)) <= 1200
+    assert [r['chunk_id'] for r in data['full']] == [f'full-{i}' for i in range(4)]
+    assert data['stubs'][0]['chunk_id'] == 'full-4'
+    assert data['search_info']['returned_results'] == len(data['full']) + len(data['stubs'])
+    assert all(not r['context_before'] and not r['context_after'] for r in data['full'])
+    assert original['full'][-1]['context_after']
+    # One eligibility check per hit plus logarithmic prefix probes.
+    assert len(sizes) <= len(original['full']) + 26
+
+
+def test_context_is_removed_from_the_end_before_demoting_any_passages():
+    original = _evidence(full_count=8, stub_count=0, words=25)
+    for row in original['full']:
+        row.update(context_before='prefix ' * 80, context_after='suffix ' * 80)
+    text = bounded_payload(original, 1450, {})
+    rows = json.loads(text)['full']
+    assert len(rows) == 8
+    kept = [i for i, row in enumerate(rows) if row['context_before']]
+    assert 0 < len(kept) < len(rows) and kept == list(range(len(kept)))
+    assert len(tiktoken.get_encoding('cl100k_base').encode(text)) <= 1450
+
+
 def test_preview_tail_cannot_crowd_out_top_passages():
     original = _evidence()
     text = bounded_payload(original, 4000, {})

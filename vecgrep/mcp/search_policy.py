@@ -102,15 +102,39 @@ def bounded_payload(payload: dict, ceiling: int, info: dict) -> str:
     # A preview-heavy response must not consume the passage allowance. When
     # there was no preview tail, use the whole allowance for the full head.
     head_ceiling = int(ceiling * FULL_BUDGET_FRACTION) if stubs else ceiling
-    while full and render(include_stubs=False)[1] > head_ceiling:
-        contextual = [r for r in full if r.get('context_before') or r.get('context_after')]
-        if contextual:
-            result = contextual[-1]
-            result['context_before'] = result['context_after'] = ''
-            continue
-        if len(full) == 1 and render(include_stubs=False)[1] <= ceiling:
-            break
-        demote(full.pop())
+    if full and render(include_stubs=False)[1] > head_ceiling:
+        # Probe the same trim order as the linear policy: strip context from
+        # the tail first, then demote whole passages. Demotion preserves the
+        # result count, so probe the actual JSON envelope without rebuilding
+        # the stub list or tokenizing every intermediate response.
+        contextual = [i for i, r in enumerate(full)
+                      if r.get('context_before') or r.get('context_after')]
+        contextual.reverse()
+
+        def candidate(steps: int) -> list[dict]:
+            keep = len(full) - max(0, steps - len(contextual))
+            head = full[:keep]
+            for index in contextual[:steps]:
+                if index < keep:
+                    head[index] = {**head[index], 'context_before': '', 'context_after': ''}
+            return head
+
+        # A lone context-free passage can already fit the total allowance.
+        lo, hi = 0, len(contextual) + len(full)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            head = candidate(mid)
+            probe = {**data, full_key: head, 'stubs': []}
+            text = json.dumps(probe, ensure_ascii=False, separators=(',', ':'))
+            borrow = len(head) == 1 and mid >= len(contextual)
+            if len(encoding.encode(text, disallowed_special=())) <= (ceiling if borrow else head_ceiling):
+                hi = mid
+            else:
+                lo = mid + 1
+        head = candidate(lo)
+        for result in reversed(full[len(head):]):
+            demote(result)
+        full[:] = head
     text, tokens = render()
     if tokens <= ceiling:
         return text

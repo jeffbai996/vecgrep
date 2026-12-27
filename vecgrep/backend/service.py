@@ -2711,14 +2711,19 @@ class VecgrepService:
             for result in results:
                 if result.corpus in counts:
                     counts[result.corpus] += 1
+            # Wall times only. The individual retrieval stages run in parallel
+            # and their summed CPU/wait durations can exceed elapsed time.
+            elapsed = time.monotonic() - started
+            stages = timer.as_ms(total_s=elapsed, corpora=len(corpora))
             logger.info(
                 "cross-corpus search requested=%s successful=%s failed=%s "
-                "result_counts=%s elapsed_ms=%d",
+                "result_counts=%s elapsed_ms=%d retrieve_ms=%.1f rerank_wait_ms=%.1f rerank_ms=%.1f",
                 [c.name for c in corpora],
                 successful,
                 [c.name for c, _ in failures],
                 counts,
-                round((time.monotonic() - started) * 1000),
+                round(elapsed * 1000),
+                stages["retrieve"], stages.get("rerank_wait", 0.0), stages.get("rerank", 0.0),
             )
         # Origin stamp (deployment-supplied glob map, outside the repo;
         # missing map = exact no-op). Applied here so every assembly built on

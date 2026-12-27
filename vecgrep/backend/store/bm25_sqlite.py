@@ -506,9 +506,38 @@ class BM25SqliteStore:
             c.execute("PRAGMA temp_store=MEMORY")
             c.executescript(_SCHEMA)
             self._ensure_meta_table(c)
+            self._ensure_chunk_count(c)
             c.commit()
             self._conns[corpus] = c
             return c
+
+    @staticmethod
+    def _ensure_chunk_count(conn: sqlite3.Connection) -> None:
+        """Seed once, atomically with the triggers used even by older writers."""
+        def ready() -> bool:
+            objects = conn.execute(
+                "SELECT count(*) FROM sqlite_master WHERE name IN "
+                "('chunk_total','chunk_inserted','chunk_deleted','chunk_conflict')"
+            ).fetchone()[0]
+            return objects == 4 and conn.execute("SELECT 1 FROM chunk_total").fetchone() is not None
+
+        if ready():
+            return
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if ready():
+                return
+            conn.execute("CREATE TABLE IF NOT EXISTS chunk_total (id INTEGER PRIMARY KEY CHECK(id=1), n INTEGER NOT NULL)")
+            conn.execute("INSERT OR REPLACE INTO chunk_total SELECT 1, count(*) FROM chunks")
+            conn.execute("CREATE TRIGGER IF NOT EXISTS chunk_inserted AFTER INSERT ON chunks "
+                         "BEGIN UPDATE chunk_total SET n=n+1; END")
+            conn.execute("CREATE TRIGGER IF NOT EXISTS chunk_deleted AFTER DELETE ON chunks "
+                         "BEGIN UPDATE chunk_total SET n=n-1; END")
+            # Store writes delete then insert. A raw INSERT OR REPLACE can
+            # silently skip DELETE triggers. Fall back to counting until reopen.
+            conn.execute("CREATE TRIGGER IF NOT EXISTS chunk_conflict BEFORE INSERT ON chunks "
+                         "WHEN EXISTS(SELECT 1 FROM chunks WHERE pos=NEW.pos) "
+                         "BEGIN DELETE FROM chunk_total; END")
 
     def _ensure_meta_table(self, conn: sqlite3.Connection) -> None:
         """Atomically create and backfill compact `chunks_meta` side-table."""
@@ -696,14 +725,17 @@ class BM25SqliteStore:
             # which invalidates self._counts on every write.
             if ver is not None or self._path(corpus) is None:
                 return cached[1], cached[2], cached[3]
-        n = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
-        has_inactive = bool(
-            conn.execute("SELECT EXISTS(SELECT 1 FROM chunks_meta WHERE is_active = 0)").fetchone()[0]
-        )
-        has_expiry = bool(
-            conn.execute("SELECT EXISTS(SELECT 1 FROM chunks_meta WHERE has_expiry = 1)").fetchone()[0]
-        )
-        self._counts[corpus] = (self._disk_version(corpus, conn), n, has_inactive, has_expiry)
+        # All three values must describe the same snapshot. Never tag an old
+        # observation with a newer writer's data_version.
+        total, inactive, expiry = conn.execute(
+            "SELECT (SELECT n FROM chunk_total), "
+            "EXISTS(SELECT 1 FROM chunks_meta WHERE is_active = 0), "
+            "EXISTS(SELECT 1 FROM chunks_meta WHERE has_expiry = 1)"
+        ).fetchone()
+        n = int(total if total is not None else conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+        has_inactive, has_expiry = bool(inactive), bool(expiry)
+        if ver == self._disk_version(corpus, conn):
+            self._counts[corpus] = (ver, n, has_inactive, has_expiry)
         return n, has_inactive, has_expiry
 
     def count(self, corpus: str) -> int:

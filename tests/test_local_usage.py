@@ -188,6 +188,22 @@ def test_the_shared_usage_table_keeps_its_six_columns(receipt_db_embed_route_rec
     assert others == [(3,), (5,)]
 
 
+def test_non_embedding_reader_keeps_row_order_and_uses_small_index(receipt_db):
+    query = ("SELECT request_id,at,host,model,input_tokens,output_tokens FROM usage "
+             "WHERE model IS NULL OR model COLLATE BINARY NOT IN ('bge-m3','bge-m3:batch4k')")
+    with sqlite3.connect(receipt_db) as db:
+        db.execute("CREATE TABLE usage(request_id TEXT PRIMARY KEY, at REAL, host TEXT,"
+                   "model TEXT COLLATE NOCASE, input_tokens INTEGER, output_tokens INTEGER)")
+        for i, model in enumerate(["z", "bge-m3", None, "BGE-M3", "bge-m3:batch4k", "a"]):
+            db.execute("INSERT INTO usage VALUES (?,?,?,?,?,?)", (str(i), 6-i, "test", model, i, 0))
+        expected = db.execute(query).fetchall()
+    record({"prompt_eval_count": 9}, model="bge-m3")
+    with sqlite3.connect(receipt_db) as db:
+        assert db.execute(query).fetchall() == expected
+        assert db.execute("SELECT COUNT(*) FROM usage").fetchone()[0] == 7
+        assert any("usage_non_embedding" in row[-1] for row in db.execute("EXPLAIN QUERY PLAN " + query))
+
+
 def test_route_rows_carry_no_endpoint_or_text(receipt_db_embed_route_receipts):
     _backend(lambda req: httpx.Response(503)).embed(["private text", "more"])
     raw = receipt_db_embed_route_receipts.read_bytes()

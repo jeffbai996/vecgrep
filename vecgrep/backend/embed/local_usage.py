@@ -66,6 +66,10 @@ def _ensure_initialized(db: sqlite3.Connection, target: Path) -> None:
                "at REAL NOT NULL, route TEXT NOT NULL, outcome TEXT NOT NULL,"
                " reason TEXT NOT NULL DEFAULT '', request_id TEXT)")
     db.execute("CREATE INDEX IF NOT EXISTS embed_route_at ON embed_route(at)")
+    # Match the shared reader's binary exclusions exactly. A constant key
+    # keeps eligible rows in rowid order without duplicating receipt fields.
+    db.execute("CREATE INDEX IF NOT EXISTS usage_non_embedding ON usage ((1)) "
+               "WHERE model IS NULL OR model COLLATE BINARY NOT IN ('bge-m3','bge-m3:batch4k')")
     _INITIALIZED.add(key)
 
 
