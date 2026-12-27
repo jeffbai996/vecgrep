@@ -21,12 +21,12 @@ import uuid
 import weakref
 from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait as _wait_futures
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, cast, get_args
+from typing import Any, Literal, TypeVar, cast, get_args
 
 from qdrant_client.http import models as qm
 
@@ -196,13 +196,20 @@ class SearchOutcome:
     diagnostics: dict[str, Any] = field(default_factory=dict)
 
 
+_TaskResult = TypeVar("_TaskResult")
+
+
 class _StageTimer:
     """Per-search stage clock, shared by the corpus tasks of one fan-out.
 
-    admit / embed / vector / bm25 are accumulated by every corpus task, so in an
-    unscoped search they are SUMS over corpora run in parallel and can exceed
-    the wall-clock `retrieve`. retrieve, rerank and total are wall-clock.
+    The parallel stages sum work across corpora and can exceed wall time.
+    Their *_max fields track the longest individual operation (a corpus can
+    make several BM25 calls). prefetch times the caller fetching distinct
+    embeddings while workers may also wait for them in embed. It overlaps
+    retrieve. retrieve, rerank and total are wall-clock.
     """
+
+    _PARALLEL = ("corpus_queue", "admit", "embed", "vector", "bm25_queue", "bm25")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -274,6 +281,22 @@ class _StageTimer:
     def add(self, stage: str, seconds: float) -> None:
         with self._lock:
             self._seconds[stage] = self._seconds.get(stage, 0.0) + seconds
+            if stage in self._PARALLEL:
+                peak = stage + "_max"
+                self._seconds[peak] = max(self._seconds.get(peak, 0.0), seconds)
+
+    def submit(
+        self, pool: ThreadPoolExecutor, stage: str, fn: Callable[..., _TaskResult],
+        *args: Any, **kwargs: Any,
+    ) -> Future[_TaskResult]:
+        """Time the wait for a pool thread separately from corpus admission and I/O."""
+        submitted = time.monotonic()
+
+        def run() -> _TaskResult:
+            self.add(stage, time.monotonic() - submitted)
+            return fn(*args, **kwargs)
+
+        return pool.submit(contextvars.copy_context().run, run)
 
     @contextlib.contextmanager
     def measure(self, stage: str):
@@ -286,8 +309,10 @@ class _StageTimer:
     def as_ms(self, *, total_s: float, corpora: int) -> dict[str, float]:
         with self._lock:
             out = {k: round(v * 1000, 1) for k, v in self._seconds.items()}
-        for stage in ("admit", "embed", "vector", "bm25", "retrieve"):
+        for stage in self._PARALLEL:
             out.setdefault(stage, 0.0)
+            out.setdefault(stage + "_max", 0.0)
+        out.setdefault("retrieve", 0.0)
         out["total"] = round(total_s * 1000, 1)
         out["corpora"] = corpora
         return out
@@ -2558,8 +2583,8 @@ class VecgrepService:
             # so ranking and warnings remain deterministic.
             pool = self._search_runtime().executor
             pending = [
-                (c, pool.submit(
-                    contextvars.copy_context().run,
+                (c, timer.submit(
+                    pool, "corpus_queue",
                     self._search_one, c, query, per_corpus_k, mode,
                     explain=explain,
                     query_vectors=query_vectors,
@@ -2571,7 +2596,8 @@ class VecgrepService:
             # thread so corpus workers can run BM25 concurrently instead of
             # parking behind HTTP /api/embed.
             if query_vectors is not None and not has_source_filter:
-                query_vectors.prefetch_distinct(corpora)
+                with timer.measure("prefetch"):
+                    query_vectors.prefetch_distinct(corpora)
             # Consume in request/registry order, not completion order, so
             # both results and warnings remain deterministic.
             for c, future in pending:
@@ -2711,19 +2737,24 @@ class VecgrepService:
             for result in results:
                 if result.corpus in counts:
                     counts[result.corpus] += 1
-            # Wall times only. The individual retrieval stages run in parallel
-            # and their summed CPU/wait durations can exceed elapsed time.
+            # Report elapsed time and the slowest individual operations. The
+            # sums in the response can exceed wall time when reads overlap.
             elapsed = time.monotonic() - started
             stages = timer.as_ms(total_s=elapsed, corpora=len(corpora))
             logger.info(
                 "cross-corpus search requested=%s successful=%s failed=%s "
-                "result_counts=%s elapsed_ms=%d retrieve_ms=%.1f rerank_wait_ms=%.1f rerank_ms=%.1f",
+                "result_counts=%s elapsed_ms=%d retrieve_ms=%.1f rerank_wait_ms=%.1f rerank_ms=%.1f "
+                "corpus_queue_max_ms=%.1f admit_max_ms=%.1f prefetch_ms=%.1f embed_max_ms=%.1f "
+                "vector_max_ms=%.1f bm25_queue_max_ms=%.1f bm25_max_ms=%.1f",
                 [c.name for c in corpora],
                 successful,
                 [c.name for c, _ in failures],
                 counts,
                 round(elapsed * 1000),
                 stages["retrieve"], stages.get("rerank_wait", 0.0), stages.get("rerank", 0.0),
+                stages["corpus_queue_max"], stages["admit_max"],
+                stages.get("prefetch", 0.0), stages["embed_max"],
+                stages["vector_max"], stages["bm25_queue_max"], stages["bm25_max"],
             )
         # Origin stamp (deployment-supplied glob map, outside the repo;
         # missing map = exact no-op). Applied here so every assembly built on
@@ -4335,8 +4366,8 @@ class VecgrepService:
             if bm25_known_empty or (supports_raw_bm25 and not q_toks):
                 vector_hits = _run_vector()
             elif query_vectors is None and self._search_runtime().workers > 1:
-                bm25_fut = self._search_runtime().io_executor.submit(
-                    contextvars.copy_context().run, _run_bm25
+                bm25_fut = timer.submit(
+                    self._search_runtime().io_executor, "bm25_queue", _run_bm25
                 )
                 try:
                     vector_hits = _run_vector()

@@ -96,6 +96,18 @@ class StoredHit:
     doc_timestamp: float | None = None
 
 
+def _local_query_encoding(request: httpx.Request) -> None:
+    # Chunked gzip can stall the last read of a pooled loopback response
+    # long after Qdrant finished the query. Trade local bytes for latency
+    # on point queries only. Leave remote hosts and bulk transfers alone.
+    if (
+        request.method == "POST"
+        and request.url.host in ("127.0.0.1", "::1", "localhost")
+        and request.url.path.endswith("/points/query")
+    ):
+        request.headers["Accept-Encoding"] = "identity"
+
+
 class QdrantStore:
     def __init__(self, path: Path | None, url: str | None = None) -> None:
         # url=str   -> Qdrant server mode (multi-client safe)
@@ -117,6 +129,7 @@ class QdrantStore:
             self.client = QdrantClient(
                 url=url,
                 timeout=120,
+                event_hooks={"request": [_local_query_encoding]},
                 limits=httpx.Limits(
                     max_connections=32,
                     max_keepalive_connections=16,

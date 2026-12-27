@@ -92,6 +92,9 @@ def test_search_log_distinguishes_retrieval_and_reranker_work_without_text(svc, 
         svc.search_with_diagnostics("alpha beta", mode="bm25")
     line, = [r.getMessage() for r in caplog.records if "cross-corpus search" in r.getMessage()]
     assert "retrieve_ms=" in line and "rerank_wait_ms=" in line and "rerank_ms=" in line
+    assert "prefetch_ms=" in line
+    for stage in ("corpus_queue", "admit", "embed", "vector", "bm25_queue", "bm25"):
+        assert f"{stage}_max_ms=" in line
     assert "alpha beta" not in line
 
 
@@ -101,6 +104,23 @@ def test_stage_times_sum_across_corpora_in_an_unscoped_search(svc, make_doc) -> 
     t = svc.search_with_diagnostics("alpha beta").timings_ms
     assert STAGES <= set(t)
     assert t["corpora"] == 2
+    assert 0 <= t["prefetch"] <= t["retrieve"]
+    assert "prefetch" not in svc.search_with_diagnostics("alpha beta", mode="bm25").timings_ms
+    for stage in ("corpus_queue", "admit", "embed", "vector", "bm25_queue", "bm25"):
+        assert 0 <= t[f"{stage}_max"] <= t[stage]
+
+
+def test_search_records_slowest_operation_separately_from_total_work() -> None:
+    from vecgrep.backend.service import _StageTimer
+
+    timer = _StageTimer()
+    for seconds in (0.002, 0.007, 0.003):
+        timer.add("bm25", seconds)
+    t = timer.as_ms(total_s=0.009, corpora=2)
+    assert t["bm25"] == 12
+    assert t["bm25_max"] == 7
+    assert t["bm25_queue_max"] == 0
+    assert t["total"] == 9
 
 
 def test_rerank_time_is_reported_only_when_the_reranker_ran(svc, make_doc, monkeypatch) -> None:

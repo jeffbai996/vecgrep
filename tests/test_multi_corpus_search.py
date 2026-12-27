@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextvars
 import logging
 import threading
 import time
@@ -111,6 +112,35 @@ def test_hybrid_hydrates_missing_payloads_in_one_batch(
     assert hits
     assert len(calls) == 1
     assert set(calls[0]) == {cid for cid, _, _ in stripped}
+
+
+def test_pool_wait_is_timed_before_read_and_keeps_request_context(monkeypatch) -> None:
+    marker = contextvars.ContextVar("request_marker", default="outside")
+    timer = service_module._StageTimer()
+    release = threading.Event()
+    now = 10.0
+
+    class Clock:
+        @staticmethod
+        def monotonic():
+            return now
+
+    monkeypatch.setattr(service_module, "time", Clock)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        blocker = pool.submit(release.wait, 5)
+        token = marker.set("request")
+        try:
+            pending = timer.submit(pool, "corpus_queue", marker.get)
+        finally:
+            marker.reset(token)
+            now += 0.025
+            release.set()
+        assert blocker.result(timeout=3)
+        assert pending.result(timeout=3) == "request"
+        assert pool.submit(marker.get).result(timeout=3) == "outside"
+    timings = timer.as_ms(total_s=0.030, corpora=1)
+    assert timings["corpus_queue_max"] == 25
+    assert timings["admit"] == 0
 
 
 @pytest.mark.parametrize("workers", [1, 8])

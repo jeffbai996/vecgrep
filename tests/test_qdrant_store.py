@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any, cast
 
+import httpx
 import pytest
 from qdrant_client import QdrantClient
 
@@ -78,6 +79,35 @@ def test_server_mode_enables_connection_keepalive(no_compatibility_probe: None) 
     )
     assert limits.keepalive_expiry >= 30
     assert limits.max_connections and limits.max_connections >= limits.max_keepalive_connections
+
+
+@pytest.mark.parametrize(("url", "local"), [
+    ("http://127.0.0.1:6333", True),
+    ("http://localhost:6333/api", True),
+    ("http://[::1]:6333", True),
+    ("https://localhost.example.org:6333", False),
+    ("https://vectors.example.org:6333", False),
+])
+def test_only_loopback_point_queries_request_uncompressed_responses(
+    no_compatibility_probe, monkeypatch, url, local
+) -> None:
+    encodings = []
+
+    def respond(transport, request):
+        encodings.append(request.headers.get("accept-encoding"))
+        result = {"count": 0} if request.url.path.endswith("/count") else {"points": []}
+        return httpx.Response(200, json={"result": result, "status": "ok", "time": 0.001})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    store = QdrantStore(path=None, url=url)
+    try:
+        assert store.search("notes", [0.5], 1) == []
+        store.client.count(collection_name="notes", exact=True)
+    finally:
+        store.client.close()
+    query, count = encodings
+    assert "gzip" in count
+    assert query == ("identity" if local else count)
 
 
 def test_server_mode_client_is_shared_across_api_groups(no_compatibility_probe: None) -> None:
