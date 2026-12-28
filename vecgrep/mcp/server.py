@@ -39,6 +39,7 @@ import base64
 import contextvars
 import ipaddress
 import json
+from collections.abc import Callable
 from dataclasses import asdict
 from typing import Any, Literal
 from urllib.parse import parse_qsl
@@ -3482,10 +3483,13 @@ def _prepare_read_only_mcp_scope(scope: dict) -> tuple[bool, dict]:
 class _McpBrowserCors:
     """Expose discovery challenges only to explicitly configured web clients."""
 
-    def __init__(self, app: Any, origins: list[str]) -> None:
+    def __init__(
+        self, app: Any, origins: list[str], *, close_subscriptions: Callable[[], None] | None
+    ) -> None:
         from starlette.middleware.cors import CORSMiddleware
 
         self.router = app.router
+        self.close_subscriptions = close_subscriptions
         self._app = CORSMiddleware(
             app,
             allow_origins=origins,
@@ -4257,7 +4261,13 @@ def build_http_app(
                 direct_app,
                 tailscale_identity_bypass=oauth_tailscale_identity_bypass,
             )
-    return _McpBrowserCors(browser_app, mcp_allowed_origins or [])
+    # Both ingress paths share this SDK handler. Its close() lets each
+    # subscription flush queued notifications and its final JSON-RPC result.
+    listen = fmcp.session_manager.app.get_request_handler("subscriptions/listen")
+    return _McpBrowserCors(
+        browser_app, mcp_allowed_origins or [],
+        close_subscriptions=getattr(listen.handler, "close", None) if listen else None,
+    )
 
 
 def run() -> None:

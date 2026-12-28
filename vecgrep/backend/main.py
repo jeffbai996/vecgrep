@@ -146,7 +146,7 @@ def create_app() -> FastAPI:
     mcp_http_app = _try_build_mcp_http_app()
 
     @contextlib.asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(_app: FastAPI) -> AsyncIterator[dict[str, Any]]:
         # The MCP streamable HTTP session manager runs as an async task
         # group — its lifespan must be entered for the /mcp endpoint to
         # serve. When mcp_http_app is None (extra not installed), we
@@ -193,9 +193,9 @@ def create_app() -> FastAPI:
         try:
             if mcp_http_app is not None:
                 async with mcp_http_app.router.lifespan_context(mcp_http_app):
-                    yield
+                    yield {"close_subscriptions": mcp_http_app.close_subscriptions}
             else:
-                yield
+                yield {}
         finally:
             stop.set()
             backup_thread.join(timeout=2)

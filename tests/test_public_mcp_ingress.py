@@ -153,8 +153,45 @@ def test_public_duplicate_identity_headers_cannot_acquire_trust(ingress_app):
         assert client.post("/mcp", json=INITIALIZE, headers=headers).status_code == 401
 
 
-@pytest.mark.parametrize("reload", [False, True])
-def test_live_dual_listener_uses_socket_not_host(vg_home, reload):
+def _check_graceful_stop(client, private, process, directory):
+    import json
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}}
+    headers = {**HEADERS, "MCP-Protocol-Version": "2026-07-28", "MCP-Method": "subscriptions/listen"}
+    listen = {"jsonrpc": "2.0", "id": 42, "method": "subscriptions/listen",
+              "params": {"_meta": meta, "notifications": {"toolsListChanged": True}}}
+    with client.stream("POST", private + "/mcp", headers=headers, json=listen, timeout=6) as stream:
+        assert stream.status_code == 200
+        frames = (json.loads(line[5:]) for line in stream.iter_lines() if line.startswith("data:"))
+        assert next(frames)["method"] == "notifications/subscriptions/acknowledged"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            search = pool.submit(client.post, private + "/api/search", timeout=10, json={
+                "query": "lighthouse", "corpus": "notes", "mode": "bm25", "rerank": False,
+            })
+            try:
+                deadline = time.monotonic() + 5
+                while not (directory / "search-started").exists():
+                    assert not search.done() and time.monotonic() < deadline
+                    time.sleep(0.01)
+                process.terminate()
+                end = next(frames)
+                assert end["id"] == 42 and "result" in end
+                assert not list(frames)
+                assert not search.done()
+            finally:
+                (directory / "search-resume").touch()
+            response = search.result()
+            assert response.status_code == 200, response.text
+            assert response.json()["hits"][0]["chunk"] == "lighthouse"
+            assert not response.json()["warnings"]
+        process.wait(timeout=5)
+
+
+@pytest.mark.parametrize(("oauth", "reload"), [(True, False), (True, True), (False, False)])
+def test_live_listener_uses_socket_not_host(vg_home, oauth, reload):
     import os
     import socket
     import subprocess
@@ -166,9 +203,11 @@ def test_live_dual_listener_uses_socket_not_host(vg_home, reload):
 
     env = os.environ | {
         "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
-        "VECGREP_OAUTH_ENABLED": "1",
+        "WEB_CONCURRENCY": "1",
+        "VECGREP_OAUTH_ENABLED": "1" if oauth else "0",
         "VECGREP_OAUTH_ISSUER_URL": "https://example.com/mcp",
         "VECGREP_OAUTH_APPROVAL_TOKEN": "a" * 40,
+        "VECGREP_BM25_BACKEND": "sqlite",
         # Ingress tests do not need the reranker, including in the reload child.
         "VECGREP_RERANK_WORKER": "1",
         "VECGREP_RERANK_WORKER_IDLE_S": "60",
@@ -187,6 +226,26 @@ listeners = [socket.socket(fileno=int(fd)) for fd in sys.argv[1:3]]
 by_address = {listener.getsockname(): listener for listener in listeners}
 uvicorn.Config.bind_socket = lambda config: by_address.pop((config.host, config.port))
 del sys.argv[1:3]
+if "--reload" not in sys.argv:
+    import time
+    from pathlib import Path
+    from vecgrep.backend.api import routes
+    from vecgrep.backend.service import VecgrepService
+    from vecgrep.backend.store.corpora import Corpus
+
+    svc = routes._SERVICE = VecgrepService(ephemeral=True)
+    svc.registry.upsert(Corpus("notes", "ollama", "test", 4, chunk_count=1, doc_count=1))
+    svc.bm25.upsert("notes", ["one"], ["lighthouse"], [
+        {"text": "lighthouse", "source_id": "sample", "context_before": "", "context_after": ""},
+    ])
+    lookup = svc.search_with_diagnostics
+    def gated(*args, **kwargs):
+        Path("search-started").touch()
+        deadline = time.monotonic() + 8
+        while not Path("search-resume").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return lookup(*args, **kwargs)
+    svc.search_with_diagnostics = gated
 cli()
 """
     log_path = vg_home.parent / "ingress-server.log"
@@ -223,13 +282,21 @@ cli()
                         pytest.fail("server startup failed: " + log.read())
                     time.sleep(0.05)
                 assert client.post(private + "/mcp", json=INITIALIZE, headers=HEADERS).status_code == 200
-                spoof = HEADERS | SPOOF | {"Host": f"127.0.0.1:{private_port}"}
-                assert client.post(public + "/mcp", json=INITIALIZE, headers=spoof).status_code == 401
-                assert client.post(public + "/mcp", json=INITIALIZE, headers=HEADERS).status_code == 401
-                assert client.get(public + "/api/health").status_code == 404
-                assert client.get(public + "/.well-known/oauth-authorization-server").status_code == 200
+                if oauth:
+                    spoof = HEADERS | SPOOF | {"Host": f"127.0.0.1:{private_port}"}
+                    assert client.post(public + "/mcp", json=INITIALIZE, headers=spoof).status_code == 401
+                    assert client.post(public + "/mcp", json=INITIALIZE, headers=HEADERS).status_code == 401
+                    assert client.get(public + "/api/health").status_code == 404
+                    assert client.get(public + "/.well-known/oauth-authorization-server").status_code == 200
+                else:
+                    with pytest.raises(httpx.ConnectError):
+                        client.get(public + "/api/health")
+                if not reload:
+                    _check_graceful_stop(client, private, process, vg_home.parent)
+                    assert "Application shutdown complete" in log_path.read_text()
         finally:
-            process.terminate()
+            if process.poll() is None:
+                process.terminate()
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
@@ -257,19 +324,37 @@ def test_oauth_off_custom_api_port_is_unchanged(vg_home, monkeypatch):
 def test_oauth_off_cli_port_override_remains_private(vg_home, monkeypatch):
     monkeypatch.setenv("VECGREP_OAUTH_ENABLED", "0")
     monkeypatch.setenv("VECGREP_API_PORT", "8765")
+    from click.testing import CliRunner
+
+    from vecgrep.backend import http_server
+    from vecgrep.cli.main import cli
+
+    def run(**kwargs):
+        assert kwargs["public_port"] is None
+        with TestClient(Listener(create_app(), kwargs["port"]),
+                        base_url="http://127.0.0.1:8766") as client:
+            assert client.get("/api/health").status_code == 200
+
+    monkeypatch.setattr(http_server, "serve_http", run)
+    result = CliRunner().invoke(cli, ["serve", "--port", "8766"])
+    assert result.exit_code == 0, repr(result.exception)
+
+
+def test_private_multiworker_still_uses_uvicorn_supervisor(vg_home, monkeypatch):
     import uvicorn
     from click.testing import CliRunner
 
     from vecgrep.cli.main import cli
 
-    def run(_app, **kwargs):
-        with TestClient(Listener(create_app(), kwargs["port"]),
-                        base_url="http://127.0.0.1:8766") as client:
-            assert client.get("/api/health").status_code == 200
-
-    monkeypatch.setattr(uvicorn, "run", run)
+    monkeypatch.setenv("WEB_CONCURRENCY", "2")
+    monkeypatch.setenv("VECGREP_OAUTH_ENABLED", "0")
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
     result = CliRunner().invoke(cli, ["serve", "--port", "8766"])
     assert result.exit_code == 0, repr(result.exception)
+    assert calls == [("vecgrep.backend.main:app", {
+        "host": "127.0.0.1", "port": 8766, "timeout_keep_alive": 900,
+    })]
 
 
 def test_private_trust_survives_the_proxy_rewrite_of_the_client():

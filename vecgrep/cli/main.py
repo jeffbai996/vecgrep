@@ -1068,7 +1068,7 @@ def rerank_serve(host: str, port: int, model: str | None) -> None:
 @click.option("--open", "open_browser", is_flag=True, help="Open the web UI in a browser.")
 def serve(host: str | None, port: int | None, reload: bool, open_browser: bool) -> None:
     """Start the FastAPI backend (and serve the web UI if built)."""
-    import uvicorn
+    from ..backend.http_server import serve_http
 
     s = get_settings()
     actual_host = host or s.api_host
@@ -1088,24 +1088,8 @@ def serve(host: str | None, port: int | None, reload: bool, open_browser: bool) 
 
         browser_host = "127.0.0.1" if actual_host in {"0.0.0.0", "::"} else actual_host
         threading.Timer(0.8, lambda: webbrowser.open(f"http://{browser_host}:{actual_port}")).start()
-    # `timeout_keep_alive` defaults to 5s in uvicorn — long-running index
-    # calls (which can take minutes on large repos) silently get the
-    # connection axed before the registry-write response is delivered.
-    # The server side completes the work but the CLI sees httpx.ReadTimeout
-    # and the registry never records the new corpus. Bump to 15 min.
-    if s.oauth_enabled:
-        from ..backend.http_server import serve_http
-
-        serve_http(host=actual_host, port=actual_port,
-                   public_port=s.oauth_public_port, reload=reload)
-        return
-    uvicorn.run(
-        "vecgrep.backend.main:app",
-        host=actual_host,
-        port=actual_port,
-        reload=reload,
-        timeout_keep_alive=900,
-    )
+    serve_http(host=actual_host, port=actual_port, reload=reload,
+               public_port=s.oauth_public_port if s.oauth_enabled else None)
 
 
 @cli.command()
