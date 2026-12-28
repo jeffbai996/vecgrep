@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any, cast
 
 import httpx
@@ -88,13 +89,21 @@ def test_server_mode_enables_connection_keepalive(no_compatibility_probe: None) 
     ("https://localhost.example.org:6333", False),
     ("https://vectors.example.org:6333", False),
 ])
-def test_only_loopback_point_queries_request_uncompressed_responses(
+def test_only_loopback_queries_and_rerank_reads_request_uncompressed_responses(
     no_compatibility_probe, monkeypatch, url, local
 ) -> None:
     encodings = []
 
     def respond(transport, request):
         encodings.append(request.headers.get("accept-encoding"))
+        if request.url.path.endswith("/points"):
+            body = json.loads(request.content)
+            assert not body.get("with_vector")
+            payload = {"search_text": "context\n完整原文", "source_text": "full"}
+            if body["with_payload"] is not True:
+                payload = {k: payload[k] for k in body["with_payload"]}
+            return httpx.Response(200, json={"result": [{"id": body["ids"][0], "payload": payload}],
+                                             "status": "ok", "time": 0.001})
         result = {"count": 0} if request.url.path.endswith("/count") else {"points": []}
         return httpx.Response(200, json={"result": result, "status": "ok", "time": 0.001})
 
@@ -103,11 +112,41 @@ def test_only_loopback_point_queries_request_uncompressed_responses(
     try:
         assert store.search("notes", [0.5], 1) == []
         store.client.count(collection_name="notes", exact=True)
+        ids = ["8fc9ca36-eccb-4ec9-92e3-8979f72a84fa"]
+        projected = store.get_many_by_id("notes", ids, fields=("search_text",))
+        assert projected == {ids[0]: {"search_text": "context\n完整原文"}}
+        full = store.get_many_by_id("notes", ids)
+        assert full[ids[0]]["source_text"] == "full"
+        assert store.get_many_by_id("notes", ids, fields=["source_text", "search_text"]) == full
     finally:
         store.client.close()
-    query, count = encodings
+    query, count, rerank, full_read, mixed = encodings
     assert "gzip" in count
-    assert query == ("identity" if local else count)
+    assert query == rerank == ("identity" if local else count)
+    assert full_read == mixed == count
+
+
+def test_failed_context_read_keeps_full_read_defaults(no_compatibility_probe, monkeypatch):
+    encodings = []
+
+    def respond(transport, request):
+        encodings.append(request.headers["accept-encoding"])
+        if len(encodings) == 1:
+            raise httpx.ReadTimeout("unavailable")
+        return httpx.Response(200, json={"result": [{"id": 1, "payload": {"text": "original"}}],
+                                         "status": "ok", "time": 0.001})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    store = QdrantStore(path=None, url="http://127.0.0.1:6333")
+    try:
+        assert store.get_many_by_id("notes", ["1"], fields=("search_text",)) == {}
+        # Direct SDK reads share this client and do not reset a leaked marker.
+        points = store.client.retrieve(collection_name="notes", ids=[1], with_payload=True)
+        assert points[0].payload == {"text": "original"}
+        assert encodings[0] == "identity"
+        assert "gzip" in encodings[1]
+    finally:
+        store.client.close()
 
 
 def test_server_mode_client_is_shared_across_api_groups(no_compatibility_probe: None) -> None:

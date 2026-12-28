@@ -40,6 +40,7 @@ from __future__ import annotations
 import threading
 from collections import Counter
 from collections.abc import Iterator, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -96,14 +97,20 @@ class StoredHit:
     doc_timestamp: float | None = None
 
 
+# Retrieval shares /points with bulk readers. Mark only the synchronous
+# reranker projection, without changing client defaults across worker threads.
+_context_read = ContextVar("vecgrep_context_read", default=False)
+
+
 def _local_query_encoding(request: httpx.Request) -> None:
     # Chunked gzip can stall the last read of a pooled loopback response
     # long after Qdrant finished the query. Trade local bytes for latency
-    # on point queries only. Leave remote hosts and bulk transfers alone.
+    # on point queries and their small search_text projections only.
     if (
         request.method == "POST"
         and request.url.host in ("127.0.0.1", "::1", "localhost")
-        and request.url.path.endswith("/points/query")
+        and (request.url.path.endswith("/points/query")
+             or (_context_read.get() and request.url.path.endswith("/points")))
     ):
         request.headers["Accept-Encoding"] = "identity"
 
@@ -718,17 +725,21 @@ class QdrantStore:
         """
         if not point_ids:
             return {}
+        projection = list(fields) if fields else True
+        token = _context_read.set(projection == ["search_text"])
         try:
             points = self.client.retrieve(
                 collection_name=collection,
                 ids=point_ids,
-                with_payload=list(fields) if fields else True,
+                with_payload=projection,
                 with_vectors=False,
             )
         except Exception as exc:  # noqa: BLE001 -- The storage adapter retains its existing missing-item and optional-index error contract.
             if self._is_missing_collection_error(exc):
                 self._invalidate_collection(collection)
             return {}
+        finally:
+            _context_read.reset(token)
         return {str(p.id): (p.payload or {}) for p in points}
 
     def set_payload(self, collection: str, point_id: str, patch: dict) -> None:
