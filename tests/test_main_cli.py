@@ -667,3 +667,27 @@ def test_status_totals_in_human_output(vg_home: Path) -> None:
     # Totals row: 30 docs, 350 chunks.
     assert "30" in result.output
     assert "350" in result.output
+
+
+def test_serve_cli_access_log_defaults_off_and_honors_flag_and_env(monkeypatch):
+    calls: list[dict] = []
+
+    def fake_serve_http(**kwargs):
+        calls.append(kwargs)
+
+    monkeypatch.setattr("vecgrep.backend.http_server.serve_http", fake_serve_http)
+    monkeypatch.delenv("VECGREP_ACCESS_LOG", raising=False)
+
+    runner = CliRunner()
+    res = runner.invoke(cli, ["serve", "--host", "127.0.0.1", "--port", "18765"])
+    assert res.exit_code == 0, res.output
+    assert calls[-1]["access_log"] is False
+
+    res_on = runner.invoke(cli, ["serve", "--host", "127.0.0.1", "--port", "18765", "--access-log"])
+    assert res_on.exit_code == 0, res_on.output
+    assert calls[-1]["access_log"] is True
+
+    monkeypatch.setenv("VECGREP_ACCESS_LOG", "1")
+    res_env = runner.invoke(cli, ["serve", "--host", "127.0.0.1", "--port", "18765"])
+    assert res_env.exit_code == 0, res_env.output
+    assert calls[-1]["access_log"] is True

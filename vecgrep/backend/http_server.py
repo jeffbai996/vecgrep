@@ -36,7 +36,14 @@ class _Server(uvicorn.Server):
             timer.cancel()
 
 
-def serve_http(*, host: str, port: int, public_port: int | None, reload: bool) -> None:
+def serve_http(
+    *,
+    host: str,
+    port: int,
+    public_port: int | None,
+    reload: bool,
+    access_log: bool = False,
+) -> None:
     if port == public_port:
         raise ValueError("OAuth public and private listeners must use different ports")
     # CLI --port must agree with the socket classification in the app, also
@@ -53,11 +60,13 @@ def serve_http(*, host: str, port: int, public_port: int | None, reload: bool) -
         _require_mcp()
     # Keep the long-running index client's existing 15 minute keep-alive.
     config = uvicorn.Config("vecgrep.backend.main:app", host=host, port=port,
-                            reload=reload, timeout_keep_alive=900)
+                            reload=reload, timeout_keep_alive=900,
+                            access_log=access_log)
     if public_port is None and config.workers > 1 and not config.should_reload:
         # Private deployments can delegate multiple workers to Uvicorn via
         # WEB_CONCURRENCY. Keep its process supervisor and signal routing.
-        uvicorn.run("vecgrep.backend.main:app", host=host, port=port, timeout_keep_alive=900)
+        uvicorn.run("vecgrep.backend.main:app", host=host, port=port,
+                    timeout_keep_alive=900, access_log=access_log)
         return
     server = _Server(config)
     # Bind both before serving either. A failed bind must not leave a partially
@@ -66,7 +75,7 @@ def serve_http(*, host: str, port: int, public_port: int | None, reload: bool) -
         sockets = [stack.enter_context(config.bind_socket())]
         if public_port is not None:
             public_config = uvicorn.Config("vecgrep.backend.main:app", host="127.0.0.1",
-                                           port=public_port)
+                                           port=public_port, access_log=access_log)
             sockets.append(stack.enter_context(public_config.bind_socket()))
         if config.should_reload:
             from uvicorn.supervisors import ChangeReload

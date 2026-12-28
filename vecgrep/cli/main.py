@@ -1066,7 +1066,14 @@ def rerank_serve(host: str, port: int, model: str | None) -> None:
 @click.option("--port", default=None, type=int, help="Override port.")
 @click.option("--reload", is_flag=True, help="Auto-reload on code changes (dev).")
 @click.option("--open", "open_browser", is_flag=True, help="Open the web UI in a browser.")
-def serve(host: str | None, port: int | None, reload: bool, open_browser: bool) -> None:
+@click.option(
+    "--access-log/--no-access-log",
+    default=False,
+    envvar="VECGREP_ACCESS_LOG",
+    show_default=True,
+    help="Emit per-request Uvicorn HTTP access logs.",
+)
+def serve(host: str | None, port: int | None, reload: bool, open_browser: bool, access_log: bool) -> None:
     """Start the FastAPI backend (and serve the web UI if built)."""
     from ..backend.http_server import serve_http
 
@@ -1089,7 +1096,8 @@ def serve(host: str | None, port: int | None, reload: bool, open_browser: bool) 
         browser_host = "127.0.0.1" if actual_host in {"0.0.0.0", "::"} else actual_host
         threading.Timer(0.8, lambda: webbrowser.open(f"http://{browser_host}:{actual_port}")).start()
     serve_http(host=actual_host, port=actual_port, reload=reload,
-               public_port=s.oauth_public_port if s.oauth_enabled else None)
+               public_port=s.oauth_public_port if s.oauth_enabled else None,
+               access_log=access_log)
 
 
 @cli.command()

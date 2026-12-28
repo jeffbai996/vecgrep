@@ -353,7 +353,7 @@ def test_private_multiworker_still_uses_uvicorn_supervisor(vg_home, monkeypatch)
     result = CliRunner().invoke(cli, ["serve", "--port", "8766"])
     assert result.exit_code == 0, repr(result.exception)
     assert calls == [("vecgrep.backend.main:app", {
-        "host": "127.0.0.1", "port": 8766, "timeout_keep_alive": 900,
+        "host": "127.0.0.1", "port": 8766, "timeout_keep_alive": 900, "access_log": False,
     })]
 
 
