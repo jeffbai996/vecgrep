@@ -128,6 +128,43 @@ def _env_int(name: str, default: int | None) -> int | None:
         return default
 
 
+_DEFAULT_SLOW_SEARCH_MS = 2000.0
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def _env_flag(name: str) -> bool:
+    """Return True when an environment variable is set to a truthy toggle."""
+    raw = os.environ.get(name)
+    return raw is not None and raw.strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def _env_float(name: str, default: float) -> float:
+    """A non-negative finite float knob from the environment, or `default`."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value < 0:
+        return default
+    return value
+
+
+def _cross_corpus_search_logger(
+    *, elapsed_ms: float, has_failures: bool
+) -> Callable[..., None]:
+    """Log routine fast cross-corpus searches at DEBUG; promote slow, failed, or opted-in searches to INFO."""
+    if (
+        has_failures
+        or _env_flag("VECGREP_SEARCH_TIMING_LOG")
+        or elapsed_ms >= _env_float("VECGREP_SLOW_SEARCH_MS", _DEFAULT_SLOW_SEARCH_MS)
+    ):
+        return logger.info
+    return logger.debug
+
+
 
 logger = logging.getLogger(__name__)
 
@@ -2478,10 +2515,13 @@ class VecgrepService:
             corpora = self._searchable_corpora()
         if not corpora:
             if corpus_name is None:
-                logger.info(
+                elapsed_ms = (time.monotonic() - started) * 1000.0
+                _cross_corpus_search_logger(
+                    elapsed_ms=elapsed_ms, has_failures=False
+                )(
                     "cross-corpus search requested=[] successful=[] failed=[] "
                     "result_counts={} elapsed_ms=%d",
-                    round((time.monotonic() - started) * 1000),
+                    round(elapsed_ms),
                 )
             return SearchOutcome([], [])
 
@@ -2740,8 +2780,11 @@ class VecgrepService:
             # Report elapsed time and the slowest individual operations. The
             # sums in the response can exceed wall time when reads overlap.
             elapsed = time.monotonic() - started
+            elapsed_ms = elapsed * 1000.0
             stages = timer.as_ms(total_s=elapsed, corpora=len(corpora))
-            logger.info(
+            _cross_corpus_search_logger(
+                elapsed_ms=elapsed_ms, has_failures=bool(failures)
+            )(
                 "cross-corpus search requested=%s successful=%s failed=%s "
                 "result_counts=%s elapsed_ms=%d retrieve_ms=%.1f rerank_wait_ms=%.1f rerank_ms=%.1f "
                 "corpus_queue_max_ms=%.1f admit_max_ms=%.1f prefetch_ms=%.1f embed_max_ms=%.1f "
@@ -2750,7 +2793,7 @@ class VecgrepService:
                 successful,
                 [c.name for c, _ in failures],
                 counts,
-                round(elapsed * 1000),
+                round(elapsed_ms),
                 stages["retrieve"], stages.get("rerank_wait", 0.0), stages.get("rerank", 0.0),
                 stages["corpus_queue_max"], stages["admit_max"],
                 stages.get("prefetch", 0.0), stages["embed_max"],

@@ -85,17 +85,93 @@ def test_a_hybrid_search_reports_every_retrieval_stage(svc, make_doc) -> None:
     assert t["total"] >= t["retrieve"]
 
 
-def test_search_log_distinguishes_retrieval_and_reranker_work_without_text(svc, make_doc, caplog) -> None:
+def test_search_log_distinguishes_retrieval_and_reranker_work_without_text(
+    svc, make_doc, monkeypatch, caplog
+) -> None:
+    monkeypatch.delenv("VECGREP_SEARCH_TIMING_LOG", raising=False)
+    monkeypatch.delenv("VECGREP_SLOW_SEARCH_MS", raising=False)
     _index(svc, make_doc, "a.md", "notes")
     _index(svc, make_doc, "b.md", "docs")
-    with caplog.at_level(logging.INFO, logger="vecgrep.backend.service"):
+    with caplog.at_level(logging.DEBUG, logger="vecgrep.backend.service"):
         svc.search_with_diagnostics("alpha beta", mode="bm25")
-    line, = [r.getMessage() for r in caplog.records if "cross-corpus search" in r.getMessage()]
+    records = [r for r in caplog.records if "cross-corpus search" in r.getMessage()]
+    assert len(records) == 1
+    assert records[0].levelno == logging.DEBUG
+    line = records[0].getMessage()
     assert "retrieve_ms=" in line and "rerank_wait_ms=" in line and "rerank_ms=" in line
     assert "prefetch_ms=" in line
     for stage in ("corpus_queue", "admit", "embed", "vector", "bm25_queue", "bm25"):
         assert f"{stage}_max_ms=" in line
     assert "alpha beta" not in line
+
+
+def test_cross_corpus_search_log_promotes_slow_failed_and_opted_in_queries(
+    svc, make_doc, monkeypatch, caplog
+) -> None:
+    from vecgrep.backend import service as service_module
+
+    monkeypatch.delenv("VECGREP_SEARCH_TIMING_LOG", raising=False)
+    monkeypatch.delenv("VECGREP_SLOW_SEARCH_MS", raising=False)
+
+    # Empty-corpora fast search stays quiet at INFO and logs at DEBUG.
+    with caplog.at_level(logging.DEBUG, logger="vecgrep.backend.service"):
+        svc.search_with_diagnostics("alpha beta", mode="bm25")
+    empty_recs = [r for r in caplog.records if "cross-corpus search" in r.getMessage()]
+    assert [r.levelno for r in empty_recs] == [logging.DEBUG]
+
+    _index(svc, make_doc, "a.md", "notes")
+    _index(svc, make_doc, "b.md", "docs")
+
+    def _run_and_levels(*, capture_level: int = logging.DEBUG) -> list[int]:
+        caplog.clear()
+        with caplog.at_level(capture_level, logger="vecgrep.backend.service"):
+            svc.search_with_diagnostics("alpha beta", mode="bm25")
+        return [
+            r.levelno for r in caplog.records if "cross-corpus search" in r.getMessage()
+        ]
+
+    # Routine fast query with zero failures is suppressed at INFO, present at DEBUG.
+    assert _run_and_levels(capture_level=logging.INFO) == []
+    assert _run_and_levels(capture_level=logging.DEBUG) == [logging.DEBUG]
+
+    # Explicit truthy toggle forces INFO; falsy values keep DEBUG.
+    for truthy in ("1", "true", "TRUE", "yes", "on", " on "):
+        monkeypatch.setenv("VECGREP_SEARCH_TIMING_LOG", truthy)
+        assert _run_and_levels(capture_level=logging.INFO) == [logging.INFO]
+    for falsy in ("0", "false", "no", "off", ""):
+        monkeypatch.setenv("VECGREP_SEARCH_TIMING_LOG", falsy)
+        assert _run_and_levels(capture_level=logging.DEBUG) == [logging.DEBUG]
+    monkeypatch.delenv("VECGREP_SEARCH_TIMING_LOG", raising=False)
+
+    # Slow search threshold: check boundary math and safe fallback on invalid values.
+    assert service_module._cross_corpus_search_logger(elapsed_ms=1999.9, has_failures=False) == service_module.logger.debug
+    assert service_module._cross_corpus_search_logger(elapsed_ms=2000.0, has_failures=False) == service_module.logger.info
+
+    monkeypatch.setenv("VECGREP_SLOW_SEARCH_MS", "50.5")
+    assert service_module._cross_corpus_search_logger(elapsed_ms=50.4, has_failures=False) == service_module.logger.debug
+    assert service_module._cross_corpus_search_logger(elapsed_ms=50.5, has_failures=False) == service_module.logger.info
+
+    # Invalid/negative/non-finite threshold safely falls back to 2000ms.
+    for bad in ("not-a-number", "", "-10", "nan", "inf"):
+        monkeypatch.setenv("VECGREP_SLOW_SEARCH_MS", bad)
+        assert service_module._cross_corpus_search_logger(elapsed_ms=1500.0, has_failures=False) == service_module.logger.debug
+        assert service_module._cross_corpus_search_logger(elapsed_ms=2000.0, has_failures=False) == service_module.logger.info
+
+    # End-to-end slow threshold trigger (0ms threshold promotes every cross-corpus search).
+    monkeypatch.setenv("VECGREP_SLOW_SEARCH_MS", "0")
+    assert _run_and_levels(capture_level=logging.INFO) == [logging.INFO]
+    monkeypatch.delenv("VECGREP_SLOW_SEARCH_MS", raising=False)
+
+    # Partial failure always logs at INFO even when fast and opt-in is unset.
+    original = svc._search_one
+
+    def fail_docs(corpus, *args, **kwargs):
+        if corpus.name == "docs":
+            raise RuntimeError("transient read error")
+        return original(corpus, *args, **kwargs)
+
+    monkeypatch.setattr(svc, "_search_one", fail_docs)
+    assert _run_and_levels(capture_level=logging.INFO) == [logging.INFO]
 
 
 def test_stage_times_sum_across_corpora_in_an_unscoped_search(svc, make_doc) -> None:
