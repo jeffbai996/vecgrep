@@ -96,3 +96,47 @@ def test_thread_pool_size_setting_defaults_to_eight() -> None:
     from vecgrep.backend.config import Settings
 
     assert Settings().thread_pool_size == 8
+
+
+def test_spa_and_no_frontend_return_404_for_unknown_api_and_missing_static(
+    tmp_path, monkeypatch
+) -> None:
+    from vecgrep.backend import main as main_mod
+
+    # Built frontend dir without assets/ or icon files.
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<html>ok</html>")
+    monkeypatch.setattr(main_mod, "FRONTEND_DIR", dist)
+    with TestClient(create_app(), base_url="http://127.0.0.1:8765") as client:
+        assert client.get("/api").status_code == 404
+        assert client.get("/api/does-not-exist").status_code == 404
+        assert client.get("/favicon.ico").status_code == 404
+        assert client.get("/some-ui-route").status_code == 200
+
+    # No frontend dir.
+    monkeypatch.setattr(main_mod, "FRONTEND_DIR", tmp_path / "missing-dist")
+    with TestClient(create_app(), base_url="http://127.0.0.1:8765") as client:
+        assert client.get("/api").status_code == 404
+        assert client.get("/api/does-not-exist").status_code == 404
+        assert client.get("/some-ui-route").status_code == 200
+
+
+@pytest.mark.anyio
+async def test_lifespan_shutdown_flushes_mcp_and_stops_rerank_workers(
+    vg_home, monkeypatch
+) -> None:
+    from vecgrep.backend import rerank
+    from vecgrep.backend.api import routes
+    from vecgrep.mcp import server as mcp_server
+
+    calls: list[str] = []
+    monkeypatch.setattr(routes, "flush_embed_cache_if_started", lambda: calls.append("routes_flush"))
+    monkeypatch.setattr(mcp_server, "shutdown_service_if_started", lambda: calls.append("mcp_shutdown"))
+    monkeypatch.setattr(rerank, "shutdown_workers", lambda: calls.append("rerank_shutdown"))
+
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        pass
+
+    assert calls == ["routes_flush", "mcp_shutdown", "rerank_shutdown"]

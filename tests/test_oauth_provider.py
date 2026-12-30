@@ -528,3 +528,66 @@ async def test_refresh_token_exchange_normalizes_resource_url(configured: str, s
     rotated = await provider.exchange_refresh_token(c, rt, ["read"])
     assert rotated.access_token
     assert rotated.scope == "read"
+
+
+@pytest.mark.anyio
+async def test_google_connector_cannot_bypass_ro_with_case_query_or_traversal():
+    from vecgrep.backend.auth.scopes import is_ro_resource
+
+    for ro_url in (
+        "https://host.example/vg-secret/vecgrep-mcp/RO",
+        "https://host.example/vg-secret/vecgrep-mcp/ro%2f",
+        "https://host.example/vg-secret/vecgrep-mcp?MODE=ro",
+        "https://host.example/vg-secret/vecgrep-mcp?Mode=ReadOnly",
+    ):
+        assert is_ro_resource(ro_url) is True, ro_url
+
+    provider = VecgrepOAuthProvider(resource="https://host.example/vg-secret/vecgrep-mcp")
+    google = OAuthClientInformationFull(
+        client_id="google-ai",
+        client_name="Google",
+        redirect_uris=[USER_REDIRECT],
+        grant_types=["authorization_code", "refresh_token"],
+        response_types=["code"],
+        scope="read propose",
+    )
+    await provider.register_client(google)
+
+    # Traversal and %2f are refused outright.
+    for bad_resource in (
+        "https://host.example/vg-secret/vecgrep-mcp/ro/../vecgrep-mcp",
+        "https://host.example/vg-secret/vecgrep-mcp/ro%2f",
+        "https://host.example/vg-secret/vecgrep-mcp/ro%2F",
+    ):
+        with pytest.raises(AuthorizeError) as exc:
+            await provider.authorize(google, AuthorizationParams(
+                state="s", scopes=["read"], code_challenge="chal",
+                redirect_uri=USER_REDIRECT,
+                redirect_uri_provided_explicitly=True,
+                resource=bad_resource,
+            ))
+        assert exc.value.error == "invalid_request"
+
+    # Case-varied /RO and ?MODE=ro cannot mint RW codes or propose scopes.
+    for ro_resource in (
+        "https://host.example/vg-secret/vecgrep-mcp/RO",
+        "https://host.example/vg-secret/vecgrep-mcp?MODE=ro",
+    ):
+        with pytest.raises(AuthorizeError) as exc:
+            await provider.authorize(google, AuthorizationParams(
+                state="s", scopes=["read", "propose"], code_challenge="chal",
+                redirect_uri=USER_REDIRECT,
+                redirect_uri_provided_explicitly=True,
+                resource=ro_resource,
+            ))
+        assert exc.value.error == "invalid_scope"
+
+        await provider.authorize(google, AuthorizationParams(
+            state="s", scopes=["read"], code_challenge="chal",
+            redirect_uri=USER_REDIRECT,
+            redirect_uri_provided_explicitly=True,
+            resource=ro_resource,
+        ))
+        code_obj = list(provider.store._codes.values())[-1]
+        assert code_obj.scopes == ["read"]
+        assert code_obj.resource == "https://host.example/vg-secret/vecgrep-mcp/ro"

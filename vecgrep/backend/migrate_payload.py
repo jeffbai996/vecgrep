@@ -135,16 +135,15 @@ def migrate_collection(store, collection: str, *, dry_run: bool = False) -> dict
         stats["sources"] += 1
         stats["points"] += len(chunks)
 
-        strip = [c["id"] for c in chunks if c["index"] != 0 and c["id"] in holding]
+        # Select the lowest-index holding chunk as carrier BEFORE computing `strip`
+        # so a pruned or empty chunk 0 deterministically preserves the fallback copy.
+        holding_chunks = [c for c in chunks if c["id"] in holding]
+        carrier = min(holding_chunks, key=lambda c: (c["index"], str(c["id"])))["id"] if holding_chunks else None
+        strip = [c["id"] for c in holding_chunks if c["id"] != carrier]
         backfill = [c for c in chunks if c["backfill"]]
         if not strip and not backfill:
             continue
 
-        # Prefer the real carrier; fall back to any surviving copy so a
-        # collection whose chunk 0 was pruned still migrates.
-        carrier = next((c["id"] for c in chunks if c["index"] == 0 and c["id"] in holding), None)
-        if carrier is None:
-            carrier = next((c["id"] for c in chunks if c["id"] in holding), None)
         source_text = _fetch_text(store, collection, carrier) if carrier else ""
         if not source_text:
             # Nothing left to derive from. Leave the source exactly as found

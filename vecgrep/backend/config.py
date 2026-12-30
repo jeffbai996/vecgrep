@@ -258,6 +258,39 @@ def _load_json(path: Path) -> dict:
         return {}
 
 
+_NULLABLE_ENV_ATTRS = frozenset({
+    "ollama_fallback_url",
+    "ollama_overflow_url",
+    "ollama_num_batch",
+    "openai_api_key",
+    "api_token",
+    "admin_token",
+    "qdrant_url",
+    "oauth_issuer_url",
+    "oauth_tailnet_approval_url",
+    "oauth_approval_token",
+    "backup_destination",
+})
+_LIST_ENV_ATTRS = frozenset({
+    "rest_allowed_hosts",
+    "mcp_allowed_hosts",
+    "mcp_allowed_origins",
+})
+_INT_EDIT_FIELDS = frozenset({
+    "api_port", "default_top_k", "backup_weekday", "backup_retention",
+    "ollama_num_batch", "oauth_public_port", "search_fanout_workers",
+})
+_BOOL_EDIT_FIELDS = frozenset({
+    "oauth_enabled", "oauth_loopback_bypass",
+    "oauth_tailscale_identity_bypass", "backup_enabled", "rerank_prior",
+})
+_NULLABLE_EDIT_FIELDS = frozenset({
+    "ollama_fallback_url", "ollama_overflow_url", "ollama_num_batch",
+    "oauth_issuer_url", "oauth_tailnet_approval_url", "qdrant_url",
+    "backup_destination",
+})
+
+
 def load_settings() -> Settings:
     s = Settings()
     file_cfg = _load_json(s.config_file)
@@ -268,14 +301,13 @@ def load_settings() -> Settings:
     for env_key, attr in ENV_MAP.items():
         if env_key in os.environ:
             val = os.environ[env_key]
-            # `VECGREP_FOO=` means unset, the way it does everywhere else. It
-            # used to arrive as "", which is not None and not a URL, so
-            # _validate_url refused it and the process exited before it could
-            # serve: VECGREP_OLLAMA_FALLBACK_URL was left empty in
-            # ~/.config/vecgrep/env on 2026-09-11 and vecgrep-serve crash-looped
-            # 203 times, taking its uptime monitor with it all night.
+            # `VECGREP_FOO=` means unset for nullable attributes, empty list for
+            # list attributes, and falls back to file/default for required scalars.
             if isinstance(val, str) and not val.strip():
-                setattr(s, attr, None)
+                if attr in _NULLABLE_ENV_ATTRS:
+                    setattr(s, attr, None)
+                elif attr in _LIST_ENV_ATTRS:
+                    setattr(s, attr, [])
                 continue
             if attr in {"api_port", "default_top_k", "backup_weekday", "backup_retention",
                         "thread_pool_size", "ollama_num_batch", "oauth_public_port",
@@ -417,16 +449,36 @@ def validate_settings(settings: Settings) -> None:
                 or private.path != "/oauth/unlock" or private.query or private.fragment):
             raise ConfigError("oauth_tailnet_approval_url must be an HTTPS /oauth/unlock URL "
                               "on the issuer host with a different port")
-    if not 1 <= int(settings.api_port) <= 65535:
+    if not isinstance(settings.api_host, str) or not settings.api_host.strip():
+        raise ConfigError("api_host must be a non-empty string")
+    for int_name in ("api_port", "oauth_public_port", "default_top_k", "backup_weekday",
+                     "backup_retention", "search_fanout_workers"):
+        int_val = getattr(settings, int_name)
+        if isinstance(int_val, bool) or not isinstance(int_val, int):
+            raise ConfigError(f"{int_name} must be an integer")
+    if settings.ollama_num_batch is not None and (
+        isinstance(settings.ollama_num_batch, bool)
+        or not isinstance(settings.ollama_num_batch, int)
+    ):
+        raise ConfigError("ollama_num_batch must be an integer")
+    if not 1 <= settings.api_port <= 65535:
         raise ConfigError("api_port must be between 1 and 65535")
-    if not 1 <= int(settings.oauth_public_port) <= 65535:
+    if not 1 <= settings.oauth_public_port <= 65535:
         raise ConfigError("oauth_public_port must be between 1 and 65535")
     if settings.oauth_enabled and settings.oauth_public_port == settings.api_port:
         raise ConfigError("OAuth public and private listeners must use different ports")
-    if int(settings.default_top_k) <= 0:
+    if settings.default_top_k <= 0:
         raise ConfigError("default_top_k must be positive")
-    if settings.ollama_num_batch is not None and int(settings.ollama_num_batch) <= 0:
+    if settings.ollama_num_batch is not None and settings.ollama_num_batch <= 0:
         raise ConfigError("ollama_num_batch must be positive")
+    if settings.search_fanout_workers < 1:
+        raise ConfigError("search_fanout_workers must be a positive integer")
+    if not isinstance(settings.rerank_prior, bool):
+        raise ConfigError("rerank_prior must be a boolean")
+    for list_name in ("cross_corpus_exclude", "unscoped_exclude"):
+        patterns = getattr(settings, list_name)
+        if not isinstance(patterns, list) or not all(isinstance(item, str) for item in patterns):
+            raise ConfigError(f"{list_name} must be a list of strings")
     if isinstance(settings.embed_cache_max_rows, bool) or not isinstance(
             settings.embed_cache_max_rows, int):
         raise ConfigError("embed_cache_max_rows must be an integer (<= 0 disables the cap)")
@@ -511,44 +563,36 @@ def update_config(
         raise ConfigError(f"Setting is controlled by environment: {min(overridden)}")
 
     current = load_settings()
-    if ("qdrant_url" in updates and updates["qdrant_url"] != current.qdrant_url
-            and confirm_qdrant != updates["qdrant_url"]):
+    normalized: dict = {}
+    for name, value in updates.items():
+        if name in _NULLABLE_EDIT_FIELDS and (value is None or value == ""):
+            value = None
+        elif name in _INT_EDIT_FIELDS:
+            if isinstance(value, bool):
+                raise ConfigError(f"{name} must be an integer")
+            try:
+                value = int(value)
+            except (TypeError, ValueError) as exc:
+                raise ConfigError(f"{name} must be an integer") from exc
+        elif name in _BOOL_EDIT_FIELDS:
+            if not isinstance(value, bool):
+                raise ConfigError(f"{name} must be a boolean")
+        normalized[name] = value
+
+    if ("qdrant_url" in normalized and normalized["qdrant_url"] != current.qdrant_url
+            and confirm_qdrant != normalized["qdrant_url"]):
         raise ConfigError("Qdrant URL change requires typed confirmation of the new URL")
 
     candidate = Settings(**{
         name: getattr(current, name)
         for name in Settings.__dataclass_fields__
     })
-    for name, value in updates.items():
-        if name in {
-            "api_port", "default_top_k", "backup_weekday", "backup_retention",
-            "ollama_num_batch", "oauth_public_port",
-        } and not isinstance(value, bool):
-            try:
-                value = int(value)
-            except (TypeError, ValueError) as exc:
-                raise ConfigError(f"{name} must be an integer") from exc
-        if name in {
-            "oauth_enabled", "oauth_loopback_bypass",
-            "oauth_tailscale_identity_bypass", "backup_enabled",
-        } and not isinstance(value, bool):
-            raise ConfigError(f"{name} must be a boolean")
-        if name in {
-            "ollama_fallback_url", "ollama_overflow_url", "ollama_num_batch", "oauth_issuer_url",
-            "oauth_tailnet_approval_url", "qdrant_url", "backup_destination",
-        } and value == "":
-            value = None
+    for name, value in normalized.items():
         setattr(candidate, name, value)
     validate_settings(candidate)
 
     raw = _load_json(current.config_file)
-    raw.update(updates)
-    for nullable in (
-        "ollama_fallback_url", "ollama_overflow_url", "ollama_num_batch", "oauth_issuer_url",
-        "oauth_tailnet_approval_url", "qdrant_url", "backup_destination",
-    ):
-        if raw.get(nullable) == "":
-            raw[nullable] = None
+    raw.update(normalized)
     _atomic_write_json(current.config_file, raw)
     return raw
 

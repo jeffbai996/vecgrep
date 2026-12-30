@@ -28,6 +28,8 @@ Security invariants enforced here:
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import hashlib
 import hmac
 import json
@@ -36,6 +38,8 @@ import secrets
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
+from typing import Any
 from urllib.parse import urlsplit
 
 from mcp.server.auth.provider import AccessToken, AuthorizationCode, RefreshToken
@@ -167,11 +171,54 @@ class TokenStore:
         self._max_unapproved_clients = max_unapproved_clients
         self._unapproved_client_ttl_s = unapproved_client_ttl_s
         # Serialises state reads, reloads, mutations, and atomic saves across
-        # async handlers and FastAPI worker threads.
+        # async handlers, FastAPI worker threads, and worker processes.
         self._save_lock = threading.RLock()
+        self._flock_depth = 0
+        self._flock_fh: Any = None
         self._load()
 
     # ----- persistence -----
+    @contextlib.contextmanager
+    def _state_lock(self) -> Iterator[None]:
+        """Re-entrant thread lock plus cross-process exclusive flock on <path>.lock."""
+        with self._save_lock:
+            if not self._path:
+                yield
+                return
+            if self._flock_depth == 0:
+                directory = os.path.dirname(self._path) or "."
+                os.makedirs(directory, mode=0o700, exist_ok=True)
+                fd = os.open(self._path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+                fh = os.fdopen(fd, "r+")
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                except BaseException:
+                    fh.close()
+                    raise
+                self._flock_fh = fh
+            self._flock_depth += 1
+            try:
+                yield
+            finally:
+                self._flock_depth -= 1
+                if self._flock_depth == 0:
+                    fh = self._flock_fh
+                    self._flock_fh = None
+                    if fh is not None:
+                        try:
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                        finally:
+                            fh.close()
+
+    def _clear_state_unlocked(self) -> None:
+        self._access.clear()
+        self._refresh.clear()
+        self._clients.clear()
+        self._families.clear()
+        self._retired_legacy.clear()
+        self._loaded_stat = None
+        self._loaded_mtime = 0.0
+
     def _disk_stat(self) -> tuple[int, int, int] | None:
         if not self._path:
             return None
@@ -182,18 +229,30 @@ class TokenStore:
         return (st.st_mtime_ns, st.st_ino, st.st_size)
 
     def _sync_from_disk_unlocked(self) -> None:
-        """Reload persisted state when another process replaced the state file."""
+        """Reload persisted state when another process replaced or removed the state file."""
         if not self._path:
             return
         sig = self._disk_stat()
         if sig is None:
+            if (
+                self._loaded_stat is not None
+                or self._access
+                or self._refresh
+                or self._clients
+                or self._families
+                or self._retired_legacy
+            ):
+                self._clear_state_unlocked()
             return
         if sig != self._loaded_stat:
             self._load()
 
     def _load(self) -> None:
-        with self._save_lock:
-            if not self._path or not os.path.exists(self._path):
+        with self._state_lock():
+            if not self._path:
+                return
+            if not os.path.exists(self._path):
+                self._clear_state_unlocked()
                 return
             try:
                 with open(self._path, encoding="utf-8") as fh:
@@ -205,9 +264,10 @@ class TokenStore:
                 families = {str(k): dict(v) for k, v in raw.get("families", {}).items()}
                 retired = {str(k): dict(v) for k, v in raw.get("retired_legacy", {}).items()}
                 key = raw.get("refresh_signing_key")
-            except Exception:  # noqa: BLE001 -- A corrupt state snapshot falls back to owner reapproval rather than crashing startup.
-                # a corrupt state file must not take the auth server down; it
-                # simply means every client re-approves once
+            except Exception:  # noqa: BLE001 -- A corrupt state snapshot fails closed to empty state rather than serving stale tokens.
+                # a corrupt state file must not take the auth server down or keep
+                # stale revoked tokens alive; every client re-approves once
+                self._clear_state_unlocked()
                 return
             self._loaded_stat = (st.st_mtime_ns, st.st_ino, st.st_size)
             self._loaded_mtime = st.st_mtime
@@ -254,7 +314,7 @@ class TokenStore:
         return changed
 
     def is_google_client(self, client_id: str | None) -> bool:
-        with self._save_lock:
+        with self._state_lock():
             self._sync_from_disk_unlocked()
             return bool(client_id and _is_google_connector(self._clients.get(client_id)))
 
@@ -295,7 +355,7 @@ class TokenStore:
     def _save(self) -> None:
         if not self._path:
             return
-        with self._save_lock:
+        with self._state_lock():
             self._save_unlocked()
 
     def _save_unlocked(self) -> None:
@@ -397,7 +457,7 @@ class TokenStore:
             client_id=grant.client_id,
             scopes=list(grant.scopes),
             expires_at=int(expires),
-            resource=self._default_resource or grant.resource,
+            resource=grant.resource or self._default_resource,
             family=grant.family,
         )
 
@@ -407,7 +467,7 @@ class TokenStore:
         evicting the oldest pending client let one caller push out a connector
         still waiting for approval."""
         assert info.client_id is not None
-        with self._save_lock:
+        with self._state_lock():
             self._sync_from_disk_unlocked()
             unapproved = self._prune_unapproved_clients()
             if info.client_id not in self._clients and unapproved >= self._max_unapproved_clients:
@@ -442,12 +502,12 @@ class TokenStore:
         return unapproved
 
     def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
-        with self._save_lock:
+        with self._state_lock():
             self._sync_from_disk_unlocked()
             return self._clients.get(client_id)
 
     def clients(self) -> dict[str, OAuthClientInformationFull]:
-        with self._save_lock:
+        with self._state_lock():
             self._sync_from_disk_unlocked()
             return dict(self._clients)
 
@@ -534,14 +594,14 @@ class TokenStore:
                            ttl_s: int = _ACCESS_TTL_S,
                            resource: str | None = None,
                            family: str | None = None) -> AccessToken:
-        with self._save_lock:
+        with self._state_lock():
             self._sync_from_disk_unlocked()
             at = self._new_access(client_id, scopes, ttl_s, resource, family)
             self._save()
             return at
 
     def load_access_token(self, token: str) -> AccessToken | None:
-        with self._save_lock:
+        with self._state_lock():
             self._sync_from_disk_unlocked()
             at = self._access.get(token)
             if at is not None and at.expires_at is not None and at.expires_at <= _now():
@@ -559,7 +619,7 @@ class TokenStore:
             return at
 
     def token_has_scope(self, token: str, scope: str) -> bool:
-        with self._save_lock:
+        with self._state_lock():
             at = self.load_access_token(token)
             return bool(at and scope in at.scopes)
 
@@ -583,7 +643,7 @@ class TokenStore:
                             resource: str | None = None,
                             family: str | None = None) -> RefreshToken:
         """Without a family this starts a new one, as an approval does."""
-        with self._save_lock:
+        with self._state_lock():
             self._sync_from_disk_unlocked()
             if family is None or family not in self._families:
                 family = self._new_family(client_id)
@@ -594,7 +654,7 @@ class TokenStore:
     def issue_token_pair(self, client_id: str, scopes: list[str],
                          resource: str | None = None) -> tuple[AccessToken, RefreshToken]:
         """An approval: a new family holding one access and one refresh token."""
-        with self._save_lock:
+        with self._state_lock():
             self._sync_from_disk_unlocked()
             family = self._new_family(client_id)
             access_ttl = self._access_ttl_for_client(client_id)
@@ -606,7 +666,7 @@ class TokenStore:
     def load_refresh_token(self, client_id: str, token: str) -> RefreshToken | None:
         """A retired token of this client revokes its family and loads as
         nothing."""
-        with self._save_lock:
+        with self._state_lock():
             self._sync_from_disk_unlocked()
             rt = self._refresh.get(token)
             if rt is None:
@@ -625,7 +685,7 @@ class TokenStore:
         family, in one step and one save. A token this client already rotated
         revokes the family. A request for scopes beyond the token's consumes
         nothing."""
-        with self._save_lock:
+        with self._state_lock():
             self._sync_from_disk_unlocked()
             old = self._refresh.get(token)
             if old is None:
@@ -693,7 +753,7 @@ class TokenStore:
         """Revoke an access OR refresh token by its value. Idempotent. A
         refresh token carries the approval, so revoking one revokes its whole
         family; revoking an access token revokes only that token."""
-        with self._save_lock:
+        with self._state_lock():
             self._sync_from_disk_unlocked()
             at = self._access.pop(token, None)
             if at is not None:
@@ -711,7 +771,7 @@ class TokenStore:
         """Live token tallies, total and per-client. Expired tokens still in
         the dicts count — they can't LOAD, and showing them beats hiding a
         pileup from the ops view."""
-        with self._save_lock:
+        with self._state_lock():
             self._sync_from_disk_unlocked()
             by_client: dict[str, dict[str, int]] = {}
             for at in self._access.values():
@@ -731,7 +791,7 @@ class TokenStore:
     def revoke_client(self, client_id: str) -> int:
         """Kill every access + refresh token a client holds (the inventory
         panel's revoke button). Returns how many tokens died."""
-        with self._save_lock:
+        with self._state_lock():
             self._sync_from_disk_unlocked()
             doomed_a = [t for t, at in self._access.items() if at.client_id == client_id]
             doomed_r = [t for t, rt in self._refresh.items() if rt.client_id == client_id]

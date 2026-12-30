@@ -89,17 +89,29 @@ def test_qdrant_change_requires_typed_confirmation(vg_home: Path) -> None:
     assert config.load_settings().qdrant_url == target
 
 
-def _admin_request(peer: str, host: str, extra_headers: list[tuple[bytes, bytes]] | None = None) -> Request:
+def _admin_request(
+    peer: str,
+    host: str,
+    extra_headers: list[tuple[bytes, bytes]] | None = None,
+    *,
+    private_ingress: bool | None = True,
+) -> Request:
+    from vecgrep.backend.auth.ingress import PRIVATE_INGRESS
+
     headers = [(b"host", host.encode())]
     if extra_headers:
         headers.extend(extra_headers)
-    return Request({
+    scope: dict = {
         "type": "http",
+        "scheme": "http",
         "method": "GET",
         "path": "/api/admin/config",
         "headers": headers,
         "client": (peer, 1234),
-    })
+    }
+    if private_ingress is not None:
+        scope[PRIVATE_INGRESS] = private_ingress
+    return Request(scope)
 
 
 def _patch_admin_settings(monkeypatch, *, token: str | None = None):
@@ -193,3 +205,72 @@ def test_symlink_escape_is_rejected(tmp_path):
     escaped.symlink_to(Path.home(), target_is_directory=True)
     with pytest.raises(AssertionError, match="outside the test directory"):
         Settings(home=escaped / ".vecgrep")
+
+
+def test_admin_auth_requires_private_ingress_true(monkeypatch) -> None:
+    admin = _patch_admin_settings(monkeypatch)
+    for flag in (None, False):
+        with pytest.raises(HTTPException) as exc:
+            admin.require_admin(
+                _admin_request("127.0.0.1", "127.0.0.1:8765", private_ingress=flag),
+                None,
+            )
+        assert exc.value.status_code == 401
+
+
+def test_update_config_normalizes_types_rejects_bool_ints_and_handles_nullable_batch(
+    vg_home: Path,
+) -> None:
+    updated = config.update_config({
+        "default_top_k": "12",
+        "search_fanout_workers": "4",
+        "ollama_num_batch": "",
+        "rerank_prior": True,
+        "cross_corpus_exclude": ["eval-*"],
+        "unscoped_exclude": ["raw-*"],
+    })
+    assert updated["default_top_k"] == 12
+    assert updated["search_fanout_workers"] == 4
+    assert updated["ollama_num_batch"] is None
+    assert updated["rerank_prior"] is True
+    persisted = json.loads((vg_home / "config.json").read_text())
+    assert persisted["default_top_k"] == 12
+    assert persisted["search_fanout_workers"] == 4
+
+    assert config.update_config({"ollama_num_batch": None})["ollama_num_batch"] is None
+
+    for bad_patch in (
+        {"api_port": True},
+        {"ollama_num_batch": False},
+        {"search_fanout_workers": True},
+        {"search_fanout_workers": 0},
+        {"rerank_prior": "yes"},
+        {"api_host": 123},
+        {"cross_corpus_exclude": "eval-*"},
+        {"unscoped_exclude": [123]},
+    ):
+        with pytest.raises(config.ConfigError):
+            config.update_config(bad_patch)
+
+
+def test_load_settings_handles_empty_env_vars_without_crashing(
+    vg_home: Path, monkeypatch
+) -> None:
+    vg_home.mkdir(parents=True, exist_ok=True)
+    (vg_home / "config.json").write_text(json.dumps({
+        "api_port": 9123,
+        "embed_model": "custom-model",
+        "ollama_fallback_url": "http://fallback:11434",
+        "rest_allowed_hosts": ["proxy.example:8443"],
+    }))
+    monkeypatch.setenv("VECGREP_API_PORT", "")
+    monkeypatch.setenv("VECGREP_EMBED_MODEL", "   ")
+    monkeypatch.setenv("VECGREP_API_HOST", "")
+    monkeypatch.setenv("VECGREP_OLLAMA_FALLBACK_URL", "")
+    monkeypatch.setenv("VECGREP_REST_ALLOWED_HOSTS", "")
+    settings = config.load_settings()
+    assert settings.api_port == 9123
+    assert settings.embed_model == "custom-model"
+    assert settings.api_host == "127.0.0.1"
+    assert settings.ollama_fallback_url is None
+    assert settings.rest_allowed_hosts == []

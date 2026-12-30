@@ -181,12 +181,29 @@ _SVC: tuple[int, VecgrepService] | None = None
 
 
 def _close_svc(svc: VecgrepService) -> None:
-    """Best-effort close of a service's store client — matters for embedded
+    """Best-effort flush and close of a service's handles — matters for embedded
     qdrant (holds a dir lock + noisy destructor at interpreter shutdown)."""
-    try:
-        svc.store.client.close()
-    except Exception:  # noqa: BLE001, S110 -- Tool and optional metadata failures are converted to their established protocol results.
-        pass
+    close_fn = getattr(svc, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+            return
+        except Exception:  # noqa: BLE001, S110 -- Tool and optional metadata failures are converted to their established protocol results.
+            pass
+    if hasattr(svc, "flush_embed_cache"):
+        try:
+            svc.flush_embed_cache()
+        except Exception:  # noqa: BLE001, S110 -- Best-effort flush on teardown.
+            pass
+    for closer in (
+        lambda: svc.store.client.close(),
+        lambda: svc.bm25.close_all(),
+        lambda: svc.explorer_store.close(),
+    ):
+        try:
+            closer()
+        except Exception:  # noqa: BLE001, S110 -- Tool and optional metadata failures are converted to their established protocol results.
+            pass
 
 
 def _svc() -> VecgrepService:
@@ -222,6 +239,11 @@ def _reset_service_cache() -> None:
         if _routes._SERVICE is None or _SVC[1] is not _routes._SERVICE:
             _close_svc(_SVC[1])
     _SVC = None
+
+
+def shutdown_service_if_started() -> None:
+    """Flush and close the cached MCP service without constructing one."""
+    _reset_service_cache()
 
 
 def _require_remote_scope(required: str) -> str | None:
@@ -3507,12 +3529,16 @@ def _prepare_read_only_mcp_scope(scope: dict) -> tuple[bool, dict]:
     """Detect `/mcp/ro` (mounted as `/ro`) or `?mode=ro` and rewrite `/ro` to `/`."""
     if scope.get("type") != "http":
         return False, scope
+    import posixpath
+    from urllib.parse import unquote
+
     path = scope.get("path") or ""
+    norm_path = posixpath.normpath(unquote(path)).lower() if path else ""
     raw_qs = scope.get("query_string", b"")
     qs_text = raw_qs.decode("latin-1") if isinstance(raw_qs, (bytes, bytearray)) else str(raw_qs)
-    is_ro_path = path in ("/ro", "/ro/", "/mcp/ro", "/mcp/ro/")
+    is_ro_path = norm_path in ("/ro", "/mcp/ro")
     is_ro_query = any(
-        k == "mode" and v.lower() in ("ro", "readonly", "read_only", "read-only")
+        k.lower() == "mode" and v.lower() in ("ro", "readonly", "read_only", "read-only")
         for k, v in parse_qsl(qs_text, keep_blank_values=True)
     )
     if not (is_ro_path or is_ro_query):
@@ -3609,18 +3635,9 @@ def _log_mcp_400_send(scope: dict, send: Any) -> Any:
 
 
 def _is_cross_origin_mcp(scope: dict) -> bool:
-    headers = {bytes(k).lower(): bytes(v).decode("latin-1") for k, v in (scope.get("headers") or [])}
-    origin = headers.get(b"origin")
-    if origin is None:
-        return False
-    host = headers.get(b"host", "")
-    from urllib.parse import urlsplit as _urlsplit
-    try:
-        oh = (_urlsplit(origin).hostname or "").lower()
-        hh = (_urlsplit("http://" + host).hostname or "").lower()
-        return not oh or oh != hh
-    except ValueError:
-        return True
+    from ..backend.auth.rest import is_cross_origin_request
+
+    return is_cross_origin_request(scope)
 
 
 class _McpDirectAudience:

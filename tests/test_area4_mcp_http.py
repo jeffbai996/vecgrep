@@ -533,6 +533,89 @@ def test_mcp_http_tools_preserve_actionable_tool_errors_without_unexpected_trace
     assert not any("unexpected exception" in rec.message.lower() for rec in caplog.records)
 
 
+def test_call_log_sanitizes_and_caps_tool_name(caplog: pytest.LogCaptureFixture) -> None:
+    import asyncio
+    import logging
+
+    from vecgrep.mcp import call_log
+
+    class _Manager:
+        async def call_tool(self, name, arguments):
+            return "ok"
+
+    class _Server:
+        _tool_manager = _Manager()
+
+    srv = _Server()
+    call_log.install(srv)
+    evil_name = "search\n\r\tINJECTED=" + ("x" * 200)
+    with caplog.at_level(logging.INFO, logger=call_log.LOGGER_NAME):
+        asyncio.run(srv._tool_manager.call_tool(evil_name, {}))
+
+    assert len(caplog.records) == 1
+    msg = caplog.records[0].message
+    assert "\n" not in msg and "\r" not in msg and "\t" not in msg
+    logged_tool = msg.split("tool=", 1)[1].split(" outcome=", 1)[0]
+    assert len(logged_tool) == 128
+
+
+def test_reload_runtime_flushes_and_closes_routes_and_mcp_services(monkeypatch) -> None:
+    from vecgrep.backend.api import admin
+
+    events: list[str] = []
+
+    class _Client:
+        def __init__(self, label: str):
+            self.label = label
+
+        def close(self) -> None:
+            events.append(f"{self.label}:qdrant")
+
+    class _Store:
+        def __init__(self, label: str):
+            self.client = _Client(label)
+
+    class _Bm25:
+        def __init__(self, label: str):
+            self.label = label
+
+        def close_all(self) -> None:
+            events.append(f"{self.label}:bm25")
+
+    class _Explorer:
+        def __init__(self, label: str):
+            self.label = label
+
+        def close(self) -> None:
+            events.append(f"{self.label}:explorer")
+
+    class _Service:
+        def __init__(self, label: str):
+            self.label = label
+            self.store = _Store(label)
+            self.bm25 = _Bm25(label)
+            self.explorer_store = _Explorer(label)
+
+        def flush_embed_cache(self) -> None:
+            events.append(f"{self.label}:flush")
+
+    shared = _Service("shared")
+    monkeypatch.setattr(routes, "_SERVICE", shared)
+    monkeypatch.setattr(mcp_server, "_SVC", (123, shared))
+    monkeypatch.setattr(admin, "reset_settings", lambda: events.append("reset_settings"))
+
+    admin._reload_runtime()
+    assert routes._SERVICE is None
+    assert mcp_server._SVC is None
+    assert events == [
+        "shared:flush",
+        "shared:qdrant",
+        "shared:bm25",
+        "shared:explorer",
+        "reset_settings",
+    ]
+
+
 
 
 

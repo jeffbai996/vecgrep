@@ -7,12 +7,14 @@ and embedding caches are deliberately rebuilt or discarded.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import gzip
 import hashlib
 import hmac
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -36,13 +38,31 @@ from .config import (
     _load_json,
 )
 from .service import VecgrepService, _collection_for
-from .store.corpora import CorpusRegistry
+from .store.corpora import _CORPUS_FIELDS, Corpus, CorpusError, CorpusRegistry
 
 logger = logging.getLogger(__name__)
+
+_BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_ALLOWED_MEMBER_MODES = (0, stat.S_IFREG, stat.S_IFDIR)
 
 
 class BackupError(RuntimeError):
     pass
+
+
+def _validate_backup_id(backup_id: object) -> str:
+    if (
+        not isinstance(backup_id, str)
+        or ".." in backup_id
+        or not _BACKUP_ID_RE.fullmatch(backup_id)
+    ):
+        raise BackupError(f"Invalid backup ID: {backup_id!r}")
+    return backup_id
+
+
+def _ignore_symlinks(directory: str, names: list[str]) -> set[str]:
+    base = Path(directory)
+    return {name for name in names if (base / name).is_symlink()}
 
 
 def _sha256(path: Path) -> str:
@@ -54,14 +74,36 @@ def _sha256(path: Path) -> str:
 
 
 def _safe_member(info: zipfile.ZipInfo) -> bool:
-    path = PurePosixPath(info.filename)
+    name = info.filename
+    if not name or "\\" in name or "\x00" in name:
+        return False
+    path = PurePosixPath(name)
     mode = info.external_attr >> 16
     return (
-        bool(info.filename)
-        and not path.is_absolute()
+        not path.is_absolute()
         and ".." not in path.parts
-        and not stat.S_ISLNK(mode)
+        and stat.S_IFMT(mode) in _ALLOWED_MEMBER_MODES
     )
+
+
+def _validate_archive_members(bundle: zipfile.ZipFile) -> list[str]:
+    names = bundle.namelist()
+    if len(names) != len(set(names)):
+        raise BackupError("archive contains duplicate member names")
+    if any(not _safe_member(info) for info in bundle.infolist()):
+        raise BackupError("archive contains an unsafe path or link")
+    return names
+
+
+def _validate_snapshot_rel(rel_str: object, checksums: dict) -> PurePosixPath:
+    if not isinstance(rel_str, str) or not rel_str or "\\" in rel_str or "\x00" in rel_str:
+        raise BackupError(f"invalid snapshot path: {rel_str!r}")
+    rel = PurePosixPath(rel_str)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise BackupError(f"unsafe snapshot path: {rel_str!r}")
+    if rel_str not in checksums:
+        raise BackupError(f"snapshot path is missing from manifest checksums: {rel_str}")
+    return rel
 
 
 class QdrantSnapshots:
@@ -215,24 +257,28 @@ class BackupManager:
 
     @contextlib.contextmanager
     def mutation_lock(self) -> Iterator[None]:
-        """A simple cross-process lock used by create and restore."""
+        """A cross-process exclusive flock used by create and restore."""
         self.settings.home.mkdir(parents=True, exist_ok=True)
         path = self.settings.home / "backup.lock"
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
         deadline = time.monotonic() + 30
-        fd = None
-        while fd is None:
+        with os.fdopen(fd, "r+") as handle:
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise BackupError("another backup or restore operation is running")
+                    time.sleep(0.05)
             try:
-                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            except FileExistsError:
-                if time.monotonic() >= deadline:
-                    raise BackupError("another backup or restore operation is running")
-                time.sleep(0.1)
-        try:
-            os.write(fd, f"{os.getpid()}\n".encode())
-            yield
-        finally:
-            os.close(fd)
-            path.unlink(missing_ok=True)
+                handle.seek(0)
+                handle.truncate()
+                handle.write(f"{os.getpid()}\n")
+                handle.flush()
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
     def create(
         self,
@@ -254,9 +300,17 @@ class BackupManager:
         if origin not in {"manual", "scheduled", "pre-restore"}:
             raise BackupError(f"Unknown backup origin: {origin}")
         now = datetime.now().astimezone()
-        backup_id = backup_id or f"{now:%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:8]}"
+        backup_id = _validate_backup_id(
+            backup_id if backup_id is not None else f"{now:%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:8]}"
+        )
         self.backup_dir.mkdir(parents=True, exist_ok=True)
-        destination = (destination or self.backup_dir / f"vecgrep-{backup_id}.vgbak").expanduser()
+        if destination is None:
+            destination = self.backup_dir / f"vecgrep-{backup_id}.vgbak"
+            resolved_dir = self.backup_dir.resolve()
+            if not destination.resolve().is_relative_to(resolved_dir):
+                raise BackupError(f"backup destination escapes backup directory: {backup_id!r}")
+        else:
+            destination = destination.expanduser()
         destination.parent.mkdir(parents=True, exist_ok=True)
 
         with tempfile.TemporaryDirectory(dir=self.settings.home, prefix=".backup-") as tmp:
@@ -267,10 +321,12 @@ class BackupManager:
             raw_config = _load_json(self.settings.config_file)
             safe_config = {key: value for key, value in raw_config.items() if key in EDITABLE_FIELDS}
             _atomic_write_json(staging / "config.json", safe_config)
-            if (self.settings.home / "aliases.json").is_file():
-                shutil.copy2(self.settings.home / "aliases.json", staging / "aliases.json")
-            if (self.settings.home / "write").is_dir():
-                shutil.copytree(self.settings.home / "write", staging / "write")
+            aliases_file = self.settings.home / "aliases.json"
+            if aliases_file.is_file() and not aliases_file.is_symlink():
+                shutil.copy2(aliases_file, staging / "aliases.json")
+            write_dir = self.settings.home / "write"
+            if write_dir.is_dir() and not write_dir.is_symlink():
+                shutil.copytree(write_dir, staging / "write", ignore=_ignore_symlinks)
 
             corpus_entries = []
             service = None
@@ -323,19 +379,31 @@ class BackupManager:
     def read_manifest(self, archive: Path) -> dict:
         try:
             with zipfile.ZipFile(archive) as bundle:
-                if any(not _safe_member(info) for info in bundle.infolist()):
-                    raise BackupError("archive contains an unsafe path or link")
-                return json.loads(bundle.read("manifest.json"))
+                _validate_archive_members(bundle)
+                manifest = json.loads(bundle.read("manifest.json"))
         except (OSError, zipfile.BadZipFile, KeyError, json.JSONDecodeError) as exc:
             raise BackupError(f"Invalid backup archive: {exc}") from exc
+        if not isinstance(manifest, dict):
+            raise BackupError("Invalid backup archive: manifest must be an object")
+        _validate_backup_id(manifest.get("backup_id"))
+        return manifest
 
     def verify(self, archive: Path) -> dict:
         archive = archive.expanduser().resolve()
         manifest = self.read_manifest(archive)
         if manifest.get("schema_version") != self.SCHEMA_VERSION:
             raise BackupError(f"Unsupported backup schema: {manifest.get('schema_version')}")
+        checksums = manifest.get("checksums")
+        if not isinstance(checksums, dict):
+            raise BackupError("Invalid backup archive: checksums must be an object")
         with zipfile.ZipFile(archive) as bundle:
-            for name, expected in manifest.get("checksums", {}).items():
+            names = _validate_archive_members(bundle)
+            expected_members = set(names) - {"manifest.json"}
+            if set(checksums) != expected_members:
+                raise BackupError("archive members do not match manifest checksums")
+            for name, expected in checksums.items():
+                if not isinstance(expected, str):
+                    raise BackupError(f"invalid checksum entry: {name}")
                 try:
                     actual = hashlib.sha256(bundle.read(name)).hexdigest()
                 except KeyError as exc:
@@ -404,34 +472,88 @@ class BackupManager:
         manifest: dict,
         corpora: list[str] | None = None,
     ) -> dict:
+        all_corpora = manifest.get("corpora", [])
+        if not isinstance(all_corpora, list):
+            raise BackupError("Invalid backup archive: corpora must be a list")
+        checksums = manifest.get("checksums")
+        if not isinstance(checksums, dict):
+            raise BackupError("Invalid backup archive: checksums must be an object")
+
+        validated_snapshots: dict[str, PurePosixPath] = {}
+        for corpus in all_corpora:
+            if not isinstance(corpus, dict):
+                raise BackupError("Invalid backup archive: corpus entry must be an object")
+            try:
+                CorpusRegistry.validate_user_name(corpus.get("name"))
+            except CorpusError as exc:
+                raise BackupError(str(exc)) from exc
+            rel = _validate_snapshot_rel(corpus.get("snapshot"), checksums)
+            validated_snapshots[corpus["name"]] = rel
+
+        selected_names: set[str] | None = None
+        if corpora is not None:
+            selected_names = set()
+            for name in corpora:
+                try:
+                    CorpusRegistry.validate_user_name(name)
+                except CorpusError as exc:
+                    raise BackupError(str(exc)) from exc
+                selected_names.add(name)
+
         with tempfile.TemporaryDirectory(dir=self.settings.home, prefix=".restore-") as tmp:
             staging = Path(tmp)
+            staging_root = staging.resolve()
             with zipfile.ZipFile(archive) as bundle:
-                if any(not _safe_member(info) for info in bundle.infolist()):
-                    raise BackupError("archive contains an unsafe path or link")
+                _validate_archive_members(bundle)
                 bundle.extractall(staging)
 
-            # Restore config and corpora.json FIRST before snapshotter.restore
-            current_config = _load_json(self.settings.config_file)
-            restored_config = _load_json(staging / "config.json")
-            for secret in SECRET_FIELDS:
-                if secret in current_config:
-                    restored_config[secret] = current_config[secret]
-            _atomic_write_json(self.settings.config_file, restored_config)
-            CorpusRegistry(self.settings.corpora_file).restore_inline(
-                _load_json(staging / "corpora.json")
-            )
-            aliases = staging / "aliases.json"
-            if aliases.exists():
-                os.replace(aliases, self.settings.home / "aliases.json")
-            write_source = staging / "write"
-            if write_source.is_dir():
-                write_target = self.settings.home / "write"
-                if write_target.exists():
-                    shutil.rmtree(write_target)
-                os.replace(write_source, write_target)
+            for name, rel in validated_snapshots.items():
+                candidate = staging
+                for part in rel.parts:
+                    candidate = candidate / part
+                    if candidate.is_symlink():
+                        raise BackupError(f"snapshot path contains a symlink: {rel}")
+                try:
+                    candidate.resolve().relative_to(staging_root)
+                except ValueError as exc:
+                    raise BackupError(f"snapshot path escapes staging for {name}: {rel}") from exc
+                if not candidate.is_file():
+                    raise BackupError(f"snapshot file missing in archive for {name}: {rel}")
 
-            if corpora is None:
+            backup_corpora = _load_json(staging / "corpora.json")
+            registry = CorpusRegistry(self.settings.corpora_file)
+            write_source = staging / "write"
+
+            if selected_names is None:
+                for name in backup_corpora:
+                    try:
+                        CorpusRegistry.validate_user_name(name)
+                    except CorpusError as exc:
+                        raise BackupError(str(exc)) from exc
+                # Restore config and corpora.json FIRST before snapshotter.restore,
+                # preserving non-editable keys (including secrets) from current config.
+                current_config = _load_json(self.settings.config_file)
+                restored_config = _load_json(staging / "config.json")
+                merged_config = {
+                    key: value for key, value in current_config.items() if key not in EDITABLE_FIELDS
+                }
+                for key, value in restored_config.items():
+                    if key in EDITABLE_FIELDS:
+                        merged_config[key] = value
+                for secret in SECRET_FIELDS:
+                    if secret in current_config:
+                        merged_config[secret] = current_config[secret]
+                _atomic_write_json(self.settings.config_file, merged_config)
+                registry.restore_inline(backup_corpora)
+                aliases = staging / "aliases.json"
+                if aliases.exists():
+                    os.replace(aliases, self.settings.home / "aliases.json")
+                if write_source.is_dir():
+                    write_target = self.settings.home / "write"
+                    if write_target.exists():
+                        shutil.rmtree(write_target)
+                    os.replace(write_source, write_target)
+
                 for fname in ("explorer.db", "explorer.db-wal", "explorer.db-shm"):
                     (self.home / fname).unlink(missing_ok=True)
                 mutations_dir = self.home / "mutations"
@@ -439,6 +561,28 @@ class BackupManager:
                     for f in mutations_dir.iterdir():
                         if f.suffix in {".json", ".phase"} or f.name.endswith(".phase"):
                             f.unlink(missing_ok=True)
+            else:
+                # Partial restore: merge only selected corpus registry entries and
+                # matching write subdirectories; leave config, aliases, and other
+                # corpora untouched.
+                for name in sorted(selected_names):
+                    if name in backup_corpora:
+                        payload = backup_corpora[name]
+                        if not isinstance(payload, dict):
+                            raise BackupError(f"invalid corpus metadata in backup for {name}")
+                        registry.upsert(
+                            Corpus(**{k: v for k, v in payload.items() if k in _CORPUS_FIELDS})
+                        )
+                    src_sub = write_source / name
+                    if src_sub.is_dir() and not src_sub.is_symlink():
+                        write_root = self.settings.home / "write"
+                        write_root.mkdir(parents=True, exist_ok=True)
+                        dst_sub = write_root / name
+                        if dst_sub.is_symlink():
+                            dst_sub.unlink()
+                        elif dst_sub.exists():
+                            shutil.rmtree(dst_sub)
+                        os.replace(src_sub, dst_sub)
 
             service = self.service_factory()
             if hasattr(service, "_explorer_cache"):
@@ -446,16 +590,16 @@ class BackupManager:
                     service._explorer_cache.clear()
 
             snapshotter = QdrantSnapshots(self.settings, service)
-            all_corpora = manifest.get("corpora", [])
             target_corpora = (
                 all_corpora
-                if corpora is None
-                else [c for c in all_corpora if c["name"] in corpora]
+                if selected_names is None
+                else [c for c in all_corpora if c["name"] in selected_names]
             )
             for corpus in target_corpora:
+                rel = validated_snapshots[corpus["name"]]
                 snapshotter.restore(
                     corpus["name"],
-                    staging / corpus["snapshot"],
+                    staging / rel,
                     corpus["snapshot_format"],
                     int(corpus["dim"]),
                 )

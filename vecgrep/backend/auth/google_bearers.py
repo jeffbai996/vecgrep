@@ -136,9 +136,9 @@ class GoogleBearerRegistry:
         try:
             with self._locked():
                 entry = self._read().get(key)
-        except Exception as exc:  # noqa: BLE001 -- Registry failures retain the logged auth-boundary error contract.
+        except Exception as exc:  # noqa: BLE001 -- Registry failures fail closed and retain the logged auth-boundary error contract.
             log.error("Google bearer registry was not read: %s", exc)
-            return False
+            return True
         return isinstance(entry, dict) and entry.get("revoked_at") is not None
 
     def revoke(self, expiries: dict[str, float | None], *, now: float | None = None) -> None:

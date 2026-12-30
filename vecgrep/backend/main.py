@@ -208,6 +208,18 @@ def create_app() -> FastAPI:
                 flush_embed_cache_if_started()
             except Exception as exc:  # noqa: BLE001 -- Optional transport, warm-up and background cleanup failures are reported without stopping the app.
                 logger.warning("embed cache flush on shutdown failed: %s", exc)
+            try:
+                from ..mcp.server import shutdown_service_if_started
+
+                shutdown_service_if_started()
+            except Exception as exc:  # noqa: BLE001 -- Optional transport, warm-up and background cleanup failures are reported without stopping the app.
+                logger.warning("MCP service shutdown failed: %s", exc)
+            try:
+                from .rerank import shutdown_workers
+
+                shutdown_workers()
+            except Exception as exc:  # noqa: BLE001 -- Optional transport, warm-up and background cleanup failures are reported without stopping the app.
+                logger.warning("reranker worker shutdown failed: %s", exc)
 
     app = FastAPI(title="vecgrep", version=__version__, lifespan=lifespan)
     # Covers both the root SDK authorize route and the duplicate mounted route
@@ -744,12 +756,18 @@ h1, p.sub {{ overflow-wrap: anywhere; }} input[type="password"] {{ font-size: 16
                 headers=headers,
             )
 
+    def _is_api_path(full_path: str) -> bool:
+        normalized = full_path.lstrip("/")
+        return normalized == "api" or normalized.startswith("api/")
+
     if FRONTEND_DIR.is_dir():
-        app.mount(
-            "/assets",
-            StaticFiles(directory=FRONTEND_DIR / "assets"),
-            name="assets",
-        )
+        assets_dir = FRONTEND_DIR / "assets"
+        if assets_dir.is_dir():
+            app.mount(
+                "/assets",
+                StaticFiles(directory=assets_dir),
+                name="assets",
+            )
 
         @app.get("/")
         def root() -> FileResponse:
@@ -768,8 +786,11 @@ h1, p.sub {{ overflow-wrap: anywhere; }} input[type="password"] {{ font-size: 16
         # being served index.html (2026-09-09).
         def _icon_route(name: str, media: str) -> None:
             @app.get(f"/{name}", include_in_schema=False, name=f"icon_{name}")
-            def _serve() -> FileResponse:
-                return FileResponse(FRONTEND_DIR / name, media_type=media)
+            def _serve():
+                icon_path = FRONTEND_DIR / name
+                if not icon_path.is_file():
+                    return PlainTextResponse("Not found", status_code=404)
+                return FileResponse(icon_path, media_type=media)
 
         for _name, _media in (("favicon.svg", "image/svg+xml"),
                               ("favicon.ico", "image/x-icon"),
@@ -779,9 +800,8 @@ h1, p.sub {{ overflow-wrap: anywhere; }} input[type="password"] {{ font-size: 16
         @app.get("/{full_path:path}")
         def spa(full_path: str, request: Request):
             # SPA fallback — any unknown path serves index.html so React
-            # router can take over. /api routes are matched earlier and
-            # never hit this handler.
-            if _public_ingress(request):
+            # router can take over. Unknown /api paths return 404 instead of HTML.
+            if _public_ingress(request) or _is_api_path(full_path):
                 return PlainTextResponse("Not found", status_code=404)
             return FileResponse(FRONTEND_DIR / "index.html")
     else:
@@ -795,11 +815,9 @@ h1, p.sub {{ overflow-wrap: anywhere; }} input[type="password"] {{ font-size: 16
 
         @app.get("/{full_path:path}")
         def no_frontend_fallback(full_path: str, request: Request):
-            # Mirror the SPA catch-all's shape: any unknown path answers 200
-            # with the same message, so client behavior is uniform whether or
-            # not the frontend is built. /api and the OAuth root routes are
-            # matched earlier and never reach this.
-            if _public_ingress(request):
+            # Mirror the SPA catch-all's shape while returning 404 for unknown
+            # /api paths and public ingress.
+            if _public_ingress(request) or _is_api_path(full_path):
                 return PlainTextResponse("Not found", status_code=404)
             return no_frontend()
 

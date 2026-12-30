@@ -20,6 +20,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from ..privacy import _strip_quotes
 from .proposal import ProposalError
 
 RETIRED = "retired"
@@ -89,7 +90,7 @@ def retired_at_of(meta: dict) -> datetime | None:
 
 def is_purgeable(meta: dict, now: datetime | None = None) -> bool:
     """True once a retired doc has been retired longer than the retention."""
-    if (meta or {}).get("status") != RETIRED:
+    if _strip_quotes(str((meta or {}).get("status") or "")).lower() != RETIRED:
         return False
     at = retired_at_of(meta)
     return at is not None and at + retention() <= _now(now)
@@ -112,6 +113,8 @@ def sweep_retired(svc, write_dir: Path, now: datetime | None = None) -> list[str
     removed: list[str] = []
     with svc.locks.write(corpus):
         for path in sorted(write_dir.glob("*.md")):
+            if path.is_symlink():
+                continue
             try:
                 meta = parse_frontmatter(path.read_text(encoding="utf-8"))
             except (OSError, AdapterError):

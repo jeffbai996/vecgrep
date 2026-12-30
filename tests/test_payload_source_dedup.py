@@ -370,3 +370,42 @@ def test_migration_leaves_readers_working(svc, make_doc) -> None:
     events = [e for g in svc.browse("dedup", source_path="*doc.md", tail=5)
               for e in g["events"]]
     assert len(events) == 5
+
+
+def test_migration_preserves_fallback_carrier_when_chunk_zero_lacks_source_text(
+    svc, make_doc
+) -> None:
+    """When chunk 0 no longer holds source_text, migration picks a later chunk
+    as carrier and must NOT strip source_text from that chosen carrier."""
+    from vecgrep.backend.migrate_payload import migrate_collection
+
+    _index(svc, make_doc)
+    collection = _collection_for("dedup")
+    fresh = _points(svc)
+    ordered = sorted(fresh.items(), key=lambda item: item[1]["chunk_index"])
+    assert len(ordered) >= 3
+
+    chunk0_id = ordered[0][0]
+    chunk1_id = ordered[1][0]
+    chunk2_id = ordered[2][0]
+
+    # Chunk 0 has NO source_text; chunks 1 and 2 hold it; derived fields absent.
+    svc.store.clear_payload_keys(collection, chunk0_id, ["source_text"])
+    for pid in (chunk1_id, chunk2_id):
+        svc.store.set_payload(collection, pid, {"source_text": TRANSCRIPT})
+    for pid, _ in ordered:
+        svc.store.clear_payload_keys(
+            collection,
+            pid,
+            ["context_before", "context_after", "line_start", "line_end", "source_length"],
+        )
+
+    stats = migrate_collection(svc.store, collection)
+    assert stats["orphan_sources"] == 0
+    assert stats["stripped"] == 1
+    assert stats["backfilled"] == len(ordered)
+
+    after = _points(svc)
+    assert after[chunk1_id]["source_text"] == TRANSCRIPT
+    assert not after[chunk2_id].get("source_text")
+    assert after[chunk0_id]["source_length"] == len(TRANSCRIPT)

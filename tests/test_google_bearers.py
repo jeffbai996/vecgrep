@@ -380,3 +380,28 @@ def test_no_client_is_google_when_no_connector_is_pinned(tmp_path, monkeypatch):
     store.save_client(_client())
     at, _ = store.issue_token_pair("vg-google", ["read"], resource=RESOURCE)
     assert _one_hour_or_less(at)
+
+
+def test_is_revoked_fails_closed_on_unreadable_registry(tmp_path):
+    reg = _registry(tmp_path)
+    reg.record({digest("bearer-1"): time.time() + DAY}, issuer="one")
+    Path(reg.path).write_text("{torn")
+
+    assert reg.is_revoked(digest("bearer-1")) is True
+
+
+def test_registered_google_bearer_preserves_ro_grant_resource(tmp_path):
+    path, registry = _paths(tmp_path)
+    ro_resource = f"{RESOURCE}/ro"
+    store = TokenStore(
+        path=path,
+        google_registry_path=registry,
+        default_resource=RESOURCE,
+    )
+    store.save_client(_client())
+    store.issue_token_pair("vg-google", ["read"], resource=ro_resource)
+    _registered_elsewhere(tmp_path, "from-another-mcp", time.time() + 30 * DAY_oauth_google_registry)
+
+    loaded = store.load_access_token("from-another-mcp")
+    assert loaded is not None
+    assert loaded.resource == ro_resource

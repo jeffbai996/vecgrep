@@ -230,3 +230,23 @@ def test_retire_and_unretire_preserve_non_default_corpus_chunker(
     assert unretired.get("unretired") is True, unretired
     assert "index not refreshed" not in unretired["status"]
     assert _found(persistent_svc, "osprey nest", doc_id)
+
+
+def test_is_purgeable_matches_case_insensitive_status_and_sweep_skips_symlinks(
+    persistent_svc, vg_home, tmp_path, monkeypatch
+):
+    old_ts = (NOW - timedelta(days=40)).isoformat()
+    assert R.is_purgeable({"status": "Retired", "retired_at": old_ts}, now=NOW)
+    assert R.is_purgeable({"status": '"retired"', "retired_at": old_ts}, now=NOW)
+
+    monkeypatch.setenv("VECGREP_DIRECT_WRITE_CORPUS", "external")
+    outside = _retired_doc(tmp_path / "outside.md", "external target", NOW - timedelta(days=40))
+    wdir = vg_home / "write" / "external"
+    wdir.mkdir(parents=True, exist_ok=True)
+    link = wdir / "external-link.md"
+    link.symlink_to(outside)
+
+    removed = R.sweep_retired(persistent_svc, wdir, now=NOW)
+    assert removed == []
+    assert link.is_symlink()
+    assert outside.exists()

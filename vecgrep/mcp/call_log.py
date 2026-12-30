@@ -7,6 +7,7 @@ wrapping that one method covers every tool on the HTTP endpoint.
 from __future__ import annotations
 
 import logging
+import re
 import time
 import weakref
 from collections.abc import Callable
@@ -15,6 +16,11 @@ from typing import Any
 LOGGER_NAME = "vecgrep.mcp.calls"
 logger = logging.getLogger(LOGGER_NAME)
 _wrapped: weakref.WeakSet[Callable[..., Any]] = weakref.WeakSet()
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _safe_tool_name(name: Any) -> str:
+    return _CONTROL_CHARS_RE.sub(" ", str(name)).strip()[:128]
 
 
 def install(server: Any) -> None:
@@ -32,7 +38,7 @@ def install(server: Any) -> None:
             outcome = "ok"
             return result
         finally:
-            logger.info("tool=%s outcome=%s ms=%d", name, outcome,
+            logger.info("tool=%s outcome=%s ms=%d", _safe_tool_name(name), outcome,
                         (time.monotonic() - started) * 1000)
 
     _wrapped.add(call_tool)

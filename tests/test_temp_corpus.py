@@ -288,3 +288,25 @@ def test_renew_rejects_symlink_trailing_newline_and_runs_recovery(
     ok_res = json.loads(S._run_temp_renew(valid_id, expires="5d"))
     assert ok_res.get("renewed") is True
     assert events[:2] == [("recover", "temp"), ("target", valid_id)]
+
+
+def test_parse_expiry_overflow_quoted_expiry_and_sweep_skips_symlinks(
+    persistent_svc, vg_home, tmp_path, monkeypatch
+):
+    with pytest.raises(ProposalError, match="out of range"):
+        T.parse_expiry("999999999d", now=NOW)
+
+    assert T.is_expired({"expires_at": '"2020-01-01T00:00:00+00:00"'}, now=NOW) is True
+    assert T.is_expired({"expires_at": "'2020-01-01T00:00:00+00:00'"}, now=NOW) is True
+
+    monkeypatch.setenv("VECGREP_TEMP_CORPUS", "temp")
+    outside = _doc(tmp_path / "outside.md", "do not delete", "2020-01-01T00:00:00+00:00")
+    tdir = vg_home / "write" / "temp"
+    tdir.mkdir(parents=True, exist_ok=True)
+    link = tdir / "temp-link.md"
+    link.symlink_to(outside)
+
+    removed = T.sweep_expired(persistent_svc, tdir, now=NOW)
+    assert removed == []
+    assert link.is_symlink()
+    assert outside.exists()

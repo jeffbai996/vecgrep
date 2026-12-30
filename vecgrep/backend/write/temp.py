@@ -23,6 +23,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from ..privacy import _strip_quotes
 from .proposal import ProposalError
 
 _RELATIVE_RE = re.compile(r"^(\d+)([mhdw])$")
@@ -56,7 +57,10 @@ def parse_expiry(expires: str | None, now: datetime | None = None) -> datetime:
             "a temp doc needs an expiry: pass expires as 3d, 12h, 2w or an ISO date.")
     rel = _RELATIVE_RE.match(value.lower())
     if rel:
-        at = now + int(rel.group(1)) * _UNIT[rel.group(2)]
+        try:
+            at = now + int(rel.group(1)) * _UNIT[rel.group(2)]
+        except OverflowError:
+            raise ProposalError(f"expires {value!r} is out of range.") from None
     else:
         try:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -66,7 +70,10 @@ def parse_expiry(expires: str | None, now: datetime | None = None) -> datetime:
         if len(value) == 10:  # bare YYYY-MM-DD
             parsed = parsed.replace(hour=23, minute=59, second=59)
         at = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-    at = at.astimezone(timezone.utc).replace(microsecond=0)
+    try:
+        at = at.astimezone(timezone.utc).replace(microsecond=0)
+    except OverflowError:
+        raise ProposalError(f"expires {value!r} is out of range.") from None
     if at <= now:
         raise ProposalError(f"expires {value!r} is not in the future.")
     if at - now > max_ttl():
@@ -82,7 +89,7 @@ def expires_at_of(meta: dict) -> datetime | None:
     if not raw:
         return None
     try:
-        at = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+        at = datetime.fromisoformat(_strip_quotes(str(raw)).replace("Z", "+00:00"))
     except ValueError:
         return None
     return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
@@ -125,6 +132,8 @@ def sweep_expired(svc, write_dir: Path, now: datetime | None = None) -> list[str
     removed: list[str] = []
     with svc.locks.write(corpus):
         for path in sorted(write_dir.glob("*.md")):
+            if path.is_symlink():
+                continue
             try:
                 meta = parse_frontmatter(path.read_text(encoding="utf-8"))
             except (OSError, AdapterError):

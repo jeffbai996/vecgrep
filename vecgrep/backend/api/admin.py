@@ -3,14 +3,17 @@ from __future__ import annotations
 import hmac
 from dataclasses import asdict
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from ..auth.ingress import PRIVATE_INGRESS, PUBLIC_INGRESS, has_exact_loopback_peer
-from ..auth.rest import _PROXY_TRANSIT_HEADERS, _is_exact_loopback_host
+from ..auth.rest import (
+    _PROXY_TRANSIT_HEADERS,
+    _is_exact_loopback_host,
+    is_cross_origin_request,
+)
 
 from ..config import (
     EDITABLE_FIELDS,
@@ -27,7 +30,7 @@ from ..config import (
 def _is_direct_loopback_admin(request: Request) -> bool:
     """True only for an unproxied local request on the exact API port."""
     scope = request.scope
-    if scope.get(PUBLIC_INGRESS) is True or scope.get(PRIVATE_INGRESS) is False:
+    if scope.get(PUBLIC_INGRESS) is True or scope.get(PRIVATE_INGRESS) is not True:
         return False
     if not has_exact_loopback_peer(scope):
         return False
@@ -58,17 +61,8 @@ def require_admin(
     # known foreign browser provenance on unsafe methods while preserving
     # headerless local CLI calls (Origin is a CSRF signal, not authentication).
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-        fetch_site = request.headers.get("sec-fetch-site", "").lower()
-        if fetch_site in {"cross-site", "same-site"}:
+        if is_cross_origin_request(request.scope):
             raise HTTPException(status_code=403, detail="Cross-origin admin request refused")
-        request_host = urlsplit(f"//{request.headers.get('host', '')}").netloc.lower()
-        for header_name in ("origin", "referer"):
-            value = request.headers.get(header_name)
-            if not value:
-                continue
-            parsed = urlsplit(value)
-            if value == "null" or not parsed.netloc or parsed.netloc.lower() != request_host:
-                raise HTTPException(status_code=403, detail="Cross-origin admin request refused")
 
     if _is_direct_loopback_admin(request):
         return
@@ -140,19 +134,37 @@ def patch_admin_config(patch: ConfigPatch) -> dict:
 def _reload_runtime() -> None:
     from . import routes
 
-    if routes._SERVICE is not None:
-        try:
-            routes._SERVICE.store.client.close()
-        except Exception:  # noqa: BLE001, S110 -- Reset must release stale service references even if a backend cannot close.
-            pass
-        routes._SERVICE = None
-    reset_settings()
     try:
         from ...mcp.server import _reset_service_cache
 
         _reset_service_cache()
     except (ImportError, RuntimeError):
         pass
+    old_service = routes._SERVICE
+    routes._SERVICE = None
+    if old_service is not None:
+        close_fn = getattr(old_service, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:  # noqa: BLE001, S110 -- Reset must release stale service references even if a backend cannot close.
+                pass
+        else:
+            if hasattr(old_service, "flush_embed_cache"):
+                try:
+                    old_service.flush_embed_cache()
+                except Exception:  # noqa: BLE001, S110 -- Reset must release stale service references even if a backend cannot flush.
+                    pass
+            for closer in (
+                lambda: old_service.store.client.close(),
+                lambda: old_service.bm25.close_all(),
+                lambda: old_service.explorer_store.close(),
+            ):
+                try:
+                    closer()
+                except Exception:  # noqa: BLE001, S110 -- Reset must release stale service references even if a backend cannot close.
+                    pass
+    reset_settings()
 
 
 @router.post("/config/reload")

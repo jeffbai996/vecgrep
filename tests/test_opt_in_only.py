@@ -500,3 +500,12 @@ def test_shared_search_bm25_max_does_not_reflect_withheld_doc(svc, tmp_path):
     shared_max = shared_hits[0].explain["bm25_max"]
     assert shared_max == pytest.approx(shared_hits[0].explain["bm25_score"])
     assert shared_max < priv_max
+
+
+def test_quoted_tags_and_retired_status_are_recognized():
+    assert is_opt_in_only({"tags": "['opt-in-only', 'family']"})
+    assert is_opt_in_only({"tags": ["'quarantine'"]})
+    assert is_opt_in_only({"tags": ['"opt-in-only"']})
+    assert is_retired({"status": '"retired"'})
+    assert is_retired({"status": "'retired'"})
+    assert not is_retired({"status": "'retired\""})

@@ -10,7 +10,7 @@ from collections.abc import Callable
 
 from starlette.types import Scope
 
-_TRUSTED_PROXY_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+_TRUSTED_PROXY_HOSTS = frozenset({"127.0.0.1", "::1"})
 
 
 def client_key(scope: Scope) -> str:
@@ -25,9 +25,9 @@ def client_key(scope: Scope) -> str:
     client = scope.get("client") or ("", 0)
     peer = str(client[0] or "")
     forwarded = ""
-    if not peer or peer in _TRUSTED_PROXY_HOSTS:
+    if peer in _TRUSTED_PROXY_HOSTS:
         for name, value in scope.get("headers") or ():
-            if name == b"x-forwarded-for":
+            if bytes(name).lower() == b"x-forwarded-for":
                 forwarded = value.decode("latin-1").split(",", 1)[0].strip()
                 break
     address = forwarded or peer or "unknown"
@@ -72,11 +72,24 @@ class FailureWindow:
             recent.append(now)
             self._failures[key] = recent
             if len(self._failures) > self._max_keys:
-                # Evict the oldest-inserted key so cycling source addresses
-                # cannot grow this table without bound.
-                oldest = next(iter(self._failures))
-                if oldest != key:
-                    self._failures.pop(oldest, None)
+                self._evict_one_unlocked(key, now)
+
+    def _evict_one_unlocked(self, keep_key: str, now: float) -> None:
+        # Drop expired entries first, then prefer unlocked keys so cycling
+        # source addresses cannot prematurely clear an active lock.
+        for candidate in list(self._failures):
+            if candidate != keep_key:
+                self._prune(candidate, now)
+        if len(self._failures) <= self._max_keys:
+            return
+        victim = next(
+            (k for k, dq in self._failures.items() if k != keep_key and len(dq) < self._limit),
+            None,
+        )
+        if victim is None:
+            victim = next((k for k in self._failures if k != keep_key), None)
+        if victim is not None:
+            self._failures.pop(victim, None)
 
     def _prune(self, key: str, now: float) -> deque[float]:
         recent = self._failures.get(key)

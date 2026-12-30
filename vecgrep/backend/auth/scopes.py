@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import contextvars
+import posixpath
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 if TYPE_CHECKING:
     from mcp.server.auth.provider import OAuthAuthorizationServerProvider
@@ -25,10 +26,12 @@ def is_ro_resource(resource: str | None) -> bool:
     if not resource:
         return False
     parsed = urlsplit(str(resource))
-    if parsed.path.rstrip("/").endswith("/ro"):
+    raw_path = unquote(parsed.path)
+    norm_path = posixpath.normpath(raw_path).lower() if raw_path else ""
+    if norm_path == "/ro" or norm_path.endswith("/ro"):
         return True
     return any(
-        k == "mode" and v.lower() in ("ro", "readonly", "read_only", "read-only")
+        k.lower() == "mode" and v.lower() in ("ro", "readonly", "read_only", "read-only")
         for k, v in parse_qsl(parsed.query, keep_blank_values=True)
     )
 

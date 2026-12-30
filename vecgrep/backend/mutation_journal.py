@@ -8,6 +8,7 @@ never bless a half-batch mixture as healthy.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -22,7 +23,11 @@ class MutationJournal:
 
     @staticmethod
     def _safe(corpus: str) -> str:
-        return "".join(c if c.isalnum() or c in "-_" else "_" for c in corpus)
+        sanitized = "".join(c if c.isalnum() or c in "-_" else "_" for c in corpus)
+        if sanitized != corpus or "__" in corpus:
+            digest = hashlib.sha256(corpus.encode("utf-8")).hexdigest()[:16]
+            return f"{sanitized}__{digest}"
+        return sanitized
 
     def path(self, corpus: str) -> Path | None:
         return None if self.root is None else self.root / f"{self._safe(corpus)}.json"

@@ -141,3 +141,55 @@ def test_client_key_falls_back_to_the_socket_peer_without_forwarding():
     assert throttle.client_key({"type": "http", "headers": forwarded, "client": ("127.0.0.1", 1)}) \
         == throttle.client_key({"type": "http", "headers": [(b"x-forwarded-for", b"203.0.113.5")],
                                 "client": ("127.0.0.1", 2)})
+
+
+def test_client_key_trusts_xff_only_from_exact_loopback_and_ignores_case():
+    for untrusted_peer in ("", "localhost", "testclient", "127.0.0.2", "192.0.2.5"):
+        k1 = throttle.client_key({
+            "type": "http",
+            "headers": [(b"X-Forwarded-For", b"198.51.100.1")],
+            "client": (untrusted_peer, 1),
+        })
+        k2 = throttle.client_key({
+            "type": "http",
+            "headers": [(b"X-Forwarded-For", b"198.51.100.2")],
+            "client": (untrusted_peer, 1),
+        })
+        assert k1 == k2, untrusted_peer
+
+    for trusted_peer in ("127.0.0.1", "::1"):
+        mixed = throttle.client_key({
+            "type": "http",
+            "headers": [(b"X-Forwarded-For", b"203.0.113.9, 10.0.0.1")],
+            "client": (trusted_peer, 1),
+        })
+        lower = throttle.client_key({
+            "type": "http",
+            "headers": [(b"x-forwarded-for", b"203.0.113.9")],
+            "client": (trusted_peer, 2),
+        })
+        assert mixed == lower
+
+
+def test_failure_window_evicts_expired_and_unlocked_before_active_locks():
+    now = [100.0]
+    window = throttle.FailureWindow(limit=2, window_s=60.0, clock=lambda: now[0], max_keys=2)
+    # Lock key "locked".
+    window.record_failure("locked")
+    window.record_failure("locked")
+    assert window.retry_after("locked") > 0
+    # Add an unlocked key "partial".
+    window.record_failure("partial")
+    # Inserting a third key must evict "partial" (unlocked), not "locked".
+    window.record_failure("fresh")
+    assert window.retry_after("locked") > 0
+    assert "partial" not in window._failures
+
+    # Once "fresh" expires, inserting another key evicts the expired entry first.
+    now[0] += 30.0
+    window.record_failure("newer")
+    assert window.retry_after("locked") > 0
+    now[0] += 31.0
+    window.record_failure("after-expiry")
+    assert "newer" in window._failures
+    assert "after-expiry" in window._failures

@@ -772,3 +772,48 @@ def test_oauth_off_mcp_honors_private_audience_on_direct_loopback_only(
 
     with TestClient(create_app(), base_url="http://127.0.0.1:8765", client=("127.0.0.2", 50000)) as non_exact:
         assert _audience(non_exact, {"X-Vecgrep-Audience": "private"}) == "shared"
+
+
+@pytest.mark.parametrize(
+    ("path", "query"),
+    [
+        ("/RO", b""),
+        ("/ro/", b""),
+        ("/ro%2f", b""),
+        ("/mcp/RO", b""),
+        ("/", b"MODE=ro"),
+        ("/", b"Mode=ReadOnly"),
+    ],
+)
+def test_prepare_read_only_mcp_scope_normalizes_path_and_mode(path: str, query: bytes) -> None:
+    is_ro, updated = mcp_server._prepare_read_only_mcp_scope({
+        "type": "http",
+        "path": path,
+        "query_string": query,
+    })
+    assert is_ro is True
+    if path != "/":
+        assert updated["path"] == "/"
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        [(b"host", b"127.0.0.1:8765"), (b"origin", b"https://127.0.0.1:8765")],
+        [(b"host", b"127.0.0.1:8765"), (b"origin", b"http://127.0.0.1:9999")],
+        [(b"host", b"127.0.0.1:8765"), (b"origin", b"http://127.0.0.1:8765"), (b"origin", b"https://evil.example")],
+        [(b"host", b"127.0.0.1:8765"), (b"referer", b"http://127.0.0.1:8765/a"), (b"referer", b"https://evil.example/b")],
+        [(b"host", b"127.0.0.1:8765"), (b"host", b"evil.example"), (b"origin", b"http://127.0.0.1:8765")],
+        [(b"host", b"127.0.0.1:8765"), (b"sec-fetch-site", b"same-origin"), (b"sec-fetch-site", b"cross-site")],
+    ],
+)
+def test_cross_origin_mcp_checks_full_origin_and_duplicate_headers(headers) -> None:
+    scope = {
+        "type": "http",
+        "scheme": "http",
+        "path": "/",
+        PRIVATE_INGRESS: True,
+        "client": ("127.0.0.1", 50000),
+        "headers": headers,
+    }
+    assert mcp_server._is_cross_origin_mcp(scope) is True

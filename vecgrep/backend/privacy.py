@@ -59,13 +59,20 @@ def private_audience() -> bool:
     return False
 
 
+def _strip_quotes(value: str) -> str:
+    text = value.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        return text[1:-1].strip()
+    return text
+
+
 def _tags(meta: dict | None) -> list[str]:
     raw = (meta or {}).get("tags")
     if isinstance(raw, str):
         # A tag list written as a scalar ("a, b") or a flow list ("[a, b]").
-        return [t.strip() for t in raw.strip("[]").split(",")]
+        return [_strip_quotes(t) for t in raw.strip().strip("[]").split(",")]
     if isinstance(raw, (list, tuple, set, frozenset)):
-        return [str(t).strip() for t in raw]
+        return [_strip_quotes(str(t)) for t in raw]
     return []
 
 
@@ -74,7 +81,7 @@ def is_opt_in_only(meta: dict | None) -> bool:
 
 
 def is_retired(meta: dict | None) -> bool:
-    return str((meta or {}).get("status") or "").strip().lower() == RETIRED_STATUS
+    return _strip_quotes(str((meta or {}).get("status") or "")).lower() == RETIRED_STATUS
 
 
 def opt_in_withheld(meta: dict | None) -> bool:

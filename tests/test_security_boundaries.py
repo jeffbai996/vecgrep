@@ -479,3 +479,67 @@ def test_url_fetch_uses_one_dns_resolution_and_preserves_tls_host(monkeypatch):
     response = url._get_public("https://publisher.example:8443/a%2Fb?x=1", {})
     assert response.text == "A public article"
     assert resolved == ["publisher.example"]
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        [("Origin", "https://evil.example")],
+        [("Referer", "https://evil.example/form")],
+        [("Sec-Fetch-Site", "cross-site")],
+        [("Origin", "https://127.0.0.1:8765")],
+        [("Origin", "http://127.0.0.1:9999")],
+        [("Origin", "http://127.0.0.1:8765"), ("Origin", "https://evil.example")],
+        [("Referer", "http://127.0.0.1:8765/ok"), ("Referer", "https://evil.example/bad")],
+        [("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "cross-site")],
+    ],
+)
+def test_tokenless_rest_writes_reject_cross_origin_and_duplicate_headers(
+    vg_home, headers
+):
+    with TestClient(
+        create_app(),
+        base_url="http://127.0.0.1:8765",
+        client=("127.0.0.1", 50000),
+    ) as client:
+        response = client.delete("/api/corpora/__not_real__", headers=headers)
+        assert response.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        [("Origin", "https://127.0.0.1:8765")],
+        [("Origin", "http://127.0.0.1:9999")],
+        [("Origin", "http://127.0.0.1:8765"), ("Origin", "https://evil.example")],
+        [("Referer", "http://127.0.0.1:8765/ok"), ("Referer", "https://evil.example/bad")],
+        [("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "cross-site")],
+        [("Host", "127.0.0.1:8765"), ("Host", "evil.example:8765")],
+    ],
+)
+def test_loopback_admin_rejects_scheme_port_and_duplicate_origin_headers(
+    vg_home, monkeypatch, headers
+):
+    # Tokenless duplicate Host is rejected earlier with 421; verify require_admin
+    # itself rejects duplicate Host with 403 when api_token bypasses that layer.
+    is_dup_host = sum(1 for k, _ in headers if k.lower() == "host") > 1
+    with TestClient(
+        create_app(),
+        base_url="http://127.0.0.1:8765",
+        client=("127.0.0.1", 50000),
+    ) as client:
+        response = client.post("/api/admin/config/reload", headers=headers)
+        assert response.status_code == (421 if is_dup_host else 403)
+    if is_dup_host:
+        monkeypatch.setenv("VECGREP_API_TOKEN", "a" * 40)
+        monkeypatch.setattr(cfg_mod, "_settings", None)
+        with TestClient(
+            create_app(),
+            base_url="http://127.0.0.1:8765",
+            client=("127.0.0.1", 50000),
+        ) as client:
+            response = client.post(
+                "/api/admin/config/reload",
+                headers=[("Authorization", "Bearer " + "a" * 40), *headers],
+            )
+            assert response.status_code == 403

@@ -446,7 +446,9 @@ def test_two_writers_on_one_state_file_do_not_collide(tmp_path):
     for t in threads:
         t.join()
     assert errors == []
-    assert [p.name for p in tmp_path.iterdir()] == ["oauth_state.json"], "no temporary file is left behind"
+    remaining = {p.name for p in tmp_path.iterdir()}
+    assert "oauth_state.json" in remaining
+    assert remaining <= {"oauth_state.json", "oauth_state.json.lock"}, "no temporary file is left behind"
     json.loads(path.read_text())
 
 
@@ -477,3 +479,54 @@ def test_external_revocation_invalidates_cache_and_is_not_resurrected_on_save(tm
     reloaded2 = TokenStore(path=path)
     assert reloaded2.load_refresh_token("c1", rt1.token) is None
     assert reloaded2.get_client("c3") is not None
+
+
+def test_deleting_or_corrupting_state_file_clears_cached_tokens(tmp_path):
+    path = tmp_path / "oauth_state.json"
+    store = TokenStore(path=str(path))
+    at, rt = store.issue_token_pair("c1", ["read"])
+    store.save_client(_client("c1", int(time.time())))
+    assert store.load_access_token(at.token) is not None
+
+    # Deleting the state file clears in-memory dicts.
+    path.unlink()
+    assert store.load_access_token(at.token) is None
+    assert store.load_refresh_token("c1", rt.token) is None
+    assert store.get_client("c1") is None
+
+    # Re-seed and corrupt on disk: reload clears in-memory dicts (fail closed).
+    at2, rt2 = store.issue_token_pair("c1", ["read"])
+    assert store.load_access_token(at2.token) is not None
+    path.write_text("{corrupt")
+    assert store.load_access_token(at2.token) is None
+    assert store.load_refresh_token("c1", rt2.token) is None
+
+
+def test_token_store_state_lock_excludes_other_process(tmp_path):
+    import subprocess
+    import sys
+
+    path = tmp_path / "oauth_state.json"
+    store = TokenStore(path=str(path))
+    store.issue_access_token("c1", ["read"])
+
+    # While holding _state_lock(), another process must see EWOULDBLOCK on <path>.lock.
+    lock_path = str(path) + ".lock"
+    with store._state_lock():
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import fcntl, sys\n"
+                    f"fh = open({lock_path!r}, 'r+')\n"
+                    "try:\n"
+                    "  fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                    "  sys.exit(2)\n"
+                    "except BlockingIOError:\n"
+                    "  sys.exit(0)\n"
+                ),
+            ],
+            check=False,
+        )
+        assert proc.returncode == 0

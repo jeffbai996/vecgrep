@@ -8,7 +8,7 @@ validated. Dynamic client registration is supported (claude.ai self-registers).
 """
 from __future__ import annotations
 
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from mcp.server.auth.provider import (
     AccessToken,
@@ -36,8 +36,20 @@ from .scopes import (
 from .store import _ACCESS_TTL_S, RegistrationCapacityError, TokenStore, _is_google_connector
 
 
+def _has_unsafe_resource_path(resource: str | None) -> bool:
+    if not resource:
+        return False
+    raw_path = urlsplit(str(resource)).path or ""
+    if "%2f" in raw_path.lower() or "%5c" in raw_path.lower() or "\\" in raw_path:
+        return True
+    unquoted = unquote(raw_path)
+    if "\\" in unquoted or "\x00" in unquoted:
+        return True
+    return ".." in raw_path.split("/") or ".." in unquoted.split("/")
+
+
 def _same_origin_resource(requested: str | None, configured: str | None) -> bool:
-    if not requested or not configured:
+    if not requested or not configured or _has_unsafe_resource_path(requested):
         return False
     req = urlsplit(str(requested))
     cfg = urlsplit(str(configured))
@@ -122,13 +134,15 @@ class VecgrepOAuthProvider(OAuthAuthorizationServerProvider):
                 raise ValueError("redirect changed")
         except ValueError as exc:
             raise AuthorizeError("invalid_request", "Invalid redirect URI") from exc
-        allow_ro = _matches_resource_or_ro(str(params.resource) if params.resource else None, self.resource)
+        requested_resource = str(params.resource) if params.resource else None
+        if _has_unsafe_resource_path(requested_resource):
+            raise AuthorizeError("invalid_request", "wrong OAuth resource")
+        allow_ro = _matches_resource_or_ro(requested_resource, self.resource)
         allow_sibling = _is_google_connector(client) and _same_origin_resource(params.resource, self.resource)
         if self.resource and params.resource not in (None, self.resource) and not allow_ro and not allow_sibling:
             # RFC 8707 names this invalid_target, but the SDK validates error
             # codes against a list without it and would answer server_error.
             raise AuthorizeError("invalid_request", "wrong OAuth resource")
-        requested_resource = str(params.resource) if params.resource else None
         is_ro = is_ro_resource(requested_resource)
         raw_scopes = params.scopes
         if _is_google_connector(client) and raw_scopes:

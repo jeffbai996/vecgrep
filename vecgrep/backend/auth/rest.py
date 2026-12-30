@@ -80,6 +80,91 @@ def _is_allowed_loopback_host(
     return _is_exact_loopback_host(value, api_port=api_port, scheme=scheme)
 
 
+def _default_port(scheme: str) -> int | None:
+    if scheme == "http":
+        return 80
+    if scheme == "https":
+        return 443
+    return None
+
+
+def _origin_tuple(value: str) -> tuple[str, str, int] | None:
+    if not value or value == "null":
+        return None
+    try:
+        parsed = urlsplit(value)
+        scheme = parsed.scheme.lower()
+        hostname = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return None
+    default = _default_port(scheme)
+    if default is None or not hostname:
+        return None
+    return (scheme, hostname, default if port is None else port)
+
+
+def _host_origin_tuple(host: str, scheme: str) -> tuple[str, str, int] | None:
+    if not host or host != host.strip() or any(char.isspace() for char in host):
+        return None
+    norm_scheme = scheme.lower()
+    default = _default_port(norm_scheme)
+    if default is None:
+        return None
+    try:
+        parsed = urlsplit(f"//{host}")
+        hostname = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        not hostname
+        or parsed.username
+        or parsed.password
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    return (norm_scheme, hostname, default if port is None else port)
+
+
+def _header_values(scope: dict, header_name: bytes) -> list[str]:
+    return [
+        bytes(value).decode("latin-1")
+        for name, value in (scope.get("headers") or ())
+        if bytes(name).lower() == header_name
+    ]
+
+
+def is_cross_origin_request(scope: dict) -> bool:
+    """True when browser provenance headers are duplicated, malformed, or foreign.
+
+    Compares full ``(scheme, hostname, port)`` against the single ``Host``
+    header and request scheme while preserving headerless local CLI requests.
+    """
+    hosts = _header_values(scope, b"host")
+    if len(hosts) > 1:
+        return True
+    fetch_sites = _header_values(scope, b"sec-fetch-site")
+    if len(fetch_sites) > 1:
+        return True
+    if fetch_sites and fetch_sites[0].strip().lower() not in {"same-origin", "none"}:
+        return True
+    origins = _header_values(scope, b"origin")
+    referers = _header_values(scope, b"referer")
+    if len(origins) > 1 or len(referers) > 1:
+        return True
+    if not origins and not referers:
+        return False
+    if len(hosts) != 1:
+        return True
+    expected = _host_origin_tuple(hosts[0], str(scope.get("scheme") or "http"))
+    if expected is None:
+        return True
+    return any(_origin_tuple(value) != expected for value in (*origins, *referers))
+
+
 class TokenlessRestHostMiddleware:
     """Reject rebound hosts and proxied writes before tokenless ``/api`` dispatch."""
 
@@ -113,14 +198,21 @@ class TokenlessRestHostMiddleware:
                     await response(scope, receive, send)
                     return
 
-                if _tokenless_write(scope) and not _direct_local_request(
-                    scope, hosts[0], api_port=settings.api_port
-                ):
-                    response = PlainTextResponse(
-                        "Tokenless writes require direct loopback", status_code=403
-                    )
-                    await response(scope, receive, send)
-                    return
+                if _tokenless_write(scope):
+                    if is_cross_origin_request(scope):
+                        response = PlainTextResponse(
+                            "Cross-origin write request refused", status_code=403
+                        )
+                        await response(scope, receive, send)
+                        return
+                    if not _direct_local_request(
+                        scope, hosts[0], api_port=settings.api_port
+                    ):
+                        response = PlainTextResponse(
+                            "Tokenless writes require direct loopback", status_code=403
+                        )
+                        await response(scope, receive, send)
+                        return
 
         await self.app(scope, receive, send)
 
@@ -135,20 +227,9 @@ def _is_direct_loopback_rest_audience(scope: dict) -> bool:
     if not has_exact_loopback_peer(scope):
         return False
     raw_headers = scope.get("headers") or ()
-    headers = {bytes(name).lower(): bytes(value) for name, value in raw_headers}
-    if headers.keys() & _PROXY_TRANSIT_HEADERS:
+    if any(bytes(name).lower() in _PROXY_TRANSIT_HEADERS for name, _ in raw_headers):
         return False
-    origin_raw = headers.get(b"origin")
-    if origin_raw is not None:
-        host_raw = headers.get(b"host", b"").decode("latin-1")
-        try:
-            oh = (urlsplit(origin_raw.decode("latin-1")).hostname or "").lower()
-            hh = (urlsplit("http://" + host_raw).hostname or "").lower()
-            if not oh or oh != hh:
-                return False
-        except ValueError:
-            return False
-    return True
+    return not is_cross_origin_request(scope)
 
 
 class RestAudienceMiddleware:
