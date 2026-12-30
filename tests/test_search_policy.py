@@ -278,3 +278,14 @@ def test_stub_trimming_finds_exact_fit_in_logarithmic_encode_calls(monkeypatch):
     over['search_info']['returned_results'] = 19
     over_text = json.dumps(over, ensure_ascii=False, separators=(',', ':'))
     assert len(real_encode(over_text)) > ceiling
+
+
+def test_demoting_oversized_first_hit_does_not_shrink_remaining_full_budget() -> None:
+    original = _evidence(full_count=2, stub_count=0, words=500)
+    original['full'][0]['chunk'] = 'oversized ' * 5000
+    original['full'][1]['chunk'] = 'keeper ' * 900
+    text = bounded_payload(original, 2200, {})
+    data = json.loads(text)
+    assert [r['chunk_id'] for r in data['full']] == ['full-1']
+    assert data['full'][0]['chunk'] == original['full'][1]['chunk']
+    assert [s['chunk_id'] for s in data['stubs']] == ['full-0']

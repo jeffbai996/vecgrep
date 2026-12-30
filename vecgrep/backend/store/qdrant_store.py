@@ -318,9 +318,11 @@ class QdrantStore:
             return 0
         try:
             return self.client.count(collection_name=name, exact=True).count
-        except Exception:  # noqa: BLE001 -- The storage adapter retains its existing missing-item and optional-index error contract.
-            self._invalidate_collection(name)
-            return 0
+        except Exception as exc:  # noqa: BLE001 -- Missing collections report 0; transient backend errors must propagate.
+            if self._is_missing_collection_error(exc):
+                self._invalidate_collection(name)
+                return 0
+            raise
 
     def source_counts(self, name: str) -> dict[str, int]:
         """Return the live point count for each source in one collection scan.

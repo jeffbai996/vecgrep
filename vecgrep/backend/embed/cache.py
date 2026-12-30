@@ -364,7 +364,12 @@ class EmbedCache:
         if due:
             self._last_flush = now
 
-    def _flush_touches_locked(self) -> None:
+    def _flush_touches_locked(
+        self,
+        *,
+        in_transaction: bool = False,
+        skip_keys: set[tuple[str, str]] | None = None,
+    ) -> None:
         """Persist buffered last_used stamps. Caller must hold self._lock.
 
         BEST EFFORT, always. This is bookkeeping for the eviction order --
@@ -372,19 +377,42 @@ class EmbedCache:
         Letting it raise costs a whole reindex, which is exactly what happened
         when contention on the shared cache first surfaced. A cache lookup must
         never be able to fail the embed it was supposed to make cheaper.
+        When `in_transaction=True`, uses a SAVEPOINT so the caller's outer
+        write transaction is never committed or rolled back early.
         """
         self._last_flush = time.monotonic()
         if not self._pending_touch or self._read_only:
             self._pending_touch.clear()
             return
         pending, self._pending_touch = self._pending_touch, OrderedDict()
+        by_identity: dict[str, list[str]] = {}
+        max_stamp: dict[str, int] = {}
+        for (identity, sha), stamp in pending.items():
+            if skip_keys and (identity, sha) in skip_keys:
+                continue
+            by_identity.setdefault(identity, []).append(sha)
+            if identity not in max_stamp or stamp > max_stamp[identity]:
+                max_stamp[identity] = stamp
+        if not by_identity:
+            return
+        if in_transaction:
+            try:
+                self._conn.execute("SAVEPOINT embed_cache_touch_flush")
+                try:
+                    for identity, shas in by_identity.items():
+                        self._touch_locked(identity, shas, now=max_stamp[identity])
+                except sqlite3.Error:
+                    try:
+                        self._conn.execute("ROLLBACK TO SAVEPOINT embed_cache_touch_flush")
+                        self._conn.execute("RELEASE SAVEPOINT embed_cache_touch_flush")
+                    except sqlite3.Error:
+                        pass
+                    return
+                self._conn.execute("RELEASE SAVEPOINT embed_cache_touch_flush")
+            except sqlite3.Error:
+                pass
+            return
         try:
-            by_identity: dict[str, list[str]] = {}
-            max_stamp: dict[str, int] = {}
-            for (identity, sha), stamp in pending.items():
-                by_identity.setdefault(identity, []).append(sha)
-                if identity not in max_stamp or stamp > max_stamp[identity]:
-                    max_stamp[identity] = stamp
             for identity, shas in by_identity.items():
                 self._touch_locked(identity, shas, now=max_stamp[identity])
             self._conn.commit()
@@ -420,6 +448,20 @@ class EmbedCache:
                 f"WHERE identity = ? AND text_sha IN ({placeholders})",
                 [now, identity, *batch],
             )
+
+    def _count_existing_locked(self, identity: str, unique_shas: list[str]) -> int:
+        existing = 0
+        for i in range(0, len(unique_shas), 500):
+            batch = unique_shas[i : i + 500]
+            placeholders = ",".join("?" * len(batch))
+            existing += len(
+                self._conn.execute(
+                    f"SELECT text_sha FROM embed_cache "
+                    f"WHERE identity = ? AND text_sha IN ({placeholders})",
+                    [identity, *batch],
+                ).fetchall()
+            )
+        return existing
 
     def put_many(
         self,
@@ -462,7 +504,20 @@ class EmbedCache:
                 rows.append(tuple(params))
         tail = len(valid_pairs) % size
         remainder = rows.pop() if tail else None
+        unique_shas = list(dict.fromkeys(h for h, _ in valid_pairs))
+        skip_keys = {(identity, h) for h in unique_shas}
         with self._lock:
+            # Flush deferred LRU stamps before opening the write transaction so
+            # eviction never commits or rolls back an in-flight put_many().
+            if (
+                self._pending_touch
+                and self._max_rows > 0
+                and (
+                    self._approx_rows is None
+                    or self._approx_rows + len(unique_shas) > self._max_rows
+                )
+            ):
+                self._flush_touches_locked(skip_keys=skip_keys)
             try:
                 # Acquire the SQLite write lock BEFORE checking (inode, data_version)
                 # so no external commit can interleave between validation and our
@@ -472,13 +527,22 @@ class EmbedCache:
                 # _hot on the very next read.
                 self._conn.execute("BEGIN IMMEDIATE")
                 hot_ok = self._validate_hot_locked()
+                inserted_new = len(unique_shas)
+                if self._max_rows > 0 and self._approx_rows is not None:
+                    existing = self._count_existing_locked(identity, unique_shas)
+                    inserted_new = max(0, len(unique_shas) - existing)
                 self._conn.executemany(_insert_sql(size), rows)
                 if remainder is not None:
                     self._conn.execute(_insert_sql(tail), remainder)
                 if self._approx_rows is not None:
-                    self._approx_rows += len(valid_pairs)
-                evicted = self._evict_over_cap_locked()
+                    self._approx_rows += inserted_new
+                evicted = self._evict_over_cap_locked(
+                    in_transaction=True,
+                    skip_keys=skip_keys,
+                )
                 self._conn.commit()
+                for key in skip_keys:
+                    self._pending_touch.pop(key, None)
                 if evicted > 0 or not hot_ok:
                     self._clear_hot_locked()
                 elif len(valid_pairs) <= 16:
@@ -500,9 +564,23 @@ class EmbedCache:
                 except sqlite3.Error:
                     pass
                 self._clear_hot_locked()
+                self._approx_rows = None
                 logger.warning("embed cache write skipped: %s", exc)
+            except sqlite3.Error:
+                try:
+                    self._conn.rollback()
+                except sqlite3.Error:
+                    pass
+                self._clear_hot_locked()
+                self._approx_rows = None
+                raise
 
-    def _evict_over_cap_locked(self) -> int:
+    def _evict_over_cap_locked(
+        self,
+        *,
+        in_transaction: bool = False,
+        skip_keys: set[tuple[str, str]] | None = None,
+    ) -> int:
         """Drop the coldest rows if over the cap. Caller must hold self._lock.
 
         Coldest = lowest last_used (LRU), ties broken by insertion order. This
@@ -543,7 +621,10 @@ class EmbedCache:
         # Buffered reads are what protect a hot row. Land them before choosing
         # a victim, or eviction ranks by a stale last_used and drops exactly
         # the entries the deferral was meant to keep.
-        self._flush_touches_locked()
+        self._flush_touches_locked(
+            in_transaction=in_transaction,
+            skip_keys=skip_keys,
+        )
         total = self._count_rows_locked()
         self._approx_rows = total
         if total <= self._max_rows:

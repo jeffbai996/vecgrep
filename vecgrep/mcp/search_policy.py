@@ -99,9 +99,13 @@ def bounded_payload(payload: dict, ceiling: int, info: dict) -> str:
             full.remove(result)
             demote(result)
 
+    text, tokens = render()
+    if tokens <= ceiling:
+        return text
+
     # A preview-heavy response must not consume the passage allowance. When
     # there was no preview tail, use the whole allowance for the full head.
-    head_ceiling = int(ceiling * FULL_BUDGET_FRACTION) if stubs else ceiling
+    head_ceiling = int(ceiling * FULL_BUDGET_FRACTION) if original_tail else ceiling
     if full and render(include_stubs=False)[1] > head_ceiling:
         # Probe the same trim order as the linear policy: strip context from
         # the tail first, then demote whole passages. Demotion preserves the

@@ -51,6 +51,8 @@ def test_no_symbol_or_no_definition_leaves_the_selection_alone():
     a = SimpleNamespace(chunk_id="a", metadata={})
     assert pin_definitions([a], [a], None, 5) == [a]
     assert pin_definitions([a], [a], "Importer.run", 5) == [a]
+    assert pin_definitions([a], [a], "Importer.run", 0) == []
+    assert pin_definitions([a], [a], "Importer.run", -2) == []
 
 # ── test_symbol_search ──
 

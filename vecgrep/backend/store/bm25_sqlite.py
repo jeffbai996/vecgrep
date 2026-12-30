@@ -111,6 +111,31 @@ _SAFE_META_KEY_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _INT_LITERAL_RE = re.compile(r"^-?(?:0|[1-9]\d*)$")
 _FLOAT_LIKE_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 _SECONDS_IN_DAY = 86400.0
+# All Unicode code points where str.isspace() is True, keeping SQLite TRIM()
+# in exact parity with Python str.strip().
+_SQL_UNICODE_WS = (
+    "char(9,10,11,12,13,28,29,30,31,32,133,160,5760,8192,8193,8194,8195,"
+    "8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)"
+)
+
+
+def _json_set_expr(val: Any) -> tuple[str, tuple[Any, ...]]:
+    """Return a SQL expression and bind params for json_set preserving JSON types."""
+    if val is None:
+        return "NULL", ()
+    if isinstance(val, bool):
+        return ("json('true')" if val else "json('false')"), ()
+    if isinstance(val, int):
+        return "?", (val,)
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError(f"unsupported non-finite float metadata value: {val!r}")
+        return "?", (val,)
+    if isinstance(val, str):
+        return "?", (val,)
+    if isinstance(val, (list, dict)):
+        return "json(?)", (json.dumps(val, allow_nan=False),)
+    raise ValueError(f"unsupported metadata patch value type: {type(val).__name__}")
 
 
 def _fts_query(q_tokens: list[str]) -> str:
@@ -177,14 +202,7 @@ def _coerce_filter_timestamp(val: Any, *, now: float | None = None) -> float | N
             return None
         from vecgrep.backend.service import _parse_filter_time
 
-        parsed = _parse_filter_time(stripped, now=now)
-        if parsed is not None:
-            return parsed
-        try:
-            f = float(stripped)
-            return f if math.isfinite(f) else None
-        except ValueError:
-            return None
+        return _parse_filter_time(stripped, now=now)
     return None
 
 
@@ -293,11 +311,11 @@ def _compile_sql_filter_clauses(
         and not isinstance(source_ids, (set, frozenset))
         and isinstance(source_ids, list)
         and source_ids
+        and not isinstance(source_ids[0], str)
+        and hasattr(source_ids[0], "negated")
     ):
-        first = source_ids[0]
-        if hasattr(first, "negated") or (isinstance(first, str) and (":" in first or first.startswith("-"))):
-            filter_clauses = source_ids
-            source_ids = None
+        filter_clauses = source_ids
+        source_ids = None
 
     if source_ids is not None and len(source_ids) <= 200:
         sorted_ids = sorted(source_ids)
@@ -408,7 +426,7 @@ def _compile_sql_filter_clauses(
                     if _INT_LITERAL_RE.match(want):
                         pos_expr = (
                             f"(CASE WHEN {jt} = 'text' "
-                            f"AND TRIM(TRIM({je}), '\"''') = ? THEN 1 "
+                            f"AND TRIM(TRIM({je}, {_SQL_UNICODE_WS}), '\"''') = ? THEN 1 "
                             f"WHEN {jt} = 'integer' AND {je} = ? THEN 1 ELSE 0 END)"
                         )
                         clauses.append(f"({pos_expr} = 0)" if negated else f"({pos_expr} = 1)")
@@ -418,7 +436,7 @@ def _compile_sql_filter_clauses(
                     else:
                         pos_expr = (
                             f"(CASE WHEN {jt} = 'text' "
-                            f"AND TRIM(TRIM({je}), '\"''') = ? "
+                            f"AND TRIM(TRIM({je}, {_SQL_UNICODE_WS}), '\"''') = ? "
                             "THEN 1 ELSE 0 END)"
                         )
                         clauses.append(f"({pos_expr} = 0)" if negated else f"({pos_expr} = 1)")
@@ -994,11 +1012,13 @@ class BM25SqliteStore:
         payload_args: list[str] = []
         payload_vals: list[Any] = []
         if has_doc_timestamp:
-            payload_args.append("'$.doc_timestamp', ?")
-            payload_vals.append(doc_timestamp)
+            expr, expr_params = _json_set_expr(doc_timestamp)
+            payload_args.append(f"'$.doc_timestamp', {expr}")
+            payload_vals.extend(expr_params)
         for key, val in meta_items:
-            payload_args.append(f"'$.metadata.{key}', ?")
-            payload_vals.append(val)
+            expr, expr_params = _json_set_expr(val)
+            payload_args.append(f"'$.metadata.{key}', {expr}")
+            payload_vals.extend(expr_params)
         payload_set_sql = f"json_set(payload, {', '.join(payload_args)})"
 
         meta_clauses: list[str] = []
@@ -1007,15 +1027,18 @@ class BM25SqliteStore:
             meta_clauses.append("doc_timestamp = ?")
             meta_vals.append(_coerce_doc_timestamp(doc_timestamp))
         if meta_items:
-            m_args = ", ".join(f"'$.{key}', ?" for key, _ in meta_items)
-            meta_clauses.append(f"meta_json = json_set(meta_json, {m_args})")
-            meta_vals.extend(val for _, val in meta_items)
+            m_args: list[str] = []
+            for key, val in meta_items:
+                expr, expr_params = _json_set_expr(val)
+                m_args.append(f"'$.{key}', {expr}")
+                meta_vals.extend(expr_params)
+            meta_clauses.append(f"meta_json = json_set(meta_json, {', '.join(m_args)})")
         meta_set_sql = ", ".join(meta_clauses)
 
         unique_ids = list(dict.fromkeys(cids))
         updated = 0
         batch_size = 400
-        with self._corpus_lock(corpus):
+        with self.bulk(corpus, checkpoint=False):
             conn = self._conn(corpus)
             for start in range(0, len(unique_ids), batch_size):
                 batch = unique_ids[start : start + batch_size]
@@ -1032,8 +1055,6 @@ class BM25SqliteStore:
                     f"WHERE pos IN (SELECT pos FROM chunks WHERE cid IN ({placeholders}))",
                     [*meta_vals, *batch],
                 )
-            if updated and corpus not in self._bulk:
-                conn.commit()
             if updated:
                 self._counts.pop(corpus, None)
         return updated
@@ -1105,6 +1126,8 @@ class BM25SqliteStore:
         **kwargs: Any,
     ) -> list[tuple[str, float, dict]]:
         if source_ids is not None and not source_ids:
+            return []
+        if top_k <= 0:
             return []
         q_tokens = query_tokens(query)
         if not q_tokens:

@@ -44,9 +44,14 @@ def test_export_import_round_trip(persistent_svc, make_doc, tmp_path):
 
     hits = persistent_svc.search("cats", "restored", top_k=2)
     assert hits
-    assert hits[0].corpus == "restored" or hits[0].corpus == "test"
-    # Payload still references the OLD name because we didn't rewrite it on
-    # import — that's fine, the registry is what controls search routing.
+    assert hits[0].corpus == "restored"
+    from vecgrep.backend.service import _chunk_id, _collection_for
+
+    pts = list(persistent_svc.store.iter_payloads(_collection_for("restored")))
+    assert pts
+    for pid, pl in pts:
+        assert pl["corpus"] == "restored"
+        assert pid == _chunk_id("restored", pl["source_id"], pl["chunk_index"])
 
 
 def test_import_refuses_overwrite(persistent_svc, make_doc, tmp_path):

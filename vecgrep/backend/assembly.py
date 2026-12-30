@@ -401,22 +401,6 @@ def _text_similarity(
     length_ratio = 2.0 * (min(lb, la)) / (la + lb)
     if length_ratio < min_ratio:
         return 0.0
-    # On long chunks (e.g. 2000-char code/transcript slices), single-character
-    # quick_ratio() is ~0.75 even for unrelated texts because the ASCII alphabet
-    # is small. A word-bag quick_ratio precheck filters out unrelated pairs in
-    # linear word time before constructing the quadratic char SequenceMatcher.
-    if la + lb >= 400:
-        wa, wb = _words(a), _words(b)
-        word_threshold = min_ratio * 0.65
-        if (
-            len(wa) >= 8
-            and len(wb) >= 8
-            and _multiset_quick_ratio(
-                _word_counts(a), len(wa), _word_counts(b), len(wb), word_threshold
-            )
-            < word_threshold
-        ):
-            return 0.0
     # A complete prefix attains the length bound. The earliest longest
     # match aligns on both sides, even with autojunk. Populate both
     # counters as usual, counting only the suffix of the longer result.

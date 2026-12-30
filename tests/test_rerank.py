@@ -916,3 +916,123 @@ def test_rerank_singleflight_deduplicates_concurrent_overlapping_batches(monkeyp
     scored_texts = [t for batch in calls for t in batch]
     assert scored_texts.count("shared_one") == 1
     assert set(scored_texts) == {"shared_one", "only_a", "only_b"}
+
+
+def test_rerank_rejects_non_finite_without_poisoning_cache_and_handles_extreme_negative(
+    monkeypatch,
+) -> None:
+    R.clear_score_cache()
+    monkeypatch.setattr(R, "RERANK_SCORE_CACHE_SIZE", 64)
+    monkeypatch.setattr(R, "_predict_scores", lambda *_a: [float("nan"), 1.0])
+    with pytest.raises(R.RerankerError, match="non-finite"):
+        R.rerank("q", [("t1", "p1"), ("t2", "p2")], "test-reranker")
+    assert R.score_cache_size() == 0
+
+    monkeypatch.setattr(R, "_predict_scores", lambda *_a: [-800.0, 800.0])
+    out = R.rerank("q", [("low", "pl"), ("high", "ph")], "test-reranker")
+    assert [p for _, p in out] == ["ph", "pl"]
+    assert out[0][0] == 1.0
+    assert out[1][0] == 0.0
+
+
+def test_predict_length_grouped_and_uncached_rerank_validate_score_count(
+    monkeypatch,
+) -> None:
+    class _ShortModel:
+        def predict(self, pairs, batch_size=1):
+            return [0.5] * max(0, len(pairs) - 1)
+
+    with pytest.raises(R.RerankerError, match="incomplete score batch"):
+        R._predict_length_grouped(_ShortModel(), "q", ["aa", "bb"], batch_size=4)
+
+    monkeypatch.setattr(R, "RERANK_SCORE_CACHE_SIZE", 0)
+    monkeypatch.setattr(R, "_predict_scores", lambda *_a: [0.5])
+    with pytest.raises(R.RerankerError, match="incomplete score batch"):
+        R.rerank("q", [("aa", "p1"), ("bb", "p2")], "test-reranker")
+
+
+def test_predict_direct_hf_forwards_token_type_ids() -> None:
+    import sys
+    import types
+
+    seen = {}
+
+    class _FakeTensor:
+        def __init__(self, data):
+            self.data = data
+
+        def __setitem__(self, idx, val):
+            row, sl = idx
+            src = val.data if isinstance(val, _FakeTensor) else val
+            if isinstance(sl, slice):
+                if isinstance(src, list):
+                    for j, item in enumerate(src):
+                        self.data[row][j] = item
+                else:
+                    stop = sl.stop if sl.stop is not None else len(self.data[row])
+                    for j in range(sl.start or 0, stop):
+                        self.data[row][j] = src
+            else:
+                self.data[row][sl] = src
+
+        def to(self, _device, **_kw):
+            return self
+
+        @property
+        def ndim(self):
+            return 1
+
+        def float(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def tolist(self):
+            return list(self.data)
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.long = int
+    fake_torch.full = lambda shape, fill, **_kw: _FakeTensor([[fill] * shape[1] for _ in range(shape[0])])
+    fake_torch.zeros = lambda shape, **_kw: _FakeTensor([[0] * shape[1] for _ in range(shape[0])])
+    fake_torch.tensor = lambda data, **_kw: _FakeTensor(list(data))
+    fake_torch.inference_mode = lambda: __import__("contextlib").nullcontext()
+
+    class _Module:
+        pass
+
+    fake_torch.nn = types.SimpleNamespace(Module=_Module)
+
+    class _Tok:
+        pad_token_id = 0
+
+        def __call__(self, _q, _t, **_kw):
+            return {"input_ids": [[1, 2, 3]], "token_type_ids": [[0, 0, 1]]}
+
+    class _HF(_Module):
+        def eval(self):
+            pass
+
+        def __call__(self, **kwargs):
+            seen.update(kwargs)
+            return types.SimpleNamespace(logits=_FakeTensor([0.75]))
+
+    model = types.SimpleNamespace(
+        model=_HF(),
+        tokenizer=_Tok(),
+        max_length=16,
+        device="cuda:0",
+        activation_fn=None,
+    )
+    old_torch = sys.modules.get("torch")
+    sys.modules["torch"] = fake_torch
+    try:
+        scores = R._predict_direct_hf(model, "q", ["doc"], batch_size=4)
+    finally:
+        if old_torch is None:
+            sys.modules.pop("torch", None)
+        else:
+            sys.modules["torch"] = old_torch
+    assert scores == [0.75]
+    assert "token_type_ids" in seen
+    assert seen["token_type_ids"].data[0][:3] == [0, 0, 1]

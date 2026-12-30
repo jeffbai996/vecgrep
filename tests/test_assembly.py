@@ -468,3 +468,25 @@ def test_indexed_chunks_carry_enrichment_and_filter(svc) -> None:
     assert all(
         "alice" not in [str(s).lower() for s in h.metadata.get("speakers", [])]
         for h in no_alice)
+
+
+def test_dedup_collapses_punctuation_split_near_clones_above_threshold() -> None:
+    from difflib import SequenceMatcher
+
+    seps = [",", ";", ":", "/", "|", "!", "?", "."]
+    base = " ".join(
+        "".join(chr(0x4E00 + i * 32 + j) for j in range(15))
+        + seps[i]
+        + "".join(chr(0x5E00 + i * 32 + j) for j in range(15))
+        for i in range(8)
+    )
+    spaced = base
+    for sep in seps:
+        spaced = spaced.replace(sep, sep + " ")
+    assert len(base) + len(spaced) >= 400
+    ratio = SequenceMatcher(None, base.lower(), spaced.lower()).ratio()
+    assert 0.92 <= ratio < 1.0
+    a = _hit_mmr("a.md", 0, len(base), 0.9, chunk=base)
+    b = _hit_mmr("a.md", 5000, 5000 + len(spaced), 0.8, chunk=spaced)
+    assert pair_similarity(a, b) == ratio
+    assert len(dedup_near_duplicates([a, b])) == 1

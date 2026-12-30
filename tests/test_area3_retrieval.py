@@ -544,3 +544,119 @@ def test_privacy_guards_invoked_directly_without_key_shadow_bypass(tmp_path, mon
     assert called["retired"] > 0
     assert called["expired"] > 0
 
+
+def test_cjk_min_should_match_collapses_overlapping_bigrams() -> None:
+    from vecgrep.backend.lexical import min_should_match
+    from vecgrep.backend.store.bm25_store import query_tokens
+
+    short_cjk = query_tokens("人工智能技术发展")
+    assert len(short_cjk) == 7
+    assert min_should_match(len(short_cjk), short_cjk) == 0
+    longer_cjk = query_tokens("人工智能技术发展路线总结报告")
+    assert min_should_match(len(longer_cjk), longer_cjk) == 2
+    disjoint = query_tokens("北京 天气 预报 系统 故障")
+    assert min_should_match(len(disjoint), disjoint) == 2
+
+
+def test_borderline_vector_only_hit_satisfies_joint_evidence_and_preserves_search_text(
+    svc, make_doc, monkeypatch
+) -> None:
+    from vecgrep.backend import service as svc_mod
+    from vecgrep.backend.store.qdrant_store import StoredHit
+
+    p = make_doc("doc.md", "plain body without identifier")
+    svc.index(str(p), "notes")
+    corpus = svc.registry.get("notes")
+    corpus.embed_model = "bge-m3"
+    svc.registry.upsert(corpus)
+
+    # Return a borderline dense hit (~45% calibrated cosine) whose payload matches
+    # the lexical minimum even though BM25 returned nothing.
+    cal_center, cal_slope = svc_mod._calibration_for("bge-m3")
+    import math
+    borderline_cos = cal_center + math.log(0.45 / 0.55) / cal_slope
+    sid = corpus.sources[0]
+    hit = StoredHit(
+        score=borderline_cos,
+        chunk_text="alpha beta gamma delta epsilon",
+        source_id=sid,
+        source_text="",
+        chunk_start=0,
+        chunk_end=30,
+        chunk_index=0,
+        metadata={},
+        corpus="notes",
+        context_before="",
+        context_after="",
+    )
+    monkeypatch.setattr(svc, "_embed_query_singleflight", lambda *a, **kw: [1.0] * corpus.dim)
+    monkeypatch.setattr(svc.store, "search", lambda *a, **kw: [hit])
+    monkeypatch.setattr(svc.bm25, "search", lambda *a, **kw: [])
+    res = svc.search("alpha beta gamma delta epsilon", "notes", mode="hybrid", top_k=3)
+    assert res
+    assert res[0].source_id == sid
+
+    # When both vector and BM25 match a contextualized chunk, BM25's search_text
+    # must survive so exact literal boosts fire on the merged payload.
+    bm25_pl = {
+        "corpus": "notes",
+        "source_id": sid,
+        "chunk_index": 0,
+        "chunk_start": 0,
+        "chunk_end": 30,
+        "text": "plain body without identifier",
+        "search_text": "ERR-9042 contextual header plain body without identifier",
+        "metadata": {},
+        "context_before": "",
+        "context_after": "",
+    }
+    monkeypatch.setattr(svc.bm25, "search", lambda *a, **kw: [(svc_mod._chunk_id("notes", sid, 0), 5.0, bm25_pl)])
+    lit = svc.search("ERR-9042", "notes", mode="hybrid", explain=True, top_k=3)
+    assert lit
+    assert lit[0].explain["rrf"] > 0
+    # Verify exact literal boost (>1.0) actually fired via search_text.
+    plain_pl = {**bm25_pl, "search_text": ""}
+    monkeypatch.setattr(svc.bm25, "search", lambda *a, **kw: [(svc_mod._chunk_id("notes", sid, 0), 5.0, plain_pl)])
+    no_lit = svc.search("ERR-9042", "notes", mode="hybrid", explain=True, top_k=3)
+    assert lit[0].score > no_lit[0].score
+
+
+def test_max_bm25_and_ranks_are_computed_after_min_should_match_filtering(
+    svc, make_doc, monkeypatch
+) -> None:
+    from vecgrep.backend import service as svc_mod
+
+    p = make_doc("doc.md", "alpha beta gamma delta epsilon zeta eta theta")
+    svc.index(str(p), "notes")
+    corpus = svc.registry.get("notes")
+    sid = corpus.sources[0]
+    noise_pl = {
+        "corpus": "notes", "source_id": sid, "chunk_index": 0,
+        "chunk_start": 0, "chunk_end": 10, "text": "alpha only", "metadata": {},
+        "context_before": "", "context_after": "",
+    }
+    keep_pl = {
+        "corpus": "notes", "source_id": sid, "chunk_index": 1,
+        "chunk_start": 11, "chunk_end": 40, "text": "alpha beta gamma delta", "metadata": {},
+        "context_before": "", "context_after": "",
+    }
+    cid_noise = svc_mod._chunk_id("notes", sid, 0)
+    cid_keep = svc_mod._chunk_id("notes", sid, 1)
+    monkeypatch.setattr(svc.store, "search", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        svc.bm25,
+        "search",
+        lambda *a, **kw: [(cid_noise, 100.0, noise_pl), (cid_keep, 5.0, keep_pl)],
+    )
+    res = svc.search(
+        "alpha beta gamma delta epsilon zeta eta theta",
+        "notes",
+        mode="hybrid",
+        explain=True,
+        top_k=5,
+    )
+    assert len(res) == 1
+    assert res[0].chunk_id == cid_keep
+    assert res[0].explain["bm25_rank"] == 1
+    assert res[0].explain["bm25_max"] == 5.0
+

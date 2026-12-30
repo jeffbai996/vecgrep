@@ -265,7 +265,7 @@ class _StageTimer:
         self.expired_sources: set[tuple[str, str]] = set()
         self.vector_raw_hits = 0
         self.vector_kept_hits = 0
-        self.vector_failed = False
+        self.vector_failed_corpora: set[str] = set()
         # Optional per-search precomputed query/filter state reused across
         # every corpus in a fan-out to avoid repeating identical work N times.
         self.is_priv: bool | None = None
@@ -304,12 +304,25 @@ class _StageTimer:
         with self._lock:
             self.expired_sources.add((corpus_name, source_id))
 
-    def record_vector(self, *, raw: int, kept: int, failed: bool) -> None:
+    @property
+    def vector_failed(self) -> bool:
+        return bool(self.vector_failed_corpora)
+
+    @vector_failed.setter
+    def vector_failed(self, value: bool) -> None:
+        if value:
+            self.vector_failed_corpora.add("<unknown>")
+        else:
+            self.vector_failed_corpora.clear()
+
+    def record_vector(
+        self, *, raw: int, kept: int, failed: bool, corpus_name: str | None = None
+    ) -> None:
         with self._lock:
             self.vector_raw_hits += raw
             self.vector_kept_hits += kept
             if failed:
-                self.vector_failed = True
+                self.vector_failed_corpora.add(corpus_name or "<unknown>")
 
     def mark_abstained(self, corpus_name: str) -> None:
         with self._lock:
@@ -1098,9 +1111,16 @@ class VecgrepService:
                 )
 
     def _has_pending_recovery(self, corpus_name: str) -> bool:
-        return self.mutations.has(corpus_name) or (
-            self.registry.is_dirty(corpus_name)
-            and not self.registry.is_deferred(corpus_name)
+        return (
+            self.mutations.has(corpus_name)
+            or (
+                self.registry.is_dirty(corpus_name)
+                and not self.registry.is_deferred(corpus_name)
+            )
+            or (
+                corpus_name in self.bm25.dirty_corpora()
+                and corpus_name not in getattr(self.bm25, "_bulk", ())
+            )
         )
 
     def _recover_if_pending(
@@ -1179,8 +1199,19 @@ class VecgrepService:
             if self.registry.is_deferred(corpus_name):
                 return False
             dirty_meta = self.registry.read_dirty(corpus_name)
+            bm25_is_dirty = (
+                corpus_name in self.bm25.dirty_corpora()
+                and corpus_name not in getattr(self.bm25, "_bulk", ())
+            )
             if dirty_meta is None:
-                return False
+                if not bm25_is_dirty:
+                    return False
+                if self.registry.has(corpus_name):
+                    self._rebuild_bm25_from_store(self.registry.get(corpus_name))
+                else:
+                    self.bm25.drop(corpus_name)
+                self.bm25.clear_dirty(corpus_name)
+                return True
             live_count = self.store.count(collection)
             if live_count == 0 and not self.registry.has(corpus_name):
                 self.store.drop_collection(collection)
@@ -2479,7 +2510,9 @@ class VecgrepService:
     ) -> SearchOutcome:
         started = time.monotonic()
         _validate_search_mode(mode)
-        top_k = top_k or self.settings.default_top_k
+        top_k = self.settings.default_top_k if top_k is None else top_k
+        if top_k <= 0:
+            return SearchOutcome([], [])
         raw_query = query
         if expand_aliases:
             # Entity alias expansion (user-supplied map, outside the repo;
@@ -2550,8 +2583,6 @@ class VecgrepService:
         timer.effective_filters = effective_filters
         timer.raw_query = raw_query
         timer.allow_retired = allow_retired
-        timer.defer_abstention = len(corpora) > 1 and mode == "hybrid"
-        timer.collect_fusion_meta = len(corpora) > 1 and mode == "hybrid"
         if user_filters and _has_invalid_filter(user_filters):
             return SearchOutcome(
                 [],
@@ -2570,6 +2601,8 @@ class VecgrepService:
                         total_s=time.monotonic() - started, corpora=0
                     ),
                 )
+        timer.defer_abstention = len(corpora) > 1 and mode == "hybrid"
+        timer.collect_fusion_meta = len(corpora) > 1 and mode == "hybrid"
 
         has_source_filter = any(
             f.removeprefix("-").startswith(("source:", "source_path:"))
@@ -2718,7 +2751,7 @@ class VecgrepService:
             # the scope as a whole has no credible evidence.
             results = []
 
-        if timer.collect_fusion_meta and results and not timer.vector_failed:
+        if timer.collect_fusion_meta and results:
             _refuse_cross_corpus_hybrid(results, timer.fusion_meta)
 
         # Collapse near-duplicate chunks from the same source before selecting,
@@ -4031,6 +4064,8 @@ class VecgrepService:
     ) -> list[SearchResult]:
         collection = _collection_for(corpus.name)
         timer = timer or _StageTimer()
+        if top_k <= 0:
+            return []
         fetch_k = max(CANDIDATE_POOL, top_k)
 
         bm25_known_empty = False
@@ -4382,7 +4417,9 @@ class VecgrepService:
                         )
                         or compiled_filter(_hit_payload(h))
                     ]
-                timer.record_vector(raw=raw_count, kept=after_floor, failed=False)
+                timer.record_vector(
+                    raw=raw_count, kept=after_floor, failed=False, corpus_name=corpus.name
+                )
                 return hits_local[:fetch_k]
             except (EmbedBackendError, SearchBackendError, TimeoutError, ConnectionError) as exc:
                 if mode != "hybrid":
@@ -4394,7 +4431,7 @@ class VecgrepService:
                     corpus.name,
                     reason,
                 )
-                timer.record_vector(raw=0, kept=0, failed=True)
+                timer.record_vector(raw=0, kept=0, failed=True, corpus_name=corpus.name)
                 with timer._lock:
                     timer.warnings.append(SearchWarning(
                         corpus=corpus.name, code="vector_unavailable",
@@ -4523,7 +4560,6 @@ class VecgrepService:
             vector_score_by_id[cid] = hit.score
             vector_rank_by_id[cid] = rank + 1
 
-        max_bm25 = max((score for _, score, _ in bm25_hits), default=0.0)
         bm25_w = _bm25_fusion_weight(corpus)
         # Dense-gated lexical evidence: for natural-language (non-literal)
         # queries with a healthy, calibrated dense channel, a BM25 hit counts
@@ -4545,11 +4581,12 @@ class VecgrepService:
         # noise floor must match a minimum share of a long query's terms, or
         # carry one of its literal codes; otherwise it is incidental overlap.
         # With the dense channel down, BM25 is the only evidence: keep it all.
-        required_terms = 0 if vector_failed else min_should_match(len(unique_q))
+        required_terms = 0 if vector_failed else min_should_match(len(unique_q), unique_q)
         has_lexical_evidence = False
         has_joint_evidence = False
         bm25_eff_cov_by_id: dict[str, float] = {}
-        for rank, (cid, score, payload) in enumerate(bm25_hits):
+        kept_bm25_rank = 0
+        for cid, score, payload in bm25_hits:
             n_exact, n_morph, eff_cov = _coverage_for(cid, payload)
             has_code = _has_query_code(structured_codes, payload)
             has_quoted = bool(quoted_phrases) and has_quoted_phrase(
@@ -4568,11 +4605,40 @@ class VecgrepService:
                 has_lexical_evidence = True
             if meets_minimum and vec_pct_by_id.get(cid, 0.0) >= RELEVANCE_RELATED_PCT:
                 has_joint_evidence = True
+            kept_bm25_rank += 1
             sources.setdefault(cid, []).append("bm25")
-            payloads_by_id.setdefault(cid, payload)
+            existing_pl = payloads_by_id.get(cid)
+            if existing_pl is None:
+                payloads_by_id[cid] = payload
+            elif payload.get("search_text") and not existing_pl.get("search_text"):
+                existing_pl["search_text"] = payload["search_text"]
             bm25_score_by_id[cid] = score
-            bm25_rank_by_id[cid] = rank + 1
+            bm25_rank_by_id[cid] = kept_bm25_rank
             bm25_eff_cov_by_id[cid] = eff_cov
+
+        if not vector_failed and (not has_joint_evidence or not has_lexical_evidence):
+            for hit in vector_hits:
+                cid = _id_for(hit)
+                if not cid or cid in bm25_score_by_id:
+                    continue
+                if vec_pct_by_id.get(cid, 0.0) < RELEVANCE_RELATED_PCT:
+                    continue
+                pl = payloads_by_id[cid]
+                n_exact, n_morph, eff_cov = _coverage_for(cid, pl)
+                has_code = _has_query_code(structured_codes, pl)
+                has_quoted = bool(quoted_phrases) and has_quoted_phrase(
+                    quoted_phrases,
+                    _lexical_text(pl).lower(),
+                )
+                has_exact_lit = has_code or has_quoted
+                if eff_cov >= BM25_LONG_QUERY_COVERAGE or has_exact_lit:
+                    has_lexical_evidence = True
+                if n_exact + n_morph >= required_terms:
+                    has_joint_evidence = True
+                if has_joint_evidence and has_lexical_evidence:
+                    break
+
+        max_bm25 = max(bm25_score_by_id.values(), default=0.0)
 
         # For long prose, a below-center cosine can reflect a single incidental
         # word. Accept that borderline band only when the SAME related chunk
@@ -4650,7 +4716,7 @@ class VecgrepService:
             decayed[cid] = pre_decay * factor * weight * dboost
 
         fused = sorted(decayed.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
-        if timer.collect_fusion_meta and fused:
+        if timer.collect_fusion_meta and fused and not vector_failed:
             timer.record_fusion_meta(
                 corpus.name,
                 {
@@ -5280,6 +5346,42 @@ class VecgrepService:
                     check = _source_inventory(current, self._indexed_dirs.get(corpus.name, {}))
                     if current.sources != sources or check.reason or check.missing:
                         raise CorpusError("Sources changed during reindex. Verify the corpus before retrying.")
+                    live_source_counts = self.store.source_counts(collection)
+                    canonical_by_src: dict[str, str] = {}
+                    srcs_by_canonical: dict[str, list[str]] = {}
+                    for src in sources:
+                        if src.startswith(("http://", "https://")) or "#" in src:
+                            canonical = src
+                        else:
+                            try:
+                                canonical = str(Path(src).resolve())
+                            except (OSError, RuntimeError, ValueError):
+                                canonical = src
+                        canonical_by_src[src] = canonical
+                        srcs_by_canonical.setdefault(canonical, []).append(src)
+                    new_sources: list[str] = []
+                    new_hashes: dict[str, str] = {}
+                    seen_sources: set[str] = set()
+                    for src in sources:
+                        canonical = canonical_by_src[src]
+                        should_remap = (
+                            canonical != src
+                            and len(srcs_by_canonical.get(canonical, ())) == 1
+                            and canonical in live_source_counts
+                        )
+                        if should_remap:
+                            if src in live_source_counts:
+                                self.store.delete_by_source(collection, src)
+                            effective_src = canonical
+                        else:
+                            effective_src = src
+                        if effective_src not in seen_sources:
+                            seen_sources.add(effective_src)
+                            new_sources.append(effective_src)
+                        if src in current.source_hashes and effective_src not in new_hashes:
+                            new_hashes[effective_src] = current.source_hashes[src]
+                    current.sources = new_sources
+                    current.source_hashes = new_hashes
                     # Commit registry health only after every source has completed.
                     current.chunk_count = self.store.count(_collection_for(current.name))
                     current.doc_count = len(current.sources)
@@ -5604,6 +5706,13 @@ class VecgrepService:
         temp_name = f"__migrate__{name}__"
         if self.registry.has(temp_name):
             self.delete_corpus(temp_name)
+        temp_collection = _collection_for(temp_name)
+        self.store.ensure_collection(
+            temp_collection,
+            wrapped_new.dim,
+            datatype=old.datatype,
+            quantization=old.quantization,
+        )
         # Stash the new backend under both 'auto' (for corpus creation) and
         # under the new backend's name (for subsequent _backend_for calls).
         prev_cache = dict(self._backend_cache)
@@ -5623,6 +5732,7 @@ class VecgrepService:
             self._backend_cache = prev_cache
 
         if not self.registry.has(temp_name):
+            self.store.drop_collection(temp_collection)
             raise CorpusError(
                 f"Migration produced an empty corpus — every source failed. "
                 f"Original '{name}' left untouched. Errors: {skipped}"
@@ -5631,6 +5741,14 @@ class VecgrepService:
         new_corpus = self.registry.get(temp_name)
         new_corpus.name = name
         new_corpus.created_at = old.created_at
+        new_corpus.decay_half_life_days = old.decay_half_life_days
+        new_corpus.rank_weight = old.rank_weight
+        new_corpus.bm25_weight = old.bm25_weight
+        new_corpus.datatype = old.datatype
+        new_corpus.quantization = old.quantization
+        new_corpus.description = old.description
+        new_corpus.use_for = list(old.use_for)
+        new_corpus.avoid_for = list(old.avoid_for)
 
         # Persist the completed replacement before touching the old collection.
         # Recovery resumes promotion from this immutable staging collection.
@@ -5690,9 +5808,7 @@ class VecgrepService:
                 time.sleep(0.05)
         if self.store.count(dest) != expected:
             raise CorpusError("Migration copy is incomplete; staged content retained for recovery.")
-        self._rebuild_bm25_from_store(target)
-        self._drop_explorer_catalog(name)
-        self.registry.upsert(target)
+        self._sync_corpus_from_store_locked(target, rebuild_bm25=True)
         # Once the intent is retired the complete final copy is authoritative.
         # A cleanup interruption may leave staging, never an unrecoverable live corpus.
         self.mutations.finish(name)
@@ -5797,19 +5913,25 @@ class VecgrepService:
             # Close current store so we can write into its dir.
             self.store.client.close()
 
-            # Restore qdrant collection. If we're renaming, the stored
-            # directory still has the old name; rename it on copy.
+            # Restore qdrant collection. If we're renaming, stage the archived
+            # collection under a temporary name so we can stream-rekey point IDs
+            # and payload["corpus"] cleanly without scrolling while mutating.
             src_qdrant = staging / "qdrant" / "collection"
             old_collection = _collection_for(archive_name)
             new_collection = _collection_for(target_name)
+            needs_rekey = target_name != archive_name
+            rekey_collection = f"{new_collection}__import_tmp"
+            copied_collection = False
             if src_qdrant.is_dir():
                 src_collection_dir = src_qdrant / old_collection
                 if src_collection_dir.is_dir():
                     dest_collection_dir = (
-                        self.settings.qdrant_path / "collection" / new_collection
+                        self.settings.qdrant_path / "collection"
+                        / (rekey_collection if needs_rekey else new_collection)
                     )
                     dest_collection_dir.parent.mkdir(parents=True, exist_ok=True)
                     _copytree(src_collection_dir, dest_collection_dir)
+                    copied_collection = True
 
             # Register the restored collection in Qdrant's meta.json. Embedded
             # QdrantLocal builds get_collections() PURELY from meta.json at open
@@ -5829,7 +5951,10 @@ class VecgrepService:
                         dst = json.loads(dst_meta.read_text())
                     else:
                         dst = {"collections": {}, "aliases": {}}
-                    dst.setdefault("collections", {})[new_collection] = entry
+                    target_meta_key = (
+                        rekey_collection if (needs_rekey and copied_collection) else new_collection
+                    )
+                    dst.setdefault("collections", {})[target_meta_key] = entry
                     dst_meta.parent.mkdir(parents=True, exist_ok=True)
                     dst_meta.write_text(json.dumps(dst))
 
@@ -5852,6 +5977,62 @@ class VecgrepService:
             None if self.ephemeral else self.settings.qdrant_path,
             url=None if self.ephemeral else self.settings.qdrant_url,
         )
+
+        if needs_rekey and copied_collection and self.store._has_collection(rekey_collection):
+            expected = self.store.count(rekey_collection)
+            self.store.drop_collection(new_collection)
+            self.store.ensure_collection(
+                new_collection,
+                corpus.dim,
+                datatype=corpus.datatype,
+                quantization=corpus.quantization,
+            )
+            offset = None
+            batch_idx = 0
+            while True:
+                points, offset = self.store.client.scroll(
+                    collection_name=rekey_collection,
+                    with_payload=True,
+                    with_vectors=True,
+                    limit=512,
+                    offset=offset,
+                )
+                if points:
+                    batch_idx += 1
+                    rekeyed_points = []
+                    for point in points:
+                        pl = dict(point.payload or {})
+                        pl["corpus"] = target_name
+                        sid = pl.get("source_id")
+                        cidx = pl.get("chunk_index")
+                        if (
+                            isinstance(sid, str)
+                            and isinstance(cidx, int)
+                            and not isinstance(cidx, bool)
+                        ):
+                            point_id: Any = _chunk_id(target_name, sid, cidx)
+                        else:
+                            point_id = point.id
+                        rekeyed_points.append(
+                            qm.PointStruct(
+                                id=point_id,
+                                vector=cast(Any, point.vector),
+                                payload=pl,
+                            )
+                        )
+                    self.store.client.upsert(
+                        collection_name=new_collection,
+                        points=rekeyed_points,
+                        wait=(batch_idx % 8 == 0 or offset is None),
+                    )
+                if offset is None:
+                    break
+            if self.store.count(new_collection) != expected:
+                self.store.drop_collection(new_collection)
+                raise CorpusError(
+                    f"Imported rename copy incomplete for '{target_name}'; staged collection retained."
+                )
+            self.store.drop_collection(rekey_collection)
 
         # Rebuild the BM25 index from the restored points. We deliberately did NOT
         # import the tarball's bm25.pkl (loading an attacker-supplied pickle is

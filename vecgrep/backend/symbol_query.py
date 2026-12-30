@@ -139,6 +139,8 @@ def pin_definitions(selected: list, pool: list, symbol: str | None, top_k: int) 
     definition the reranker or diversity selection left out is not lost. Each
     item needs a `metadata` dict and a `chunk_id`.
     """
+    if top_k is not None and top_k <= 0:
+        return []
     if not symbol:
         return selected
     single = isinstance(symbol, str)

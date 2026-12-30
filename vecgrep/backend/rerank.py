@@ -401,7 +401,10 @@ def _remote_predict(query: str, texts: list[str], model_name: str) -> list[float
             scores = response.json()["scores"]
             if len(scores) != len(texts):
                 raise RerankerError("remote reranker returned an incomplete score list")
-            return [float(score) for score in scores]
+            parsed = [float(score) for score in scores]
+            if not all(math.isfinite(score) for score in parsed):
+                raise RerankerError("remote reranker returned non-finite scores")
+            return parsed
         except Exception as exc:  # noqa: BLE001 -- any remote failure moves on to the next one
             with _remote_lock:
                 _remote_down_until[url] = time.monotonic() + RERANK_REMOTE_COOLDOWN_S
@@ -585,6 +588,7 @@ def _predict_direct_hf(
         max_length=int(max_len),
     )
     input_ids = encoded["input_ids"]
+    token_type_ids = encoded.get("token_type_ids")
     ordered = sorted(range(len(texts)), key=lambda i: len(input_ids[i]), reverse=True)
     pad_id = tok.pad_token_id if getattr(tok, "pad_token_id", None) is not None else 1
 
@@ -611,15 +615,25 @@ def _predict_direct_hf(
             max_t = min(int(max_len), ((max_t + 7) // 8) * 8)
             ids = torch.full((len(batch), max_t), pad_id, dtype=torch.long)
             mask = torch.zeros((len(batch), max_t), dtype=torch.long)
+            type_ids = (
+                torch.zeros((len(batch), max_t), dtype=torch.long)
+                if token_type_ids is not None
+                else None
+            )
             for row, idx in enumerate(batch):
                 seq = input_ids[idx]
                 seq_len = len(seq)
                 ids[row, :seq_len] = torch.tensor(seq, dtype=torch.long)
                 mask[row, :seq_len] = 1
-            logits = hf_model(
-                input_ids=ids.to(device, non_blocking=True),
-                attention_mask=mask.to(device, non_blocking=True),
-            ).logits
+                if type_ids is not None:
+                    type_ids[row, :seq_len] = torch.tensor(token_type_ids[idx], dtype=torch.long)
+            forward_kwargs = {
+                "input_ids": ids.to(device, non_blocking=True),
+                "attention_mask": mask.to(device, non_blocking=True),
+            }
+            if type_ids is not None:
+                forward_kwargs["token_type_ids"] = type_ids.to(device, non_blocking=True)
+            logits = hf_model(**forward_kwargs).logits
             if logits.ndim > 1 and logits.shape[-1] == 1:
                 logits = logits.squeeze(-1)
             logits = logits.float()
@@ -655,8 +669,11 @@ def _predict_length_grouped(
     lengths = [max(1, len(query) + len(text)) for text in texts]
     if max(lengths) <= 2 * min(lengths):
         # Uniform inputs already batch efficiently inside predict().
-        return [float(score) for score in model.predict(
-            [(query, text) for text in texts], batch_size=batch_size)]
+        predicted = model.predict(
+            [(query, text) for text in texts], batch_size=batch_size)
+        if len(predicted) != len(texts):
+            raise RerankerError("Cross-encoder returned an incomplete score batch")
+        return [float(score) for score in predicted]
 
     ordered = sorted(range(len(texts)), key=lambda i: lengths[i], reverse=True)
     batches: list[list[int]] = []
@@ -959,6 +976,12 @@ class _WorkerClient:
                 self._open_circuit(error)
                 raise error
             _, scores, committed, recycle = response
+            parsed = [float(score) for score in scores]
+            if len(parsed) != len(texts) or not all(math.isfinite(score) for score in parsed):
+                self._retire(terminate=True)
+                error = RerankerError("reranker worker returned invalid or non-finite scores")
+                self._open_circuit(error)
+                raise error
             with self._state_lock:
                 self._last_used = time.monotonic()
             if recycle:
@@ -969,7 +992,7 @@ class _WorkerClient:
                 )
                 self._retire(terminate=False)
                 self.ensure_started()
-            return [float(score) for score in scores]
+            return parsed
         finally:
             self._call_lock.release()
 
@@ -1232,9 +1255,9 @@ def _predict_scores(query: str, pending: list[str], model_name: str) -> list[flo
     fresh = _remote_predict(query, pending, model_name)
     if fresh is None and RERANK_REMOTE_URLS and not _local_ready(model_name):
         # Loading the local model here would hold the search for minutes.
-        # Start it in the background for later searches; this one keeps
-        # fusion order.
-        ensure_warm(model_name)
+        # Bypass remote_available() because an HTTP 409 model mismatch leaves
+        # the remote live while still needing this model locally.
+        _ensure_local_warm(model_name)
         raise RerankerError("remote reranker unavailable and no local model loaded")
     if fresh is not None:
         return fresh
@@ -1252,6 +1275,17 @@ def _predict_scores(query: str, pending: list[str], model_name: str) -> list[flo
         _release_cuda_cache()
 
 
+def _sigmoid(score: float) -> float:
+    x = float(score)
+    if not math.isfinite(x):
+        raise RerankerError("Cross-encoder returned non-finite score")
+    if x >= 0.0:
+        z = math.exp(-x)
+        return 1.0 / (1.0 + z)
+    z = math.exp(x)
+    return z / (1.0 + z)
+
+
 def rerank(
     query: str,
     candidates: list[tuple[str, PayloadT]],
@@ -1266,7 +1300,12 @@ def rerank(
     texts = [text for text, _ in candidates]
     if RERANK_SCORE_CACHE_SIZE <= 0:
         fresh = _predict_scores(query, texts, model_name)
-        raw: list[float | None] = [float(score) for score in fresh]
+        if len(fresh) != len(texts):
+            raise RerankerError("Cross-encoder returned an incomplete score batch")
+        parsed = [float(score) for score in fresh]
+        if not all(math.isfinite(score) for score in parsed):
+            raise RerankerError("Cross-encoder returned non-finite scores")
+        raw: list[float | None] = list(parsed)
     else:
         prefix = _score_key_prefix(model_name, query)
         keys: list[str] = []
@@ -1309,6 +1348,8 @@ def rerank(
                 if len(fresh) != len(owned):
                     raise RerankerError("Cross-encoder returned an incomplete score batch")
                 values = [float(score) for score in fresh]
+                if not all(math.isfinite(score) for score in values):
+                    raise RerankerError("Cross-encoder returned non-finite scores")
             except BaseException as exc:
                 with _score_lock:
                     for key, _, fut in owned:
@@ -1342,7 +1383,7 @@ def rerank(
     # bge-reranker emits raw logits; squashing through sigmoid puts them in
     # 0..1 which is more useful for percentage display than raw values.
     scored = [
-        (1 / (1 + math.exp(-float(s))), payload)
+        (_sigmoid(s), payload)
         for s, (_, payload) in zip(raw, candidates)
         if s is not None
     ]

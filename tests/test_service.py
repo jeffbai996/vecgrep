@@ -1136,3 +1136,122 @@ def test_reconcile_reindex_failure_clears_recovery_progress_active_flag(
     progress = json.loads((vg_home / "recovery-progress.json").read_text())
     assert progress["corpus"] == "failing"
     assert progress["active"] is False
+
+
+def test_recover_corpus_locked_does_not_drop_collection_on_transient_count_error(
+    persistent_svc, make_doc, monkeypatch
+):
+    doc = make_doc("keep.md", "Durable content that must survive transient qdrant outage.")
+    persistent_svc.index(str(doc), "keep")
+    persistent_svc.registry._mark_dirty(persistent_svc.registry.get("keep"))
+
+    def boom(_name):
+        raise ConnectionError("qdrant unavailable")
+
+    monkeypatch.setattr(persistent_svc.store, "count", boom)
+    with pytest.raises(ConnectionError, match="qdrant unavailable"):
+        with persistent_svc.locks.write("keep"):
+            persistent_svc._recover_corpus_locked("keep")
+    assert persistent_svc.registry.has("keep")
+    assert persistent_svc.bm25.exists("keep")
+
+
+def test_migrate_corpus_preserves_sources_hashes_and_settings(
+    persistent_svc, make_doc, monkeypatch
+):
+    import vecgrep.backend.service as svc_mod
+
+    doc = make_doc("guide.md", "# Guide\n\nMigration preserves settings and source hashes.\n")
+    persistent_svc.index(str(doc), "notes")
+    corpus = persistent_svc.registry.get("notes")
+    corpus.decay_half_life_days = 30.0
+    corpus.rank_weight = 1.7
+    corpus.bm25_weight = 0.45
+    corpus.datatype = "float16"
+    corpus.quantization = "int8"
+    corpus.description = "Pinned notes"
+    corpus.use_for = ["runbooks"]
+    corpus.avoid_for = ["raw logs"]
+    persistent_svc.registry.upsert(corpus)
+    old_sources = list(corpus.sources)
+    old_hashes = dict(corpus.source_hashes)
+
+    ensured_kwargs: list[dict] = []
+    orig_ensure = persistent_svc.store.ensure_collection
+
+    def tracking_ensure(name, dim, *, datatype="float32", quantization=None):
+        ensured_kwargs.append({"name": name, "datatype": datatype, "quantization": quantization})
+        return orig_ensure(name, dim, datatype=datatype, quantization=quantization)
+
+    monkeypatch.setattr(persistent_svc.store, "ensure_collection", tracking_ensure)
+    replacement = _M2()
+    monkeypatch.setattr(svc_mod, "get_embed_backend", lambda *a, **kw: replacement)
+
+    migrated = persistent_svc.migrate_corpus("notes", to_backend="ollama", to_model="m2")
+    assert migrated.sources == old_sources
+    assert migrated.source_hashes == old_hashes
+    assert migrated.decay_half_life_days == 30.0
+    assert migrated.rank_weight == 1.7
+    assert migrated.bm25_weight == 0.45
+    assert migrated.datatype == "float16"
+    assert migrated.quantization == "int8"
+    assert migrated.description == "Pinned notes"
+    assert migrated.use_for == ["runbooks"]
+    assert migrated.avoid_for == ["raw logs"]
+    assert any(
+        k["name"] == _collection_for("__migrate__notes__")
+        and k["datatype"] == "float16"
+        and k["quantization"] == "int8"
+        for k in ensured_kwargs
+    )
+    assert persistent_svc.diagnose(corpora={"notes"}) == []
+
+
+def test_bm25_dirty_marker_recovers_in_process_after_bulk_failure(
+    persistent_svc, make_doc
+):
+    from vecgrep.backend.store.bm25_store import BM25Store
+
+    if not isinstance(persistent_svc.bm25, BM25Store):
+        pytest.skip("pickle BM25Store-only dirty marker contract")
+    doc = make_doc("item.md", "In-process dirty marker recovery token ZIRCONIUM.")
+    persistent_svc.index(str(doc), "notes")
+    with pytest.raises(RuntimeError, match="bulk aborted"):
+        with persistent_svc.bm25.bulk("notes"):
+            raise RuntimeError("bulk aborted")
+
+    assert "notes" in persistent_svc.bm25.dirty_corpora()
+    assert persistent_svc._has_pending_recovery("notes") is True
+    hits = persistent_svc.search("ZIRCONIUM", "notes", mode="bm25")
+    assert hits
+    assert "notes" not in persistent_svc.bm25.dirty_corpora()
+
+
+def test_reconcile_reindex_symlink_source_keeps_registry_and_stores_in_sync(
+    persistent_svc, tmp_path
+):
+    real = tmp_path / "real.md"
+    real.write_text("Symlinked source content with token TOURMALINE.", encoding="utf-8")
+    link = tmp_path / "link.md"
+    link.symlink_to(real)
+    persistent_svc.index(str(link), "linked")
+    corpus = persistent_svc.registry.get("linked")
+    # Simulate an older registry spelling referencing the symlink while Qdrant lost its points.
+    corpus.sources = [str(link)]
+    corpus.source_hashes = {str(link): next(iter(corpus.source_hashes.values()))}
+    persistent_svc.registry.upsert(corpus)
+    persistent_svc.store.drop_collection(_collection_for("linked"))
+
+    persistent_svc.reconcile(reindex=True, corpora={"linked"})
+    after = persistent_svc.registry.get("linked")
+    qdrant_sids = set(persistent_svc.store.source_counts(_collection_for("linked")))
+    assert set(after.sources) == qdrant_sids == {str(real.resolve())}
+    assert set(after.source_hashes) == {str(real.resolve())}
+    assert persistent_svc.diagnose(corpora={"linked"}) == []
+
+
+def test_search_non_positive_top_k_returns_empty(svc, make_doc):
+    svc.index(str(make_doc("a.md", "Alpha beta gamma.")), "notes")
+    assert svc.search("alpha", "notes", top_k=0) == []
+    assert svc.search("alpha", "notes", top_k=-3) == []
+    assert svc.search_with_diagnostics("alpha", "notes", top_k=0).results == []

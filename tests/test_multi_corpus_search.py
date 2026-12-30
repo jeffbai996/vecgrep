@@ -503,3 +503,57 @@ def test_multi_corpus_hybrid_defers_abstention_and_applies_floor_slack(
         == []
     )
 
+
+def test_single_corpus_vector_failure_preserves_refusion_for_healthy_corpora(
+    svc, make_doc, monkeypatch
+):
+    from vecgrep.backend import service as svc_mod
+    from vecgrep.backend.store.qdrant_store import SearchBackendError
+
+    for name in ("h1", "h2", "down"):
+        svc.index(str(make_doc(f"{name}.md", f"shared beacon signal in {name}")), name)
+
+    orig_search = svc.store.search
+
+    def flaky_search(collection, *args, **kwargs):
+        if collection == "vecgrep__down":
+            raise SearchBackendError("down corpus store failed")
+        return orig_search(collection, *args, **kwargs)
+
+    refused_args = []
+    orig_refuse = svc_mod._refuse_cross_corpus_hybrid
+
+    def spy_refuse(results, fusion_meta):
+        refused_args.append({k[0] for k in fusion_meta})
+        return orig_refuse(results, fusion_meta)
+
+    monkeypatch.setattr(svc.store, "search", flaky_search)
+    monkeypatch.setattr(svc_mod, "_refuse_cross_corpus_hybrid", spy_refuse)
+
+    outcome = svc.search_with_diagnostics(
+        "shared beacon signal", corpus_names=["h1", "h2", "down"], mode="hybrid", top_k=5
+    )
+    assert outcome.diagnostics["vector_status"] == "unavailable"
+    assert refused_args == [{"h1", "h2"}]
+
+
+def test_filter_corpora_by_name_disables_defer_abstention_for_single_match(
+    svc, make_doc, monkeypatch
+):
+    from vecgrep.backend import service as svc_mod
+
+    svc.index(str(make_doc("a.md", "alpha signal")), "alpha")
+    svc.index(str(make_doc("b.md", "beta signal")), "beta")
+
+    seen = []
+    orig_search_one = svc._search_one
+
+    def spy_one(*args, **kwargs):
+        timer = kwargs.get("timer")
+        seen.append((timer.defer_abstention, timer.collect_fusion_meta))
+        return orig_search_one(*args, **kwargs)
+
+    monkeypatch.setattr(svc, "_search_one", spy_one)
+    svc.search("alpha signal", filters=["corpus:alpha"], mode="hybrid", top_k=3)
+    assert seen == [(False, False)]
+

@@ -1009,3 +1009,57 @@ def test_cached_backend_deduplicates_repeated_missing_texts(tmp_path):
         assert vecs[1] == vecs[4]
     finally:
         cache.close()
+
+
+def test_put_many_atomic_when_eviction_flushes_touches_and_ignores_duplicates(
+    tmp_path, monkeypatch
+) -> None:
+    import sqlite3
+
+    monkeypatch.setenv("VECGREP_EMBED_CACHE_MAX_ROWS", "4")
+    cache = EmbedCache(tmp_path / "atomic.db")
+    try:
+        cache.put_many("id", ["a", "b"], [[1.0], [2.0]])
+        sha_a = EmbedCache._sha("a")
+        # Queue an older pending touch for 'a' and trigger eviction during put_many.
+        cache._pending_touch[("id", sha_a)] = 100
+        old_ts_before = cache._conn.execute(
+            "SELECT last_used FROM embed_cache WHERE identity = 'id' AND text_sha = ?",
+            (sha_a,),
+        ).fetchone()[0]
+        # Force a failure during touch UPDATE inside eviction: put_many MUST
+        # still commit its fresh inserts atomically without rolling them back.
+        def failing_touch(*_a, **_k):
+            raise sqlite3.OperationalError("simulated lock during touch flush")
+
+        cache._pending_touch[("id", EmbedCache._sha("b"))] = 100
+        monkeypatch.setattr(cache, "_touch_locked", failing_touch)
+        cache.put_many("id", ["c", "d", "e"], [[3.0], [4.0], [5.0]])
+        rows = cache._conn.execute("SELECT text_sha FROM embed_cache").fetchall()
+        assert len(rows) == 4
+        assert EmbedCache._sha("e") in {r[0] for r in rows}
+
+        # Overwrites/duplicates in put_many must not inflate _approx_rows.
+        monkeypatch.undo()
+        cache._approx_rows = cache._count_rows_locked()
+        before_approx = cache._approx_rows
+        cache.put_many("id", ["e", "e", "e"], [[5.0], [5.0], [5.0]])
+        assert cache._approx_rows == before_approx
+
+        # An older pending touch must never overwrite put_many's fresh last_used.
+        cache._pending_touch[("id", EmbedCache._sha("a"))] = 1
+        cache.put_many("id", ["a"], [[9.0]])
+        fresh_ts = cache._conn.execute(
+            "SELECT last_used FROM embed_cache WHERE identity = 'id' AND text_sha = ?",
+            (sha_a,),
+        ).fetchone()[0]
+        assert fresh_ts >= old_ts_before
+        assert fresh_ts > 1
+        cache.put_many("id", ["f", "g"], [[6.0], [7.0]])
+        after_ts = cache._conn.execute(
+            "SELECT last_used FROM embed_cache WHERE identity = 'id' AND text_sha = ?",
+            (sha_a,),
+        ).fetchone()[0]
+        assert after_ts >= fresh_ts
+    finally:
+        cache.close()

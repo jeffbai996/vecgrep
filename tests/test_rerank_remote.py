@@ -323,3 +323,33 @@ def test_the_server_requires_its_token_when_one_is_set(monkeypatch):
         assert c.post("/rerank", json=body).status_code == 401
         ok = c.post("/rerank", json=body, headers={"Authorization": "Bearer secret"})
         assert ok.status_code == 200
+
+
+def test_remote_predict_rejects_non_finite_scores(monkeypatch):
+    class _Resp:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"scores": [float("nan")]}
+
+    monkeypatch.setattr(R, "RERANK_REMOTE_URLS", ("http://remote.test",))
+    monkeypatch.setattr(R, "_remote_down_until", {})
+    monkeypatch.setattr(R, "_post_remote_rerank", lambda *_a, **_k: _Resp())
+    assert R._remote_predict("q", ["t"], MODEL) is None
+    assert "http://remote.test" in R._remote_down_until
+
+
+def test_remote_409_triggers_local_warm_directly(monkeypatch):
+    warmed = []
+    monkeypatch.setattr(R, "RERANK_REMOTE_URLS", ("http://remote.test",))
+    monkeypatch.setattr(R, "_remote_down_until", {})
+    monkeypatch.setattr(R, "_remote_predict", lambda *_a, **_k: None)
+    monkeypatch.setattr(R, "_local_ready", lambda _m: False)
+    monkeypatch.setattr(R, "remote_available", lambda: True)
+    monkeypatch.setattr(R, "_ensure_local_warm", lambda m: warmed.append(m))
+    with pytest.raises(R.RerankerError):
+        R._predict_scores("q", ["t"], "other-model")
+    assert warmed == ["other-model"]

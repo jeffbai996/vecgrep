@@ -236,3 +236,25 @@ def test_search_projects_modern_payload_and_preserves_legacy_text():
     ])
     hits = store.search("test", [1., 0.], 2)
     assert [(h.source_id, h.source_text) for h in hits] == [("modern", ""), ("legacy", "full legacy")]
+
+
+def test_count_propagates_transient_errors_and_zeroes_only_missing_collections() -> None:
+    s, fake = _store_with_fake()
+    s._known_collections = {"notes"}
+
+    def boom(**_kwargs):
+        raise ConnectionError("qdrant temporarily unreachable")
+
+    fake.count = boom
+    with pytest.raises(ConnectionError, match="temporarily unreachable"):
+        s.count("notes")
+    assert "notes" in s._known_collections
+
+    def missing(**_kwargs):
+        exc = RuntimeError("Collection `notes` doesn't exist!")
+        exc.status_code = 404
+        raise exc
+
+    fake.count = missing
+    assert s.count("notes") == 0
+    assert "notes" not in s._known_collections

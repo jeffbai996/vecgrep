@@ -13,7 +13,7 @@ from __future__ import annotations
 import functools
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from .store.bm25_store import QUERY_STOPWORDS
 
@@ -194,11 +194,51 @@ MIN_SHOULD_MATCH_FRACTION = 0.25
 MIN_SHOULD_MATCH_FREE_TERMS = 4
 
 
-def min_should_match(n_terms: int) -> int:
+def _is_cjk_bigram(tok: str) -> bool:
+    return len(tok) == 2 and _is_cjk_char(tok[0]) and _is_cjk_char(tok[1])
+
+
+def effective_query_term_count(tokens: Sequence[str]) -> int:
+    """Count query terms after collapsing overlapping CJK character bigrams.
+
+    A contiguous CJK run of L chars emits L-1 overlapping bigrams; treating
+    each bigram as an independent English word turns an 8-char query into a
+    7-term long-prose filter. Collapse consecutive overlapping bigrams back to
+    ceil(L / 2) approximate 2-char semantic units while leaving disjoint terms
+    and non-CJK tokens counted 1:1.
+    """
+    effective = 0
+    run_chars = 0
+    prev_bigram: str | None = None
+
+    def _flush_run() -> None:
+        nonlocal effective, run_chars, prev_bigram
+        if run_chars:
+            effective += math.ceil(run_chars / 2)
+            run_chars = 0
+            prev_bigram = None
+
+    for tok in tokens:
+        if _is_cjk_bigram(tok):
+            if prev_bigram is not None and prev_bigram[1] == tok[0]:
+                run_chars += 1
+            else:
+                _flush_run()
+                run_chars = 2
+            prev_bigram = tok
+        else:
+            _flush_run()
+            effective += 1
+    _flush_run()
+    return effective
+
+
+def min_should_match(n_terms: int, tokens: Sequence[str] | None = None) -> int:
     """Distinct query terms an uncorroborated lexical hit must match (0 = no minimum)."""
-    if n_terms <= MIN_SHOULD_MATCH_FREE_TERMS:
+    count = effective_query_term_count(tokens) if tokens is not None else n_terms
+    if count <= MIN_SHOULD_MATCH_FREE_TERMS:
         return 0
-    return math.ceil(MIN_SHOULD_MATCH_FRACTION * n_terms)
+    return math.ceil(MIN_SHOULD_MATCH_FRACTION * count)
 
 
 def build_morph_variants(unique_q: list[str]) -> list[str]:

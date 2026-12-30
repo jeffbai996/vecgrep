@@ -389,7 +389,8 @@ def test_sqlite_search_filter_clauses_handles_iso_and_numeric_timestamps(tmp_pat
     assert [cid for cid, _s, _p in hits_iso] == ["new"]
 
     hits_num = lite.search("c", "needle", 5, filter_clauses=["after:1760000000"])
-    assert [cid for cid, _s, _p in hits_num] == ["new"]
+    assert hits_num == []
+    assert lite.search("c", "needle", 5, filter_clauses=["-after:1760000000"]) == []
 
     hits_neg = lite.search("c", "needle", 5, filter_clauses=["-after:2026-01-01"])
     assert {cid for cid, _s, _p in hits_neg} == {"old", "undated"}
@@ -756,3 +757,100 @@ def test_stale_registry_chunk_count_does_not_brick_consistent_sqlite_bm25_or_reb
         sqlite_svc.search("MALACHITE", corpus_name="notes", mode="hybrid")
     assert sqlite_svc.rebuild_bm25("notes") >= 2
     assert sqlite_svc.search("MALACHITE", corpus_name="notes", mode="hybrid")
+
+
+def test_patch_payload_preserves_booleans_and_rolls_back_atomically(tmp_path) -> None:
+    lite = BM25SqliteStore(tmp_path)
+    records = [
+        (f"c-{i}", f"alpha token {i}", {"source_id": f"s-{i}", "metadata": {"flag": False}})
+        for i in range(450)
+    ]
+    lite.replace("c", records)
+
+    updated = lite.patch_payload(
+        "c",
+        ["c-0", "c-1"],
+        metadata={"flag": True, "off": False, "nested": {"ok": True}},
+    )
+    assert updated == 2
+    conn = lite._conn("c")
+    row_type, meta_type = conn.execute(
+        "SELECT json_type(c.payload, '$.metadata.flag'), "
+        "json_type(m.meta_json, '$.flag') "
+        "FROM chunks c JOIN chunks_meta m ON m.pos = c.pos WHERE c.cid = 'c-0'"
+    ).fetchone()
+    assert row_type == "true"
+    assert meta_type == "true"
+    off_type = conn.execute(
+        "SELECT json_type(payload, '$.metadata.off') FROM chunks WHERE cid = 'c-0'"
+    ).fetchone()[0]
+    assert off_type == "false"
+    payload = lite.get_by_id("c", "c-0")
+    assert payload["metadata"]["flag"] is True
+    assert payload["metadata"]["off"] is False
+    assert payload["metadata"]["nested"] == {"ok": True}
+
+    # Force a mid-batch failure on batch 2 (>400 IDs): batch 1 must roll back
+    # cleanly and leave conn.in_transaction False.
+    conn.execute(
+        "CREATE TRIGGER fail_meta_patch BEFORE UPDATE ON chunks_meta "
+        "WHEN NEW.pos = 410 BEGIN SELECT RAISE(ABORT, 'injected patch failure'); END"
+    )
+    conn.commit()
+    with pytest.raises(sqlite3.IntegrityError, match="injected patch failure"):
+        lite.patch_payload(
+            "c",
+            [f"c-{i}" for i in range(450)],
+            metadata={"tag": "mutated"},
+        )
+    assert conn.in_transaction is False
+    assert lite.get_by_id("c", "c-0")["metadata"].get("tag") is None
+
+
+def test_list_source_ids_with_dash_or_colon_are_not_reinterpreted_as_filters(tmp_path) -> None:
+    lite = BM25SqliteStore(tmp_path)
+    lite.replace("c", [
+        ("id-1", "shared ledger note", {"source_id": "-draft.md", "metadata": {}}),
+        ("id-2", "shared ledger note", {"source_id": "https://example.test/doc", "metadata": {}}),
+        ("id-3", "shared ledger note", {"source_id": "other.md", "metadata": {}}),
+    ])
+    hits_dash = lite.search("c", "shared ledger", 10, source_ids=["-draft.md"])
+    assert [cid for cid, _, _ in hits_dash] == ["id-1"]
+    hits_url = lite.search("c", "shared ledger", 10, source_ids=["https://example.test/doc"])
+    assert [cid for cid, _, _ in hits_url] == ["id-2"]
+
+
+def test_numeric_time_filter_strings_fail_closed_in_sql_pushdown(tmp_path) -> None:
+    from vecgrep.backend.store.bm25_sqlite import _compile_sql_filter_clauses
+
+    lite = BM25SqliteStore(tmp_path)
+    lite.replace("c", [
+        ("id-1", "quarterly report", {"source_id": "a.md", "doc_timestamp": 1_800_000_000.0, "metadata": {}}),
+    ])
+    for bad in ("after:1700000000", "after:1e9", "before:1_000_000_000", "-after:1700000000"):
+        clauses, _params, all_pushed = _compile_sql_filter_clauses(filter_clauses=[bad])
+        assert all_pushed is True
+        assert "0 = 1" in clauses
+        assert lite.search("c", "quarterly report", 10, filter_clauses=[bad]) == []
+
+
+def test_channel_sql_pushdown_matches_python_strip_semantics(tmp_path) -> None:
+    lite = BM25SqliteStore(tmp_path)
+    lite.replace("c", [
+        ("id-ws", "deploy checklist", {"source_id": "a.md", "metadata": {"channel": "\t\n cl-1 \r\n"}}),
+        ("id-nbsp", "deploy checklist", {"source_id": "b.md", "metadata": {"channel": "\u00a0cl-1\u00a0"}}),
+        ("id-other", "deploy checklist", {"source_id": "c.md", "metadata": {"channel": "cl-2"}}),
+    ])
+    pos = lite.search("c", "deploy checklist", 10, filter_clauses=["channel:cl-1"])
+    assert {cid for cid, _, _ in pos} == {"id-ws", "id-nbsp"}
+    neg = lite.search("c", "deploy checklist", 10, filter_clauses=["-channel:cl-1"])
+    assert {cid for cid, _, _ in neg} == {"id-other"}
+
+
+def test_search_non_positive_top_k_returns_empty(tmp_path) -> None:
+    lite = BM25SqliteStore(tmp_path)
+    lite.replace("c", [
+        ("id-1", "deploy checklist", {"source_id": "a.md", "metadata": {}}),
+    ])
+    assert lite.search("c", "deploy checklist", 0) == []
+    assert lite.search("c", "deploy checklist", -5) == []
