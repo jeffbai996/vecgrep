@@ -341,20 +341,71 @@ def test_oauth_off_cli_port_override_remains_private(vg_home, monkeypatch):
 
 
 def test_private_multiworker_still_uses_uvicorn_supervisor(vg_home, monkeypatch):
+    import pickle
+    import socket
+
     import uvicorn
     from click.testing import CliRunner
 
+    from vecgrep.backend import http_server
     from vecgrep.cli.main import cli
 
     monkeypatch.setenv("WEB_CONCURRENCY", "2")
     monkeypatch.setenv("VECGREP_OAUTH_ENABLED", "0")
     calls = []
-    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+
+    class FakeSupervisor:
+        def __init__(self, config, sockets):
+            calls.append((config, len(sockets)))
+
+        def run(self):
+            return None
+
+    def bind_ephemeral(_self):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        return sock
+
+    monkeypatch.setattr(uvicorn.Config, "bind_socket", bind_ephemeral)
+    monkeypatch.setattr(http_server, "_Multiprocess", FakeSupervisor)
     result = CliRunner().invoke(cli, ["serve", "--port", "8766"])
     assert result.exit_code == 0, repr(result.exception)
-    assert calls == [("vecgrep.backend.main:app", {
-        "host": "127.0.0.1", "port": 8766, "timeout_keep_alive": 900, "access_log": False,
-    })]
+    assert len(calls) == 1
+    cfg, sock_count = calls[0]
+    assert sock_count == 1
+    assert cfg.app == "vecgrep.backend.main:app"
+    assert (cfg.host, cfg.port, cfg.workers, cfg.timeout_keep_alive, cfg.access_log) == (
+        "127.0.0.1", 8766, 2, 900, False
+    )
+    # Multi-worker children must instantiate _Server (preserving subscription shutdown)
+    # and remain picklable for multiprocessing spawn.
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        worker = http_server._WorkerProcess(cfg, [sock])
+        assert isinstance(worker.server, http_server._Server)
+        worker.parent_conn.close()
+        worker.child_conn.close()
+        worker._server = None
+        assert pickle.dumps(http_server._WorkerProcess)
+
+
+def test_server_shutdown_before_startup_does_not_require_lifespan(monkeypatch):
+    import asyncio
+
+    import uvicorn
+
+    from vecgrep.backend import http_server
+
+    called = []
+
+    async def fake_super_shutdown(self, sockets=None):
+        called.append(sockets)
+
+    monkeypatch.setattr(uvicorn.Server, "shutdown", fake_super_shutdown)
+    srv = http_server._Server(uvicorn.Config("vecgrep.backend.main:app"))
+    assert not hasattr(srv, "lifespan")
+    asyncio.run(srv.shutdown())
+    assert called == [None]
 
 
 def test_private_trust_survives_the_proxy_rewrite_of_the_client():

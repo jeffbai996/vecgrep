@@ -448,3 +448,32 @@ def test_two_writers_on_one_state_file_do_not_collide(tmp_path):
     assert errors == []
     assert [p.name for p in tmp_path.iterdir()] == ["oauth_state.json"], "no temporary file is left behind"
     json.loads(path.read_text())
+
+
+def test_external_revocation_invalidates_cache_and_is_not_resurrected_on_save(tmp_path):
+    path = str(tmp_path / "oauth_state.json")
+    writer = TokenStore(path=path)
+    cached = TokenStore(path=path)
+
+    at1, rt1 = writer.issue_token_pair("c1", ["read"])
+    # Warm cached instance's in-memory dicts.
+    assert cached.load_access_token(at1.token) is not None
+    assert cached.load_refresh_token("c1", rt1.token) is not None
+
+    # External process revokes the access token.
+    writer.revoke(at1.token)
+    assert cached.load_access_token(at1.token) is None
+
+    # Next mutation on `cached` must not resurrect `at1` on disk.
+    at2 = cached.issue_access_token("c2", ["read"])
+    reloaded = TokenStore(path=path)
+    assert reloaded.load_access_token(at1.token) is None
+    assert reloaded.load_access_token(at2.token) is not None
+
+    # External client revocation invalidates cached refresh token and stays revoked after save.
+    writer.revoke_client("c1")
+    assert cached.load_refresh_token("c1", rt1.token) is None
+    cached.save_client(_client("c3", int(time.time())))
+    reloaded2 = TokenStore(path=path)
+    assert reloaded2.load_refresh_token("c1", rt1.token) is None
+    assert reloaded2.get_client("c3") is not None

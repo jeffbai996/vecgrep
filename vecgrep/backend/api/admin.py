@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hmac
-import ipaddress
 from dataclasses import asdict
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -9,6 +8,9 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+
+from ..auth.ingress import PRIVATE_INGRESS, PUBLIC_INGRESS, has_exact_loopback_peer
+from ..auth.rest import _PROXY_TRANSIT_HEADERS, _is_exact_loopback_host
 
 from ..config import (
     EDITABLE_FIELDS,
@@ -22,11 +24,29 @@ from ..config import (
 )
 
 
-def _is_loopback(value: str) -> bool:
-    try:
-        return ipaddress.ip_address(value).is_loopback
-    except ValueError:
-        return value.lower() == "localhost"
+def _is_direct_loopback_admin(request: Request) -> bool:
+    """True only for an unproxied local request on the exact API port."""
+    scope = request.scope
+    if scope.get(PUBLIC_INGRESS) is True or scope.get(PRIVATE_INGRESS) is False:
+        return False
+    if not has_exact_loopback_peer(scope):
+        return False
+    raw_headers = scope.get("headers") or ()
+    hosts = [
+        bytes(value).decode("latin-1")
+        for name, value in raw_headers
+        if bytes(name).lower() == b"host"
+    ]
+    if len(hosts) != 1:
+        return False
+    if any(bytes(name).lower() in _PROXY_TRANSIT_HEADERS for name, _ in raw_headers):
+        return False
+    settings = get_settings()
+    return _is_exact_loopback_host(
+        hosts[0],
+        api_port=settings.api_port,
+        scheme=scope.get("scheme", "http"),
+    )
 
 
 def require_admin(
@@ -50,9 +70,7 @@ def require_admin(
             if value == "null" or not parsed.netloc or parsed.netloc.lower() != request_host:
                 raise HTTPException(status_code=403, detail="Cross-origin admin request refused")
 
-    peer = request.client.host if request.client else ""
-    host = urlsplit(f"//{request.headers.get('host', '')}").hostname or ""
-    if _is_loopback(peer) and _is_loopback(host):
+    if _is_direct_loopback_admin(request):
         return
 
     expected = get_settings().admin_token

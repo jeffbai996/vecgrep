@@ -496,9 +496,10 @@ def test_configured_browser_origin_can_discover_oauth_without_bypassing_it(vg_ho
     with TestClient(create_app(), base_url="https://example.com:10000", client=("198.51.100.9", 1234)) as client:
         preflight = client.options(path, headers={"Origin": origin,
             "Access-Control-Request-Method": "POST",
-            "Access-Control-Request-Headers": "authorization,content-type,mcp-protocol-version"})
+            "Access-Control-Request-Headers": "authorization,content-type,mcp-protocol-version,mcp-method,mcp-name"})
         assert preflight.status_code == 200
         assert preflight.headers["access-control-allow-origin"] == origin
+        assert "mcp-name" in preflight.headers["access-control-allow-headers"].lower()
         denied = client.post(path, json=INITIALIZE, headers=MCP_HEADERS | {"Origin": origin})
         assert denied.status_code == 401
         assert denied.headers["access-control-allow-origin"] == origin
@@ -664,3 +665,110 @@ def test_a_tailnet_caller_cannot_mark_its_chat_private(monkeypatch: pytest.Monke
                          (b"x-forwarded-for", b"192.0.2.9")]}
     asyncio.run(boundary(scope, None, None))
     assert seen == [False]
+
+
+def test_ro_minted_oauth_token_works_on_ro_and_is_rejected_on_rw_mcp(
+    loopback_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+    import hashlib
+    from urllib.parse import parse_qs, urlsplit
+
+    import anyio
+    from mcp.server.auth.provider import AuthorizationParams
+    from mcp.shared.auth import OAuthClientInformationFull
+    from pydantic import AnyUrl
+
+    monkeypatch.setenv("VECGREP_DIRECT_WRITE_CORPUS", "notes")
+    provider = mcp_server._shared_provider()
+    client = OAuthClientInformationFull(
+        client_id="ro-flow-client",
+        redirect_uris=[AnyUrl("https://client.example/callback")],
+        grant_types=["authorization_code", "refresh_token"],
+        response_types=["code"],
+        token_endpoint_auth_method="none",
+        scope="read",
+    )
+    assert client.redirect_uris is not None
+    verifier = "v" * 64
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode()).digest()
+    ).rstrip(b"=").decode()
+    anyio.run(provider.register_client, client)
+    redirect = anyio.run(
+        provider.authorize,
+        client,
+        AuthorizationParams(
+            state="s",
+            scopes=["read"],
+            code_challenge=challenge,
+            redirect_uri=client.redirect_uris[0],
+            redirect_uri_provided_explicitly=True,
+            resource=f"{TEST_ISSUER}/ro",
+        ),
+    )
+    token_resp = loopback_client.post("/token", data={
+        "grant_type": "authorization_code",
+        "client_id": client.client_id,
+        "code": parse_qs(urlsplit(redirect).query)["code"][0],
+        "redirect_uri": str(client.redirect_uris[0]),
+        "code_verifier": verifier,
+    })
+    assert token_resp.status_code == 200, token_resp.text
+    ro_token = token_resp.json()["access_token"]
+    assert token_resp.json()["scope"] == "read"
+
+    auth_headers = MCP_HEADERS | {
+        "X-Forwarded-For": "203.0.113.10",
+        "Authorization": f"Bearer {ro_token}",
+    }
+    # Accepted on /mcp/ro with read-only tools only.
+    ro_list = loopback_client.post("/mcp/ro", json=LIST_TOOLS, headers=auth_headers)
+    assert ro_list.status_code == 200
+    assert {t["name"] for t in ro_list.json()["result"]["tools"]} == set(
+        mcp_server._READ_ONLY_MCP_TOOLS
+    )
+    # Rejected outright on RW /mcp (cannot authenticate or call write).
+    rw_init = loopback_client.post("/mcp", json=INITIALIZE, headers=auth_headers)
+    assert rw_init.status_code == 401
+    assert 'error="invalid_token"' in rw_init.headers["www-authenticate"]
+    rw_write = loopback_client.post(
+        "/mcp",
+        headers=auth_headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "write", "arguments": {"content": "should fail"}},
+        },
+    )
+    assert rw_write.status_code == 401
+
+
+def test_oauth_off_mcp_honors_private_audience_on_direct_loopback_only(
+    vg_home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VECGREP_OAUTH_ENABLED", "0")
+    monkeypatch.delenv("VECGREP_OAUTH_ISSUER_URL", raising=False)
+    monkeypatch.setenv("VECGREP_MCP_ALLOWED_ORIGINS", "https://app.example")
+    monkeypatch.setattr(cfg_mod, "_settings", None)
+    monkeypatch.setattr(mcp_server, "_PROVIDER", None)
+    app = create_app()
+
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as local:
+        assert _audience(local, {}) == "shared"
+        assert _audience(local, {"X-Vecgrep-Audience": "private"}) == "private"
+        assert _audience(local, {"X-Vecgrep-Audience": "shared"}) == "shared"
+        assert _audience(local, {"X-Vecgrep-Audience": "private", "X-Forwarded-For": "192.0.2.10"}) == "shared"
+        assert _audience(local, {"X-Vecgrep-Audience": "private", "Tailscale-User-Login": "owner@example.test"}) == "shared"
+        assert _audience(local, {"X-Vecgrep-Audience": "private", "Origin": "https://app.example"}) == "shared"
+        rejected_origin = local.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                  "params": {"name": "search", "arguments": {"query": "walrus"}}},
+            headers=MCP_HEADERS | {"X-Vecgrep-Audience": "private", "Origin": "https://evil.example"},
+        )
+        assert rejected_origin.status_code == 403
+
+    with TestClient(create_app(), base_url="http://127.0.0.1:8765", client=("127.0.0.2", 50000)) as non_exact:
+        assert _audience(non_exact, {"X-Vecgrep-Audience": "private"}) == "shared"

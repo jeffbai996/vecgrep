@@ -615,3 +615,67 @@ def test_redact_secrets_prechecks_preserve_all_credential_shapes():
         assert "real_api_key_value_99" not in redacted
         assert "JBSWY3DPEHPK3PXP" not in redacted
         assert "SECRET_BODY" not in redacted
+
+
+def test_redact_secrets_masks_quoted_spaces_and_unquoted_delimiters_without_prose_false_positives():
+    from vecgrep.backend.ingestion.redact import REDACTION_MASK, redact_secrets
+
+    ib_pwd = "Ib" + "Password"
+    totp_key = "Totp" + "Secret"
+    env_pwd = "SERVICE_" + "PASSWORD"
+    env_key = "SERVICE_" + "API_KEY"
+    raw = (
+        f'{ib_pwd}="my real password"\n'
+        f"{totp_key}='my secret seed'\n"
+        f'{env_pwd}="pass with; semi, and space"\n'
+        f"{ib_pwd}=alpha,bravo\n"
+        f"{ib_pwd}=charlie;delta\n"
+        f"{ib_pwd}=epsilon\\foxtrot\n"
+        f"{env_key}=golf,hotel;india\\juliet\n"
+        f"export {env_pwd}=kilo1234; echo done\n"
+    )
+    masked = redact_secrets(raw)
+    for leaked in (
+        "my real password", "my secret seed", "pass with", "semi",
+        "alpha", "bravo", "charlie", "delta", "epsilon", "foxtrot",
+        "golf", "hotel", "india", "juliet", "kilo1234",
+    ):
+        assert leaked not in masked, f"Leaked {leaked!r} in:\n{masked}"
+    assert f'{ib_pwd}="{REDACTION_MASK}"' in masked
+    assert f"{totp_key}='{REDACTION_MASK}'" in masked
+    assert f'{env_pwd}="{REDACTION_MASK}"' in masked
+    assert f"export {env_pwd}={REDACTION_MASK}; echo done" in masked
+
+    # Ordinary code expressions and placeholders with trailing delimiters stay untouched.
+    safe_code = (
+        f"login({ib_pwd}=settings.password, user=u)\n"
+        f"{env_pwd}=settings.password;\n"
+        f'{ib_pwd}="edemo"\n'
+        f"{totp_key}='<your_totp_secret>'\n"
+        "The password policy requires a phrase, not a single word; rotate quarterly.\n"
+    )
+    assert redact_secrets(safe_code) == safe_code
+
+
+def test_redact_document_masks_unclosed_markdown_frontmatter_through_eof():
+    from vecgrep.backend.ingestion.adapters.base import Document
+    from vecgrep.backend.ingestion.redact import REDACTION_MASK, redact_document
+
+    ib_pwd = "Ib" + "Password"
+    seed = "SyntheticSeedUnclosed99"
+    pwd = "my unclosed secret phrase"
+    raw = (
+        "---\n"
+        f"TOTP_SEED:\n  - {seed}\n"
+        f"{ib_pwd}: {pwd}\n"
+        "status: active\n\n"
+        "Ordinary paragraph after unclosed frontmatter.\n"
+    )
+    doc = Document("unclosed.md", raw, metadata={"adapter": "markdown", "path": "unclosed.md"})
+    safe = redact_document(doc)
+    assert seed not in safe.text
+    assert pwd not in safe.text
+    assert f"TOTP_SEED: {REDACTION_MASK}" in safe.text
+    assert f"{ib_pwd}: {REDACTION_MASK}" in safe.text
+    assert "status: active" in safe.text
+    assert "Ordinary paragraph after unclosed frontmatter." in safe.text

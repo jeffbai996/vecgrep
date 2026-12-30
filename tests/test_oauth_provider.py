@@ -455,3 +455,76 @@ def test_wrong_resource_reaches_the_client_as_an_oauth_error_not_a_server_error(
     query = parse_qs(urlsplit(response.headers["location"]).query)
     assert query["error"] == ["invalid_request"]
     assert query["error_description"] == ["wrong OAuth resource"]
+
+
+@pytest.mark.anyio
+async def test_ro_resource_rejects_propose_scope_and_isolates_token_audience():
+    from mcp.server.auth.provider import TokenError
+
+    from vecgrep.backend.auth.scopes import MCP_READ_ONLY
+
+    provider = VecgrepOAuthProvider(resource="https://resource.example/mcp")
+    c = _client()
+    await provider.register_client(c)
+
+    with pytest.raises(AuthorizeError) as exc:
+        await provider.authorize(c, AuthorizationParams(
+            state="s", scopes=["read", "propose"], code_challenge="chal",
+            redirect_uri=CLAUDE_REDIRECT, redirect_uri_provided_explicitly=True,
+            resource="https://resource.example/mcp/ro",
+        ))
+    assert exc.value.error == "invalid_scope"
+
+    # Read-only authorization succeeds, stays ["read"], and binds to /ro.
+    await provider.authorize(c, AuthorizationParams(
+        state="s", scopes=None, code_challenge="chal",
+        redirect_uri=CLAUDE_REDIRECT, redirect_uri_provided_explicitly=True,
+        resource="https://resource.example/mcp/ro",
+    ))
+    code_obj = next(iter(provider.store._codes.values()))
+    assert code_obj.scopes == ["read"]
+    assert code_obj.resource == "https://resource.example/mcp/ro"
+    pair = await provider.exchange_authorization_code(c, code_obj)
+    assert pair.scope == "read"
+    assert pair.refresh_token is not None
+
+    # /ro-bound token is rejected on full RW /mcp, accepted on /mcp/ro.
+    assert await provider.load_access_token(pair.access_token) is None
+    marker = MCP_READ_ONLY.set(True)
+    try:
+        loaded = await provider.load_access_token(pair.access_token)
+        assert loaded is not None
+        assert loaded.scopes == ["read"]
+        assert loaded.resource == "https://resource.example/mcp/ro"
+    finally:
+        MCP_READ_ONLY.reset(marker)
+
+    # Refresh keeps /ro audience and cannot escalate to propose.
+    rt = await provider.load_refresh_token(c, pair.refresh_token)
+    assert rt is not None
+    with pytest.raises(TokenError) as esc:
+        await provider.exchange_refresh_token(c, rt, ["read", "propose"])
+    assert esc.value.error == "invalid_scope"
+    rotated = await provider.exchange_refresh_token(c, rt, ["read"])
+    assert rotated.scope == "read"
+    assert await provider.load_access_token(rotated.access_token) is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("configured", "stored"),
+    [
+        ("https://resource.example/mcp", "https://resource.example/mcp/"),
+        ("https://resource.example/mcp/", "https://resource.example/mcp"),
+        ("https://resource.example/mcp", "https://resource.example/mcp/ro/"),
+    ],
+)
+async def test_refresh_token_exchange_normalizes_resource_url(configured: str, stored: str):
+    provider = VecgrepOAuthProvider(resource=configured)
+    c = _client()
+    await provider.register_client(c)
+    assert c.client_id is not None
+    rt = provider.store.issue_refresh_token(c.client_id, ["read"], resource=stored)
+    rotated = await provider.exchange_refresh_token(c, rt, ["read"])
+    assert rotated.access_token
+    assert rotated.scope == "read"

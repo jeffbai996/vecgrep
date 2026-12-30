@@ -223,6 +223,7 @@ def test_a_failing_resolver_leaves_the_audience_shared(monkeypatch):
 def test_the_rest_header_marks_only_api_reads_private():
     import asyncio
 
+    from vecgrep.backend.auth.ingress import PRIVATE_INGRESS
     from vecgrep.backend.auth.rest import RestAudienceMiddleware
     from vecgrep.backend.privacy import private_audience
     seen = []
@@ -230,14 +231,78 @@ def test_the_rest_header_marks_only_api_reads_private():
     async def app(scope, receive, send):
         seen.append(private_audience())
 
-    async def call(path, value):
+    async def call(path, value, *, peer="127.0.0.1", private_ingress=True, extra_headers=()):
         headers = [(b"x-vecgrep-audience", value)] if value is not None else []
-        await RestAudienceMiddleware(app)({"type": "http", "path": path, "headers": headers}, None, None)
+        headers.extend(extra_headers)
+        scope = {
+            "type": "http",
+            "path": path,
+            "headers": headers,
+            "client": (peer, 50000),
+        }
+        if private_ingress is not None:
+            scope[PRIVATE_INGRESS] = private_ingress
+        await RestAudienceMiddleware(app)(scope, None, None)
 
     for path, value in [("/api/search", b"private"), ("/api/search", b"shared"),
                         ("/api/search", None), ("/mcp/", b"private")]:
         asyncio.run(call(path, value))
     assert seen == [True, False, False, False]
+
+    # IPv6 exact loopback also works on private ingress.
+    seen.clear()
+    asyncio.run(call("/api/search", b"private", peer="::1"))
+    assert seen == [True]
+
+    # Spoofed/non-direct/proxied/public/cross-origin REST callers stay shared.
+    spoof_cases = [
+        {"peer": "192.0.2.10"},
+        {"peer": "127.0.0.2"},
+        {"private_ingress": False},
+        {"private_ingress": None},
+        {"extra_headers": [(b"x-forwarded-for", b"192.0.2.10")]},
+        {"extra_headers": [(b"forwarded", b"for=192.0.2.10")]},
+        {"extra_headers": [(b"x-forwarded-host", b"proxy.example")]},
+        {"extra_headers": [(b"x-forwarded-proto", b"https")]},
+        {"extra_headers": [(b"tailscale-user-login", b"owner@example.test")]},
+        {"extra_headers": [(b"tailscale-headers-info", b"https://tailscale.com/s/serve-headers")]},
+        {"extra_headers": [(b"tailscale-funnel-request", b"?1")]},
+        {"extra_headers": [(b"host", b"127.0.0.1:8765"), (b"origin", b"https://evil.example")]},
+    ]
+    for kwargs in spoof_cases:
+        seen.clear()
+        asyncio.run(call("/api/search", b"private", **kwargs))
+        assert seen == [False], f"Expected shared audience for {kwargs}"
+
+
+def test_rest_api_search_blocks_spoofed_private_audience_end_to_end(seeded, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from vecgrep.backend import config as cfg_mod
+    from vecgrep.backend.api import routes
+    from vecgrep.backend.main import create_app
+
+    monkeypatch.setenv("VECGREP_API_TOKEN", "t" * 40)
+    monkeypatch.setattr(cfg_mod, "_settings", None)
+    monkeypatch.setattr(routes, "_SERVICE", seeded)
+    auth = {"Authorization": "Bearer " + "t" * 40, "X-Vecgrep-Audience": "private"}
+    body = {"query": "walrus household plan", "corpus": "ext", "mode": "bm25", "rerank": False}
+    with TestClient(create_app(), base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as local:
+        direct_hits = local.post("/api/search", json=body, headers=auth).json()["hits"]
+        assert any("private-doc.md" in h["source_id"] for h in direct_hits)
+
+        proxied_hits = local.post(
+            "/api/search", json=body, headers={**auth, "X-Forwarded-For": "192.0.2.10"}
+        ).json()["hits"]
+        assert all("private-doc.md" not in h["source_id"] for h in proxied_hits)
+
+    with TestClient(create_app(), base_url="http://127.0.0.1:8765", client=("127.0.0.2", 50000)) as other_lo:
+        other_hits = other_lo.post("/api/search", json=body, headers=auth).json()["hits"]
+        assert all("private-doc.md" not in h["source_id"] for h in other_hits)
+
+    with TestClient(create_app(), base_url="http://127.0.0.1:8765", client=("192.0.2.20", 50000)) as remote:
+        remote_hits = remote.post("/api/search", json=body, headers=auth).json()["hits"]
+        assert all("private-doc.md" not in h["source_id"] for h in remote_hits)
 
 
 def test_the_owners_oauth_clients_are_a_private_audience(monkeypatch):

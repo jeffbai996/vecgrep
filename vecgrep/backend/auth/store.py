@@ -158,6 +158,7 @@ class TokenStore:
         self._clients: dict[str, OAuthClientInformationFull] = {}
         self._path = path
         self._loaded_mtime: float = 0.0
+        self._loaded_stat: tuple[int, int, int] | None = None
         self._default_resource = default_resource
         if google_registry_path is None and path:
             google_registry_path = os.environ.get(google_bearers.ENV_VAR) or None
@@ -171,13 +172,32 @@ class TokenStore:
         self._load()
 
     # ----- persistence -----
+    def _disk_stat(self) -> tuple[int, int, int] | None:
+        if not self._path:
+            return None
+        try:
+            st = os.stat(self._path)
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_ino, st.st_size)
+
+    def _sync_from_disk_unlocked(self) -> None:
+        """Reload persisted state when another process replaced the state file."""
+        if not self._path:
+            return
+        sig = self._disk_stat()
+        if sig is None:
+            return
+        if sig != self._loaded_stat:
+            self._load()
+
     def _load(self) -> None:
         with self._save_lock:
             if not self._path or not os.path.exists(self._path):
                 return
             try:
-                self._loaded_mtime = os.path.getmtime(self._path)
                 with open(self._path, encoding="utf-8") as fh:
+                    st = os.fstat(fh.fileno())
                     raw = json.load(fh)
                 access = {k: FamilyAccessToken.model_validate(v) for k, v in raw.get("access", {}).items()}
                 refresh = {k: ResourceRefreshToken.model_validate(v) for k, v in raw.get("refresh", {}).items()}
@@ -189,6 +209,8 @@ class TokenStore:
                 # a corrupt state file must not take the auth server down; it
                 # simply means every client re-approves once
                 return
+            self._loaded_stat = (st.st_mtime_ns, st.st_ino, st.st_size)
+            self._loaded_mtime = st.st_mtime
             self._access, self._refresh, self._clients = access, refresh, clients
             self._families, self._retired_legacy = families, retired
             changed = False
@@ -233,6 +255,7 @@ class TokenStore:
 
     def is_google_client(self, client_id: str | None) -> bool:
         with self._save_lock:
+            self._sync_from_disk_unlocked()
             return bool(client_id and _is_google_connector(self._clients.get(client_id)))
 
     def _access_ttl_for_client(self, client_id: str) -> int:
@@ -321,7 +344,9 @@ class TokenStore:
                 pass
             raise
         try:
-            self._loaded_mtime = os.path.getmtime(self._path)
+            st = os.stat(self._path)
+            self._loaded_stat = (st.st_mtime_ns, st.st_ino, st.st_size)
+            self._loaded_mtime = st.st_mtime
         except OSError:
             pass
 
@@ -383,6 +408,7 @@ class TokenStore:
         still waiting for approval."""
         assert info.client_id is not None
         with self._save_lock:
+            self._sync_from_disk_unlocked()
             unapproved = self._prune_unapproved_clients()
             if info.client_id not in self._clients and unapproved >= self._max_unapproved_clients:
                 raise RegistrationCapacityError("registration capacity reached")
@@ -417,10 +443,12 @@ class TokenStore:
 
     def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         with self._save_lock:
+            self._sync_from_disk_unlocked()
             return self._clients.get(client_id)
 
     def clients(self) -> dict[str, OAuthClientInformationFull]:
         with self._save_lock:
+            self._sync_from_disk_unlocked()
             return dict(self._clients)
 
     # ----- families -----
@@ -507,21 +535,15 @@ class TokenStore:
                            resource: str | None = None,
                            family: str | None = None) -> AccessToken:
         with self._save_lock:
+            self._sync_from_disk_unlocked()
             at = self._new_access(client_id, scopes, ttl_s, resource, family)
             self._save()
             return at
 
     def load_access_token(self, token: str) -> AccessToken | None:
         with self._save_lock:
+            self._sync_from_disk_unlocked()
             at = self._access.get(token)
-            if at is None and self._path and os.path.exists(self._path):
-                try:
-                    mtime = os.path.getmtime(self._path)
-                except OSError:
-                    mtime = self._loaded_mtime
-                if mtime != self._loaded_mtime:
-                    self._load()
-                    at = self._access.get(token)
             if at is not None and at.expires_at is not None and at.expires_at <= _now():
                 at = None   # another MCP may hold a longer-lived copy of this bearer
             if at is None:
@@ -562,6 +584,7 @@ class TokenStore:
                             family: str | None = None) -> RefreshToken:
         """Without a family this starts a new one, as an approval does."""
         with self._save_lock:
+            self._sync_from_disk_unlocked()
             if family is None or family not in self._families:
                 family = self._new_family(client_id)
             rt = self._new_refresh(client_id, scopes, ttl_s, resource, family)
@@ -572,6 +595,7 @@ class TokenStore:
                          resource: str | None = None) -> tuple[AccessToken, RefreshToken]:
         """An approval: a new family holding one access and one refresh token."""
         with self._save_lock:
+            self._sync_from_disk_unlocked()
             family = self._new_family(client_id)
             access_ttl = self._access_ttl_for_client(client_id)
             at = self._new_access(client_id, scopes, access_ttl, resource, family)
@@ -583,6 +607,7 @@ class TokenStore:
         """A retired token of this client revokes its family and loads as
         nothing."""
         with self._save_lock:
+            self._sync_from_disk_unlocked()
             rt = self._refresh.get(token)
             if rt is None:
                 self._revoke_if_replayed(client_id, token)
@@ -601,6 +626,7 @@ class TokenStore:
         revokes the family. A request for scopes beyond the token's consumes
         nothing."""
         with self._save_lock:
+            self._sync_from_disk_unlocked()
             old = self._refresh.get(token)
             if old is None:
                 self._revoke_if_replayed(client_id, token)
@@ -668,6 +694,7 @@ class TokenStore:
         refresh token carries the approval, so revoking one revokes its whole
         family; revoking an access token revokes only that token."""
         with self._save_lock:
+            self._sync_from_disk_unlocked()
             at = self._access.pop(token, None)
             if at is not None:
                 self._withdraw_google_bearers([at])
@@ -685,6 +712,7 @@ class TokenStore:
         the dicts count — they can't LOAD, and showing them beats hiding a
         pileup from the ops view."""
         with self._save_lock:
+            self._sync_from_disk_unlocked()
             by_client: dict[str, dict[str, int]] = {}
             for at in self._access.values():
                 by_client.setdefault(at.client_id, {"access": 0, "refresh": 0})
@@ -704,6 +732,7 @@ class TokenStore:
         """Kill every access + refresh token a client holds (the inventory
         panel's revoke button). Returns how many tokens died."""
         with self._save_lock:
+            self._sync_from_disk_unlocked()
             doomed_a = [t for t, at in self._access.items() if at.client_id == client_id]
             doomed_r = [t for t, rt in self._refresh.items() if rt.client_id == client_id]
             self._withdraw_google_bearers([self._access[t] for t in doomed_a])

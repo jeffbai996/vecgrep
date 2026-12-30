@@ -1,13 +1,13 @@
 """Host and write-boundary checks for the tokenless REST API."""
 from __future__ import annotations
 
-import ipaddress
 from typing import Any
 from urllib.parse import urlsplit
 
 from starlette.responses import PlainTextResponse
 
 from ..config import get_settings
+from .ingress import PRIVATE_INGRESS, has_exact_loopback_peer
 
 
 # These POST routes only query the index. All other unsafe REST methods change
@@ -16,8 +16,15 @@ _READ_ONLY_POST_PATHS = frozenset({
     "/api/search", "/api/timeline", "/api/incident", "/api/browse", "/api/compare",
 })
 _PROXY_TRANSIT_HEADERS = frozenset({
-    b"forwarded", b"x-forwarded-for", b"x-forwarded-host", b"tailscale-user-login",
+    b"forwarded",
+    b"x-forwarded-for",
+    b"x-forwarded-proto",
+    b"x-forwarded-host",
+    b"tailscale-user-login",
+    b"tailscale-headers-info",
+    b"tailscale-funnel-request",
 })
+_EXACT_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 def _tokenless_write(scope: dict) -> bool:
@@ -28,22 +35,19 @@ def _tokenless_write(scope: dict) -> bool:
 
 
 def _direct_local_request(scope: dict, host: str, *, api_port: int) -> bool:
-    if not _is_allowed_loopback_host(
+    if not _is_exact_loopback_host(
         host, api_port=api_port, scheme=scope.get("scheme", "http")
     ):
         return False
-    peer = (scope.get("client") or (None,))[0]
-    try:
-        if not ipaddress.ip_address(peer).is_loopback:
-            return False
-    except (ValueError, TypeError):
+    if not has_exact_loopback_peer(scope):
         return False
     return not any(
-        name.lower() in _PROXY_TRANSIT_HEADERS for name, _ in scope.get("headers", [])
+        bytes(name).lower() in _PROXY_TRANSIT_HEADERS
+        for name, _ in scope.get("headers", [])
     )
 
 
-def _is_allowed_loopback_host(
+def _is_exact_loopback_host(
     value: str, *, api_port: int, scheme: str
 ) -> bool:
     if not value or value != value.strip() or any(char.isspace() for char in value):
@@ -67,13 +71,13 @@ def _is_allowed_loopback_host(
     if request_port != api_port:
         return False
 
-    host = parsed.hostname.lower()
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+    return parsed.hostname.lower() in _EXACT_LOOPBACK_HOSTS
+
+
+def _is_allowed_loopback_host(
+    value: str, *, api_port: int, scheme: str
+) -> bool:
+    return _is_exact_loopback_host(value, api_port=api_port, scheme=scheme)
 
 
 class TokenlessRestHostMiddleware:
@@ -124,13 +128,36 @@ class TokenlessRestHostMiddleware:
 AUDIENCE_HEADER = b"x-vecgrep-audience"
 
 
+def _is_direct_loopback_rest_audience(scope: dict) -> bool:
+    """True only for an unproxied same-machine request on private ingress."""
+    if scope.get("type") != "http" or scope.get(PRIVATE_INGRESS) is not True:
+        return False
+    if not has_exact_loopback_peer(scope):
+        return False
+    raw_headers = scope.get("headers") or ()
+    headers = {bytes(name).lower(): bytes(value) for name, value in raw_headers}
+    if headers.keys() & _PROXY_TRANSIT_HEADERS:
+        return False
+    origin_raw = headers.get(b"origin")
+    if origin_raw is not None:
+        host_raw = headers.get(b"host", b"").decode("latin-1")
+        try:
+            oh = (urlsplit(origin_raw.decode("latin-1")).hostname or "").lower()
+            hh = (urlsplit("http://" + host_raw).hostname or "").lower()
+            if not oh or oh != hh:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
 class RestAudienceMiddleware:
-    """Mark a REST read private when the caller says its chat is private.
+    """Mark a REST read private when a direct local caller marks its chat private.
 
     The squad's context hooks run on this machine and know whether the chat
-    they serve is the owner's alone or shared with family. This covers ``/api``;
-    the MCP mount takes the same header only on a direct loopback request, and
-    otherwise decides its audience from the OAuth client.
+    they serve is the owner's alone or shared with family. This covers ``/api``
+    on direct unproxied loopback requests only; remote, proxied, and public
+    callers stay on the shared audience boundary.
     """
 
     def __init__(self, app: Any) -> None:
@@ -138,9 +165,16 @@ class RestAudienceMiddleware:
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         path = scope.get("path", "")
-        if scope.get("type") == "http" and (path == "/api" or path.startswith("/api/")):
-            values = [value.decode("latin-1").strip().lower()
-                      for name, value in scope.get("headers", []) if name.lower() == AUDIENCE_HEADER]
+        if (
+            scope.get("type") == "http"
+            and (path == "/api" or path.startswith("/api/"))
+            and _is_direct_loopback_rest_audience(scope)
+        ):
+            values = [
+                bytes(value).decode("latin-1").strip().lower()
+                for name, value in scope.get("headers", [])
+                if bytes(name).lower() == AUDIENCE_HEADER
+            ]
             if values == ["private"]:
                 from ..privacy import audience
                 with audience(private=True):

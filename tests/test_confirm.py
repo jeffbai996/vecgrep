@@ -1012,3 +1012,140 @@ def test_confirm_preserves_non_default_corpus_chunker(persistent_svc, vg_home):
     assert persistent_svc.registry.get("notes").chunker == "markdown_section"
     hits = persistent_svc.search("pegmatite crystals", "notes", top_k=5)
     assert any(proposal.doc_id in h.source_id for h in hits)
+
+
+def test_confirm_rejects_mismatched_corpus_without_bypassing_writethrough(
+    tmp_path, monkeypatch
+):
+    mirror_dir = tmp_path / "shared-memory"
+    mirror_dir.mkdir()
+    doc = mirror_dir / "memory-1.md"
+    doc.write_text("---\nid: memory-1\n---\n\noriginal mirror\n")
+    store = C.ProposalStore(tmp_path / "pending")
+    pr = P.propose(
+        "shared-memory",
+        "updated body",
+        mirror_dir,
+        edit_id="memory-1",
+        meta={"origin": "human"},
+    )
+    store.put(pr)
+    monkeypatch.setenv("VECGREP_WRITETHROUGH_SHARED_MEMORY", "/bin/true")
+
+    locked: list[str] = []
+
+    class RecordingLocks:
+        def write(self, name: str):
+            locked.append(name)
+            return FakeSvc()
+
+    svc = FakeSvc()
+    svc.locks = RecordingLocks()
+
+    with pytest.raises(C.ConfirmError, match="belongs to corpus"):
+        C.confirm(
+            pr.proposal_id,
+            store,
+            svc,
+            "notes",
+            tmp_path / "notes",
+            confirmed_by="owner",
+        )
+    assert locked == []
+    assert "original mirror" in doc.read_text()
+    assert store.get(pr.proposal_id) is not None
+
+
+def test_confirm_rejects_escaping_target_and_symlinks(tmp_path):
+    corpus_dir = tmp_path / "notes"
+    corpus_dir.mkdir()
+    outside = tmp_path / "outside.md"
+    outside.write_text("---\nid: notes-1\n---\n\nsensitive outside file\n")
+    store = C.ProposalStore(tmp_path / "pending")
+
+    # 1. Tampered proposal target_path outside corpus_dir.
+    tampered = P.Proposal(
+        proposal_id="prop-tampered",
+        doc_id="notes-1",
+        corpus="notes",
+        target_path=str(outside),
+        rendered="---\nid: notes-1\n---\n\noverwritten\n",
+        is_edit=True,
+        meta={"origin": "human"},
+    )
+    store.put(tampered)
+    with pytest.raises(C.ConfirmError, match="outside corpus dir"):
+        C.confirm("prop-tampered", store, FakeSvc(), "notes", corpus_dir, confirmed_by="owner")
+    assert "sensitive outside file" in outside.read_text()
+
+    # 2. Symlink placed inside corpus_dir pointing outside (edit + delete).
+    sym = corpus_dir / "notes-1.md"
+    sym.symlink_to(outside)
+    sym_edit = P.Proposal(
+        proposal_id="prop-sym-edit",
+        doc_id="notes-1",
+        corpus="notes",
+        target_path=str(sym),
+        rendered="---\nid: notes-1\n---\n\noverwritten\n",
+        is_edit=True,
+        meta={"origin": "human"},
+    )
+    store.put(sym_edit)
+    with pytest.raises(C.ConfirmError, match="symlink"):
+        C.confirm("prop-sym-edit", store, FakeSvc(), "notes", corpus_dir, confirmed_by="owner")
+    assert "sensitive outside file" in outside.read_text()
+
+    sym_del = P.Proposal(
+        proposal_id="prop-sym-del",
+        doc_id="notes-1",
+        corpus="notes",
+        target_path=str(sym),
+        rendered="# DELETE",
+        is_edit=False,
+        is_delete=True,
+        meta={"origin": "human"},
+    )
+    store.put(sym_del)
+    with pytest.raises(C.ConfirmError, match="symlink"):
+        C.confirm("prop-sym-del", store, FakeSvc(), "notes", corpus_dir, confirmed_by="owner")
+    assert sym.is_symlink() and outside.exists()
+
+    # 3. Symlink on absorbed merge doc is also rejected.
+    sym.unlink()
+    _seed(corpus_dir, "notes-1", "canonical")
+    (corpus_dir / "notes-2.md").symlink_to(outside)
+    merge_pr = P.Proposal(
+        proposal_id="prop-sym-merge",
+        doc_id="notes-1",
+        corpus="notes",
+        target_path=str(corpus_dir / "notes-1.md"),
+        rendered="---\nid: notes-1\n---\n\nmerged\n",
+        is_edit=True,
+        meta={"origin": "human"},
+        merge_absorbs=["notes-2"],
+    )
+    store.put(merge_pr)
+    with pytest.raises(C.ConfirmError, match="symlink"):
+        C.confirm("prop-sym-merge", store, FakeSvc(), "notes", corpus_dir, confirmed_by="owner")
+    assert outside.exists()
+
+
+def test_verify_searchable_rejects_prefix_substring_false_positive(tmp_path):
+    corpus_dir = tmp_path / "notes"
+    corpus_dir.mkdir()
+    target = corpus_dir / "note-1.md"
+
+    class _HitSvc:
+        def __init__(self, source_ids):
+            self._sids = source_ids
+
+        def search(self, _probe, corpus_name=None, top_k=10):
+            return [SimpleNamespace(source_id=s) for s in self._sids]
+
+    assert C._verify_searchable(_HitSvc([str(corpus_dir / "note-10.md")]), "notes", "note-1", "hello", target=target) is False
+    assert C._verify_searchable(_HitSvc(["note-10"]), "notes", "note-1", "hello", target=target) is False
+    assert C._verify_searchable(_HitSvc([str(tmp_path / "other" / "note-1.md")]), "notes", "note-1", "hello", target=target) is False
+    assert C._verify_searchable(_HitSvc([str(target)]), "notes", "note-1", "hello", target=target) is True
+    assert C._verify_searchable(_HitSvc(["note-1"]), "notes", "note-1", "hello", target=target) is True
+    assert C._verify_searchable(_HitSvc([str(corpus_dir / "note-10.md")]), "notes", "note-1", "hello") is False
+    assert C._verify_searchable(_HitSvc([str(target)]), "notes", "note-1", "hello") is True

@@ -44,14 +44,8 @@ from dataclasses import asdict
 from typing import Any, Literal
 from urllib.parse import parse_qsl
 
+from ..backend.auth.scopes import MCP_READ_ONLY as _MCP_READ_ONLY
 from ..backend.mutation import LockTimeout
-
-# Per-request read-only mode flag set when a caller reaches `/mcp/ro` or passes
-# `?mode=ro`. Read-only mode hides all mutating/propose tools from `tools/list`
-# and rejects any `tools/call` for them.
-_MCP_READ_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "vecgrep_mcp_read_only", default=False
-)
 
 BATCH_READ_TOOLS: tuple[str, ...] = (
     "browse",
@@ -922,6 +916,19 @@ def _run_batch_read(calls: list[dict[str, Any]] | Any) -> str:
             # One malformed sub-call must not abort the batch: record the error
             # for this entry and let the sibling calls still return results.
             return {"tool": tool_name, "result": {"error": str(exc)}}
+        except Exception as exc:  # noqa: BLE001 -- backend outages stay scoped to the failing sub-call
+            from ..backend.embed.base import EmbedBackendError
+            from ..backend.store.qdrant_store import SearchBackendError
+
+            if isinstance(exc, (EmbedBackendError, SearchBackendError)):
+                return {
+                    "tool": tool_name,
+                    "result": {
+                        "error": "Search dependency unavailable; retry the request.",
+                        "code": "search_unavailable",
+                    },
+                }
+            raise
         try:
             parsed: Any = json.loads(raw_text)
         except Exception:  # noqa: BLE001
@@ -1524,6 +1531,9 @@ def _run_temp_write(content: str, expires: str | None,
 
 def _run_temp_renew(doc_id: str, expires: str | None) -> str:
     """Move a temp doc's expiry to a new time (from now, under the same cap)."""
+    import errno
+
+    from ..backend.ingestion.adapters.base import AdapterError
     from ..backend.ingestion.adapters.markdown import parse_frontmatter
     from ..backend.write import proposal as _P
     from ..backend.write import temp as _T
@@ -1535,7 +1545,7 @@ def _run_temp_renew(doc_id: str, expires: str | None) -> str:
     assert corpus is not None
     # The id regex admits only one path-safe token, so no traversal out of
     # the temp corpus's own directory.
-    if not _P._ID_RE.match(doc_id or ""):
+    if not _P._ID_RE.fullmatch(doc_id or ""):
         return json.dumps({"error": f"{doc_id!r} is not a doc id."})
     try:
         at = _T.parse_expiry(expires)
@@ -1544,11 +1554,20 @@ def _run_temp_renew(doc_id: str, expires: str | None) -> str:
 
     svc = _svc()
     with svc.locks.write(corpus):
-        target = _write_dir(corpus) / f"{doc_id}.md"
-        if not target.is_file():
-            return json.dumps({"error": f"{doc_id!r} not found in the temp corpus."})
-        text = target.read_text(encoding="utf-8")
-        meta = parse_frontmatter(text)
+        svc._recover_corpus_locked(corpus)
+        try:
+            target = _direct_edit_target(_write_dir(corpus), doc_id)
+            text = _read_nofollow(target)
+        except (OSError, ValueError) as exc:
+            if getattr(exc, "errno", None) == errno.ENOENT:
+                return json.dumps({"error": f"{doc_id!r} not found in the temp corpus."})
+            return json.dumps({
+                "error": f"{doc_id!r} is not an editable file in the temp corpus: {exc}"
+            })
+        try:
+            meta = dict(parse_frontmatter(text) or {})
+        except AdapterError as exc:
+            return json.dumps({"error": f"invalid frontmatter: {exc}"})
         meta["expires_at"] = at.isoformat()
         try:
             rendered = _P.render_doc(doc_id, _P._body_of(text), meta)
@@ -2698,7 +2717,7 @@ _READ_ONLY_MCP_TOOLS = frozenset({
 })
 
 
-def _offload_sync_tools(fmcp: Any) -> None:
+def _offload_sync_tools(fmcp: Any, *, translate_errors: bool = False) -> None:
     """Make `@fmcp.tool` register synchronous bodies as coroutines.
 
     The MCP SDK runs a tool that is not a coroutine INLINE on the asyncio
@@ -2724,6 +2743,12 @@ def _offload_sync_tools(fmcp: Any) -> None:
     read-only MCP tools share a bounded read gate (`MCP_READ_GATE_SLOTS`,
     default 6) so a slow cross-corpus search does not block `list_corpora`,
     `get_chunk`, or concurrent searches.
+
+    When `translate_errors=True` (used by `build_http_app`), expected domain
+    and backend errors (`CorpusError`, `ValueError`, `EmbedBackendError`,
+    `SearchBackendError`, `LockTimeout`, and gate timeouts) are converted to
+    MCP `ToolError` so MCP 2.1.1 preserves actionable error details instead of
+    wrapping them in opaque `UnexpectedToolError` tracebacks.
     """
     import functools
     import inspect as _inspect
@@ -2765,14 +2790,35 @@ def _offload_sync_tools(fmcp: Any) -> None:
                 with anyio.move_on_after(MCP_GATE_WAIT_S) as scope:
                     await gate.acquire()
                 if scope.cancelled_caught:
-                    raise ToolBusyError(
+                    busy_msg = (
                         f"vecgrep is busy: no tool slot within "
                         f"{MCP_GATE_WAIT_S:.0f}s. Retry, or scope the call to "
                         f"one corpus."
                     )
+                    if translate_errors:
+                        from mcp.server.mcpserver.exceptions import ToolError
+
+                        raise ToolError(busy_msg)
+                    raise ToolBusyError(busy_msg)
                 try:
                     return await anyio.to_thread.run_sync(
                         functools.partial(fn, **call))
+                except Exception as exc:
+                    if not translate_errors:
+                        raise
+                    from mcp.server.mcpserver.exceptions import ToolError
+
+                    from ..backend.embed.base import EmbedBackendError
+                    from ..backend.store.corpora import CorpusError
+                    from ..backend.store.qdrant_store import SearchBackendError
+
+                    if isinstance(exc, (EmbedBackendError, SearchBackendError, LockTimeout)):
+                        raise ToolError(
+                            "Search dependency unavailable; retry the request."
+                        ) from exc
+                    if isinstance(exc, (CorpusError, ValueError)):
+                        raise ToolError(str(exc)) from exc
+                    raise
                 finally:
                     gate.release()
 
@@ -3495,7 +3541,7 @@ class _McpBrowserCors:
             allow_origins=origins,
             allow_methods=["GET", "POST", "DELETE"],
             allow_headers=["Authorization", "Content-Type", "MCP-Protocol-Version",
-                           "MCP-Method", "Mcp-Session-Id", "Last-Event-ID"],
+                           "MCP-Method", "MCP-Name", "Mcp-Session-Id", "Last-Event-ID"],
             expose_headers=["WWW-Authenticate", "Mcp-Session-Id", "MCP-Protocol-Version"],
         )
 
@@ -3562,6 +3608,42 @@ def _log_mcp_400_send(scope: dict, send: Any) -> Any:
     return _send
 
 
+def _is_cross_origin_mcp(scope: dict) -> bool:
+    headers = {bytes(k).lower(): bytes(v).decode("latin-1") for k, v in (scope.get("headers") or [])}
+    origin = headers.get(b"origin")
+    if origin is None:
+        return False
+    host = headers.get(b"host", "")
+    from urllib.parse import urlsplit as _urlsplit
+    try:
+        oh = (_urlsplit(origin).hostname or "").lower()
+        hh = (_urlsplit("http://" + host).hostname or "").lower()
+        return not oh or oh != hh
+    except ValueError:
+        return True
+
+
+class _McpDirectAudience:
+    """Honor X-Vecgrep-Audience: private on direct unproxied loopback /mcp when OAuth is off."""
+
+    def __init__(self, app: Any) -> None:
+        self._app = app
+        self.router = app.router
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if (
+            not _is_cross_origin_mcp(scope)
+            and _is_direct_loopback_mcp(scope)
+            and _claims_private_audience(scope)
+        ):
+            from ..backend.privacy import audience
+
+            with audience(private=True):
+                await self._app(scope, receive, send)
+            return
+        await self._app(scope, receive, send)
+
+
 class _McpOAuthBoundary:
     """Dispatch direct-loopback MCP to the shared raw handler, else OAuth.
 
@@ -3582,18 +3664,7 @@ class _McpOAuthBoundary:
         self.router = secured_app.router
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
-        headers = {k.lower(): v.decode("latin-1") for k, v in (scope.get("headers") or [])}
-        origin = headers.get(b"origin")
-        host = headers.get(b"host", "")
-        cross_origin = False
-        if origin is not None:
-            from urllib.parse import urlsplit as _urlsplit
-            try:
-                oh = (_urlsplit(origin).hostname or "").lower()
-                hh = (_urlsplit("http://" + host).hostname or "").lower()
-                cross_origin = not oh or oh != hh
-            except ValueError:
-                cross_origin = True
+        cross_origin = _is_cross_origin_mcp(scope)
         direct = (not cross_origin) and _is_direct_loopback_mcp(scope)
         trusted = direct or (
             (not cross_origin)
@@ -3678,7 +3749,7 @@ def build_http_app(
 
     fmcp_kwargs["icons"] = _server_icons()
     fmcp = MCPServer("vecgrep", **fmcp_kwargs)
-    _offload_sync_tools(fmcp)
+    _offload_sync_tools(fmcp, translate_errors=True)
     from . import call_log
     call_log.install(fmcp)
     transport_security = _mcp_transport_security(
@@ -4261,6 +4332,8 @@ def build_http_app(
                 direct_app,
                 tailscale_identity_bypass=oauth_tailscale_identity_bypass,
             )
+    else:
+        browser_app = _McpDirectAudience(http_app)
     # Both ingress paths share this SDK handler. Its close() lets each
     # subscription flush queued notifications and its final JSON-RPC result.
     listen = fmcp.session_manager.app.get_request_handler("subscriptions/listen")

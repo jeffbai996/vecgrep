@@ -269,20 +269,29 @@ def create_app() -> FastAPI:
             from ..mcp.server import _shared_provider
             resolved = await resolve_authorization(next_target, _shared_provider())
             q = {key: [value] for key, value in resolved["query"].items()}
-            from .auth.scopes import UnsupportedScope, effective_scopes
+            from .auth.scopes import (
+                VALID_SCOPES,
+                UnsupportedScope,
+                effective_scopes,
+                is_ro_resource,
+            )
 
+            name = resolved["client"]
+            resource_raw = (q.get("resource") or [""])[0]
+            read_only_resource = is_ro_resource(resource_raw)
             requested = (
                 [x for x in q["scope"][0].split() if x]
                 if "scope" in q else None
             )
             try:
-                scopes = effective_scopes(requested)
+                scopes = effective_scopes(
+                    requested,
+                    valid_scopes=("read",) if read_only_resource else VALID_SCOPES,
+                )
             except UnsupportedScope:
                 # The SDK will reject the authorize request. Do not present an
                 # unsupported permission as something the owner can grant.
                 scopes = []
-            name = resolved["client"]
-            resource_raw = (q.get("resource") or [""])[0]
             resource_path = urlsplit(resource_raw).path.rstrip("/")
             if resource_path.endswith("/ro"):
                 resource_path = resource_path[:-3].rstrip("/")
@@ -296,7 +305,13 @@ def create_app() -> FastAPI:
                     if sep and suffix and label and resource_path.endswith(suffix.strip().rstrip("/")):
                         service = label.strip()
                         break
-            return {**resolved, "client": name, "scopes": scopes, "service": service}
+            return {
+                **resolved,
+                "client": name,
+                "scopes": scopes,
+                "service": service,
+                "read_only_resource": read_only_resource,
+            }
 
         _SCOPE_COPY = {
             "read": ("Search and read", "your indexed corpora"),
@@ -330,7 +345,11 @@ def create_app() -> FastAPI:
                 }
             )
             display_scopes = ctx.get("scopes", ["read"])
-            expand_access = raw_service == "vecgrep" and display_scopes == ["read"]
+            expand_access = (
+                raw_service == "vecgrep"
+                and not ctx.get("read_only_resource")
+                and display_scopes == ["read"]
+            )
             if expand_access:
                 display_scopes = ["read", "propose"]
             rows = "".join(
@@ -649,7 +668,11 @@ h1, p.sub {{ overflow-wrap: anywhere; }} input[type="password"] {{ font-size: 16
                     tailnet_login=tailnet_login,
                 )
             if access == "read-write":
-                if ctx.get("service") != "vecgrep" or ctx.get("scopes") != ["read"]:
+                if (
+                    ctx.get("service") != "vecgrep"
+                    or ctx.get("read_only_resource")
+                    or ctx.get("scopes") != ["read"]
+                ):
                     raise invalid_request()
                 from .auth.scopes import approve_write_request
                 from ..mcp.server import _shared_provider

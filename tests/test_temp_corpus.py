@@ -248,3 +248,43 @@ def test_temp_write_and_renew_preserve_non_default_corpus_chunker(
     renewed = json.loads(S._run_temp_renew(written["doc_id"], "5d"))
     assert renewed.get("renewed") is True, renewed
     assert "index not refreshed" not in renewed["status"]
+
+
+def test_renew_rejects_symlink_trailing_newline_and_runs_recovery(
+    temp_env, tmp_path, monkeypatch
+):
+    from vecgrep.mcp import server as S
+
+    outside = tmp_path / "outside-secret.md"
+    outside.write_text("---\nid: temp-sym1\n---\n\ndo not touch\n", encoding="utf-8")
+    temp_dir = temp_env / "write" / "temp"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    (temp_dir / "temp-sym1.md").symlink_to(outside)
+
+    sym_res = json.loads(S._run_temp_renew("temp-sym1", expires="5d"))
+    assert "error" in sym_res
+    assert "do not touch" in outside.read_text(encoding="utf-8")
+    assert "expires_at" not in outside.read_text(encoding="utf-8")
+
+    valid_id = json.loads(S._run_temp_write("fresh note", expires="1h"))["doc_id"]
+    nl_res = json.loads(S._run_temp_renew(f"{valid_id}\n", expires="5d"))
+    assert "error" in nl_res
+
+    svc = S._svc()
+    events: list[tuple[str, str]] = []
+    orig_recover = svc._recover_corpus_locked
+    orig_target = S._direct_edit_target
+
+    def spy_recover(corpus_name: str):
+        events.append(("recover", corpus_name))
+        return orig_recover(corpus_name)
+
+    def spy_target(corpus_dir, doc_id: str):
+        events.append(("target", doc_id))
+        return orig_target(corpus_dir, doc_id)
+
+    monkeypatch.setattr(svc, "_recover_corpus_locked", spy_recover)
+    monkeypatch.setattr(S, "_direct_edit_target", spy_target)
+    ok_res = json.loads(S._run_temp_renew(valid_id, expires="5d"))
+    assert ok_res.get("renewed") is True
+    assert events[:2] == [("recover", "temp"), ("target", valid_id)]

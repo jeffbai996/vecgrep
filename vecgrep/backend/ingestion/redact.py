@@ -55,13 +55,19 @@ _NAMED_FIELD = (
     r"TOTP_SECRET|TOTP_SEED|TWO_FACTOR_SECRET|OTP_SECRET|MFA_SECRET|"
     r"IBC_PASSWORD|IBKR_PASSWORD|IB_PASSWORD"
 )
+# Quoted values may contain spaces, punctuation, or escaped quotes on one line;
+# unquoted values allow internal ',', ';', and '\' while leaving trailing ','
+# or ';' syntax delimiters intact so code expressions do not false-positive.
+_VALUE_BRANCHES = (
+    r'(?:"(?P<dval>(?:[^"\\\r\n]|\\.)+)"'
+    r"|'(?P<sval>[^'\r\n]+)'"
+    r"|(?P<uval>[^\s'\"`#\)\]},;](?:[^\s'\"`#\)\]}]*[^\s'\"`#\)\]},;])?))"
+)
 _NAMED_CREDENTIAL_RE = re.compile(
     r"(?<![A-Za-z0-9_])"
     rf"(?P<key>{_NAMED_FIELD})"
     r"(?P<sep>\s*[:=]\s*)"
-    r"(?P<quote>['\"]?)"
-    r"(?P<val>[^\s'\"`#;\\,\)\]}]+)"
-    r"(?P=quote)",
+    + _VALUE_BRANCHES,
     re.IGNORECASE,
 )
 
@@ -76,9 +82,7 @@ _ENV_CREDENTIAL_RE = re.compile(
     r"(?<![A-Za-z0-9_])"
     rf"(?P<key>{_ENV_FIELD})"
     r"(?P<sep>\s*=\s*)"
-    r"(?P<quote>['\"]?)"
-    r"(?P<val>[^\s'\"`#;\\,\)\]}]+)"
-    r"(?P=quote)"
+    + _VALUE_BRANCHES
 )
 
 _PLACEHOLDERS = frozenset({
@@ -127,9 +131,10 @@ _PLACEHOLDER_PREFIXES = (
 
 
 def _is_placeholder_or_code(value: str) -> bool:
-    if len(value) < 4:
+    stripped = value.strip()
+    if len(stripped) < 4:
         return True
-    low = value.lower()
+    low = stripped.lower()
     if low in _PLACEHOLDERS:
         return True
     if low.startswith(_PLACEHOLDER_PREFIXES):
@@ -137,14 +142,20 @@ def _is_placeholder_or_code(value: str) -> bool:
     if "redacted" in low:
         return True
     # Dotted identifier or function call in source code (e.g. cfg.totp_secret).
-    return bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+", value))
+    return bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+", stripped))
 
 
 def _mask_kv(match: re.Match[str]) -> str:
-    val = match.group("val")
+    dval = match.group("dval")
+    sval = match.group("sval")
+    if dval is not None:
+        quote, val = '"', dval
+    elif sval is not None:
+        quote, val = "'", sval
+    else:
+        quote, val = "", match.group("uval")
     if _is_placeholder_or_code(val):
         return match.group(0)
-    quote = match.group("quote")
     return f"{match.group('key')}{match.group('sep')}{quote}{REDACTION_MASK}{quote}"
 
 
@@ -201,26 +212,45 @@ def _metadata_value(value: Any, *, sensitive: bool = False) -> Any:
 
 def _mask_frontmatter(text: str, meta: dict) -> str:
     # The flat frontmatter parser also lifts indented fields into metadata.
-    # Mask both representations, including duplicate and multiline values.
+    # Mask both representations, including duplicate and multiline values, and
+    # still mask sensitive lines through EOF when the closing fence is missing.
     end = text.find("\n---", 3)
-    if end < 0:
-        return text
+    closed = end >= 0
+    head = text[:end] if closed else text
+    tail = text[end:] if closed else ""
     safe = []
     sensitive_indent = None
-    for line in text[:end].split("\n"):
-        key, sep, _ = line.partition(":")
+    unclosed_flow = False
+    for line in head.split("\n"):
+        key, sep, val_part = line.partition(":")
         indent = len(line) - len(line.lstrip())
+        stripped = line.strip()
         if sensitive_indent is not None:
-            if indent > sensitive_indent or not (sep and key.strip().isidentifier()):
+            if closed:
+                is_continuation = indent > sensitive_indent or not (sep and key.strip().isidentifier())
+            else:
+                is_continuation = indent > sensitive_indent or (
+                    unclosed_flow and bool(stripped) and not (sep and key.strip().isidentifier())
+                )
+            if is_continuation:
                 if sep and key.strip() in meta and key.strip() not in {"adapter", "path"}:
                     meta[key.strip()] = REDACTION_MASK
+                if not closed and unclosed_flow and stripped in {"]", "}", '"', "'"}:
+                    unclosed_flow = False
                 continue
             sensitive_indent = None
+            unclosed_flow = False
         if sep and _sensitive_key(key.strip()):
             sensitive_indent = indent
+            v = val_part.strip()
+            unclosed_flow = (
+                (not v)
+                or v[0] in "|>[{"
+                or (v[0] in "'\"" and (len(v) == 1 or not v.endswith(v[0])))
+            )
             line = f"{key}: {REDACTION_MASK}"
         safe.append(line)
-    return "\n".join(safe) + text[end:]
+    return "\n".join(safe) + tail
 
 
 def redact_document(doc: Document) -> Document:

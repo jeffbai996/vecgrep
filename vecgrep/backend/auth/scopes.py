@@ -1,14 +1,36 @@
 """One OAuth scope policy for registration, consent, and token issuance."""
 from __future__ import annotations
 
+import contextvars
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
+from urllib.parse import parse_qsl, urlsplit
 
 if TYPE_CHECKING:
     from mcp.server.auth.provider import OAuthAuthorizationServerProvider
 
 VALID_SCOPES = ("read", "propose")
 DEFAULT_SCOPES = ("read",)
+
+# Per-request read-only mode flag set when a caller reaches `/mcp/ro` or passes
+# `?mode=ro`. Shared by the MCP HTTP wrapper and OAuth token verifier so
+# `/mcp/ro`-bound tokens can authenticate only on read-only endpoints.
+MCP_READ_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "vecgrep_mcp_read_only", default=False
+)
+
+
+def is_ro_resource(resource: str | None) -> bool:
+    """True when an OAuth resource indicator targets the read-only MCP endpoint."""
+    if not resource:
+        return False
+    parsed = urlsplit(str(resource))
+    if parsed.path.rstrip("/").endswith("/ro"):
+        return True
+    return any(
+        k == "mode" and v.lower() in ("ro", "readonly", "read_only", "read-only")
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+    )
 
 
 class UnsupportedScope(ValueError):
@@ -50,6 +72,8 @@ async def approve_write_request(target: str, provider: OAuthAuthorizationServerP
     from .redirects import authorization_query, invalid_request
 
     values = authorization_query(target)
+    if is_ro_resource(values.get("resource")):
+        raise invalid_request()
     client = await provider.get_client(values["client_id"])
     if client is None or effective_scopes(values.get("scope", "").split()) != ["read"]:
         raise invalid_request()

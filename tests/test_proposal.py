@@ -35,9 +35,16 @@ def test_delete_accepts_hash_id(tmp_path):
 def test_traversal_still_rejected(tmp_path):
     import pytest
     _seed(tmp_path, "task-a1b2c")
-    for bad in ("../evil", "task-a.b", "task-a/b", "task-A1"):
+    _seed(tmp_path, "task-d3e4f")
+    for bad in ("../evil", "task-a.b", "task-a/b", "task-A1", "task-a1b2c\n"):
         with pytest.raises(P.ProposalError):
             P.propose("task", "x", tmp_path, edit_id=bad)
+        with pytest.raises(P.ProposalError):
+            P.propose_delete("task", bad, tmp_path)
+    with pytest.raises(P.ProposalError):
+        P.propose_merge("task", ["task-a1b2c\n", "task-d3e4f"], "merged", tmp_path)
+    with pytest.raises(P.ProposalError):
+        P.propose_merge("task", ["task-a1b2c", "task-d3e4f\n"], "merged", tmp_path)
 
 # ── test_doc_id_format ──
 

@@ -416,6 +416,123 @@ def test_mcp_http_accepts_2026_07_28_initialize_and_probe_without_400(
     assert not any("mcp_400" in rec.message for rec in caplog.records)
 
 
+def test_mcp_http_tools_preserve_actionable_tool_errors_without_unexpected_tracebacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from vecgrep.backend.mutation import LockTimeout
+    from vecgrep.backend.store.qdrant_store import SearchBackendError
+
+    svc, embedder = _setup_service(tmp_path, monkeypatch)
+    doc = tmp_path / "sample.md"
+    doc.write_text("# Sample\n\nIndexed text for MCP HTTP error tests.\n", encoding="utf-8")
+    svc.index(str(doc), "notes")
+
+    app = create_app()
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+
+    with caplog.at_level(logging.ERROR), TestClient(
+        app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)
+    ) as client:
+        # 1. CorpusError preserves the missing corpus detail (not opaque UnexpectedToolError).
+        missing = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "search", "arguments": {"query": "test", "corpus": "no-such-corpus"}},
+            },
+        )
+        assert missing.status_code == 200
+        missing_res = missing.json()["result"]
+        assert missing_res["isError"] is True
+        assert "no-such-corpus" in missing_res["content"][0]["text"]
+
+        # 2. ValueError preserves the actionable validation error.
+        bad_mode = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "search", "arguments": {"query": "test", "corpus": "notes", "mode": "bogus"}},
+            },
+        )
+        assert bad_mode.status_code == 200
+        bad_mode_res = bad_mode.json()["result"]
+        assert bad_mode_res["isError"] is True
+        assert "bogus" in bad_mode_res["content"][0]["text"].lower() or "mode" in bad_mode_res["content"][0]["text"].lower()
+
+        # 3. EmbedBackendError surfaces safe actionable message without leaking internal URLs.
+        embedder.fail_now = True
+        outage = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {"name": "search", "arguments": {"query": "indexed", "corpus": "notes", "mode": "vector"}},
+            },
+        )
+        assert outage.status_code == 200
+        outage_res = outage.json()["result"]
+        assert outage_res["isError"] is True
+        assert "Search dependency unavailable" in outage_res["content"][0]["text"]
+        assert "simulated embedding backend outage" not in outage_res["content"][0]["text"]
+
+        # 4. batch_read isolates EmbedBackendError per sub-call so sibling calls still succeed.
+        batch_outage = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "batch_read",
+                    "arguments": {
+                        "calls": [
+                            {"tool": "list_aliases", "arguments": {}},
+                            {"tool": "search", "arguments": {"query": "indexed", "corpus": "notes", "mode": "vector"}},
+                        ]
+                    },
+                },
+            },
+        )
+        assert batch_outage.status_code == 200
+        batch_payload = json.loads(batch_outage.json()["result"]["content"][0]["text"])
+        assert batch_payload["results"][1]["result"]["code"] == "search_unavailable"
+        embedder.fail_now = False
+
+        # 5. SearchBackendError and LockTimeout both convert to clean ToolError.
+        for exc_obj in (SearchBackendError("qdrant internal"), LockTimeout("lock busy")):
+            monkeypatch.setattr(svc, "search_with_diagnostics", lambda *_a, _e=exc_obj, **_k: (_ for _ in ()).throw(_e))
+            resp = client.post(
+                "/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 14,
+                    "method": "tools/call",
+                    "params": {"name": "search", "arguments": {"query": "indexed", "corpus": "notes"}},
+                },
+            )
+            assert resp.status_code == 200
+            res = resp.json()["result"]
+            assert res["isError"] is True
+            assert "Search dependency unavailable" in res["content"][0]["text"]
+
+    assert not any("unexpected exception" in rec.message.lower() for rec in caplog.records)
+
+
 
 
 

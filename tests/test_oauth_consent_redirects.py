@@ -118,6 +118,41 @@ def test_write_choice_without_owner_approval_does_not_expand_registration(client
     assert _shared_provider().store.get_client(cid).scope == "read"
 
 
+def test_ro_resource_unlock_disables_write_expansion_and_blocks_forged_read_write(client) -> None:
+    cid = register(client, ["https://client.example/callback"])
+    ro_resource = "https://example.com:10000/mcp/ro"
+    request = target(cid) + "&" + urlencode({"resource": ro_resource})
+    response, fields = page(client, request)
+    assert "Search and read" in response.text
+    assert "Save and edit notes" not in response.text
+    assert 'name="access" value="read-write"' not in response.text
+
+    forged = client.post("/oauth/unlock", data={
+        **fields, "token": APPROVAL, "access": "read-write",
+    }, follow_redirects=False)
+    assert forged.status_code == 400
+    from vecgrep.mcp.server import _shared_provider
+    assert _shared_provider().store.get_client(cid).scope == "read"
+
+    # Legitimate read-only approval completes with strictly read scope.
+    approved = client.post("/oauth/unlock", data={
+        **fields, "token": APPROVAL,
+    }, follow_redirects=False)
+    assert approved.status_code == 303
+    authorized = client.get(local(request), follow_redirects=False)
+    assert authorized.status_code == 302
+    code = parse_qs(urlsplit(authorized.headers["location"]).query)["code"][0]
+    token = client.post("/token", data={
+        "grant_type": "authorization_code",
+        "client_id": cid,
+        "code": code,
+        "code_verifier": "v" * 64,
+    })
+    assert token.status_code == 200, token.text
+    assert token.json()["scope"] == "read"
+    assert _shared_provider().store.get_client(cid).scope == "read"
+
+
 @pytest.mark.parametrize(
     "redirect",
     [

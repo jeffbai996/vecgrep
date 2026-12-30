@@ -26,7 +26,13 @@ from .redirects import (
     resolve_redirect,
     validate_redirect_uri,
 )
-from .scopes import VALID_SCOPES, UnsupportedScope, effective_scopes
+from .scopes import (
+    MCP_READ_ONLY,
+    VALID_SCOPES,
+    UnsupportedScope,
+    effective_scopes,
+    is_ro_resource,
+)
 from .store import _ACCESS_TTL_S, RegistrationCapacityError, TokenStore, _is_google_connector
 
 
@@ -122,6 +128,8 @@ class VecgrepOAuthProvider(OAuthAuthorizationServerProvider):
             # RFC 8707 names this invalid_target, but the SDK validates error
             # codes against a list without it and would answer server_error.
             raise AuthorizeError("invalid_request", "wrong OAuth resource")
+        requested_resource = str(params.resource) if params.resource else None
+        is_ro = is_ro_resource(requested_resource)
         raw_scopes = params.scopes
         if _is_google_connector(client) and raw_scopes:
             mapped = [
@@ -130,14 +138,30 @@ class VecgrepOAuthProvider(OAuthAuthorizationServerProvider):
                 if s != "offline_access"
             ]
             raw_scopes = list(dict.fromkeys(mapped)) or ["read"]
+        allowed_scopes = (
+            [s for s in self.valid_scopes if s == "read"]
+            if is_ro
+            else self.valid_scopes
+        )
         try:
             scopes = effective_scopes(
                 raw_scopes,
-                valid_scopes=self.valid_scopes,
+                valid_scopes=allowed_scopes,
             )
         except UnsupportedScope as exc:
             raise AuthorizeError("invalid_scope", str(exc)) from exc
-        target_resource = self.resource if (allow_ro or allow_sibling) else (params.resource or self.resource)
+        if is_ro:
+            target_resource = (
+                f"{self.resource.rstrip('/')}/ro"
+                if self.resource
+                else requested_resource
+            )
+        else:
+            target_resource = (
+                self.resource
+                if (allow_ro or allow_sibling)
+                else (params.resource or self.resource)
+            )
         code = self.store.issue_authorization_code(
             client_id=client.client_id,
             scopes=scopes,
@@ -190,17 +214,27 @@ class VecgrepOAuthProvider(OAuthAuthorizationServerProvider):
     ) -> OAuthToken:
         assert client.client_id is not None
         resource = getattr(refresh_token, "resource", None)
-        if self.resource and resource != self.resource:
-            from mcp.server.auth.provider import TokenError
+        is_ro = is_ro_resource(resource)
+        if self.resource:
+            expected_resource = (
+                f"{self.resource.rstrip('/')}/ro" if is_ro else self.resource
+            )
+            if not _matches_token_resource(resource, expected_resource):
+                from mcp.server.auth.provider import TokenError
 
-            raise TokenError("invalid_grant", "refresh grant has no matching resource")
+                raise TokenError("invalid_grant", "refresh grant has no matching resource")
         # Reject before minting; filtering an invalid request must never renew
         # the original authority. Successor refresh grants stay narrowed too.
+        allowed_scopes = (
+            [s for s in self.valid_scopes if s == "read"]
+            if is_ro
+            else self.valid_scopes
+        )
         granted = list(scopes or refresh_token.scopes)
         if (
             not granted
             or not set(granted).issubset(refresh_token.scopes)
-            or not set(granted).issubset(self.valid_scopes)
+            or not set(granted).issubset(allowed_scopes)
         ):
             from mcp.server.auth.provider import TokenError
 
@@ -221,7 +255,16 @@ class VecgrepOAuthProvider(OAuthAuthorizationServerProvider):
         at = self.store.load_access_token(token)
         if at is None:
             return None
-        if self.resource and not _matches_token_resource(at.resource, self.resource):
+        if self.resource:
+            if _matches_token_resource(at.resource, self.resource):
+                return at
+            ro_resource = f"{self.resource.rstrip('/')}/ro"
+            if (
+                MCP_READ_ONLY.get()
+                and _matches_token_resource(at.resource, ro_resource)
+                and set(at.scopes).issubset({"read"})
+            ):
+                return at
             return None
         return at
 

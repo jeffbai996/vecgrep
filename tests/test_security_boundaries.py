@@ -301,6 +301,46 @@ def test_loopback_admin_allows_headerless_cli_and_same_origin_browser(vg_home):
     assert response.status_code == 200
 
 
+@pytest.mark.parametrize(
+    ("peer", "headers"),
+    [
+        ("127.0.0.2", {}),
+        ("127.0.0.1", {"Host": "127.0.0.1:9999"}),
+        ("127.0.0.1", {"X-Forwarded-For": "192.0.2.10"}),
+        ("127.0.0.1", {"Forwarded": "for=192.0.2.10"}),
+        ("127.0.0.1", {"X-Forwarded-Host": "proxy.example"}),
+        ("127.0.0.1", {"Tailscale-User-Login": "owner@example.test"}),
+        ("127.0.0.1", {"Tailscale-Funnel-Request": "?1"}),
+        ("127.0.0.1", {"Tailscale-Headers-Info": "https://tailscale.com/s/serve-headers"}),
+    ],
+)
+def test_proxied_or_non_exact_loopback_cannot_bypass_admin_auth(
+    vg_home, monkeypatch, peer: str, headers: dict[str, str]
+):
+    admin_token = "b" * 40
+    monkeypatch.setenv("VECGREP_API_TOKEN", "a" * 40)
+    monkeypatch.setenv("VECGREP_ADMIN_TOKEN", admin_token)
+    monkeypatch.setattr(cfg_mod, "_settings", None)
+    with TestClient(
+        create_app(),
+        base_url="http://127.0.0.1:8765",
+        client=(peer, 50000),
+    ) as client:
+        denied_get = client.get("/api/admin/config", headers=headers)
+        denied_patch = client.patch(
+            "/api/admin/config",
+            headers=headers,
+            json={"values": {"default_top_k": 9}},
+        )
+        allowed = client.get(
+            "/api/admin/config",
+            headers={**headers, "Authorization": f"Bearer {admin_token}"},
+        )
+    assert denied_get.status_code == 401
+    assert denied_patch.status_code == 401
+    assert allowed.status_code == 200
+
+
 def test_runtime_home_is_private_under_permissive_umask(tmp_path, monkeypatch):
     home = tmp_path / "private-vecgrep"
     monkeypatch.setenv("VECGREP_HOME", str(home))

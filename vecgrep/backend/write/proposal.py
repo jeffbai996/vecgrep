@@ -34,7 +34,7 @@ SOURCE_KINDS = ("insight", "fact", "correction", "journal", "decision",
 # (mirror corpora whose upstream store uses hash ids). Either way a single
 # path-safe token — no dots or separators — so the corpus-boundary guard
 # (no traversal via edit_id/delete_id) holds unchanged.
-_ID_RE = re.compile(r"^[a-z][a-z0-9_]*-([a-z0-9]+)$")
+_ID_RE = re.compile(r"^[a-z][a-z0-9_]*-([a-z0-9]+)\Z")
 
 FRONTMATTER_FIELDS = (
     "id", "title", "status", "created_at", "origin", "confirmed_by",
@@ -335,7 +335,7 @@ def propose_delete(
     meta.setdefault("origin", "bot-suggested")
     if meta.get("origin") not in ORIGINS:
         raise ProposalError(f"origin must be one of {ORIGINS}")
-    if not _ID_RE.match(delete_id):
+    if not _ID_RE.fullmatch(delete_id):
         raise ProposalError(
             f"delete_id {delete_id!r} is not a valid doc id (expected "
             f"prefix-NNN, e.g. note-007) — path separators and '..' are "
@@ -394,7 +394,7 @@ def propose_merge(
         raise ProposalError("merge doc_ids contains duplicates")
     base = corpus_dir.resolve()
     for did in doc_ids:
-        if not _ID_RE.match(did):
+        if not _ID_RE.fullmatch(did):
             raise ProposalError(
                 f"doc id {did!r} is not a valid doc id (expected prefix-NNN)")
         t = (corpus_dir / f"{did}.md").resolve()

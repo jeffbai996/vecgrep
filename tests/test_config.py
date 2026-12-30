@@ -89,12 +89,15 @@ def test_qdrant_change_requires_typed_confirmation(vg_home: Path) -> None:
     assert config.load_settings().qdrant_url == target
 
 
-def _admin_request(peer: str, host: str) -> Request:
+def _admin_request(peer: str, host: str, extra_headers: list[tuple[bytes, bytes]] | None = None) -> Request:
+    headers = [(b"host", host.encode())]
+    if extra_headers:
+        headers.extend(extra_headers)
     return Request({
         "type": "http",
         "method": "GET",
         "path": "/api/admin/config",
-        "headers": [(b"host", host.encode())],
+        "headers": headers,
         "client": (peer, 1234),
     })
 
@@ -110,12 +113,41 @@ def _patch_admin_settings(monkeypatch, *, token: str | None = None):
 def test_admin_auth_allows_only_socket_and_host_loopback(monkeypatch) -> None:
     admin = _patch_admin_settings(monkeypatch)
     admin.require_admin(_admin_request("127.0.0.1", "127.0.0.1:8765"), None)
+    admin.require_admin(_admin_request("::1", "[::1]:8765"), None)
+    admin.require_admin(_admin_request("127.0.0.1", "localhost:8765"), None)
     with pytest.raises(HTTPException) as public_host:
         admin.require_admin(_admin_request("127.0.0.1", "public.example"), None)
     assert public_host.value.status_code == 401
     with pytest.raises(HTTPException) as public_peer:
         admin.require_admin(_admin_request("192.0.2.10", "127.0.0.1:8765"), None)
     assert public_peer.value.status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("peer", "host", "extra"),
+    [
+        ("127.0.0.2", "127.0.0.1:8765", []),
+        ("127.0.0.1", "127.0.0.2:8765", []),
+        ("127.0.0.1", "127.0.0.1:9999", []),
+        ("127.0.0.1", "127.0.0.1", []),
+        ("127.0.0.1", "127.0.0.1:8765", [(b"x-forwarded-for", b"192.0.2.10")]),
+        ("127.0.0.1", "127.0.0.1:8765", [(b"forwarded", b"for=192.0.2.10")]),
+        ("127.0.0.1", "127.0.0.1:8765", [(b"x-forwarded-host", b"proxy.example")]),
+        ("127.0.0.1", "127.0.0.1:8765", [(b"x-forwarded-proto", b"https")]),
+        ("127.0.0.1", "127.0.0.1:8765", [(b"tailscale-user-login", b"owner@example.test")]),
+        ("127.0.0.1", "127.0.0.1:8765", [(b"tailscale-funnel-request", b"?1")]),
+        ("127.0.0.1", "127.0.0.1:8765", [(b"tailscale-headers-info", b"https://tailscale.com/s/serve-headers")]),
+    ],
+)
+def test_admin_auth_rejects_proxied_non_exact_loopback_and_wrong_port(
+    monkeypatch, peer: str, host: str, extra: list[tuple[bytes, bytes]]
+) -> None:
+    admin = _patch_admin_settings(monkeypatch, token="admin-secret")
+    with pytest.raises(HTTPException) as exc:
+        admin.require_admin(_admin_request(peer, host, extra), None)
+    assert exc.value.status_code == 401
+    # Explicit admin bearer token still authenticates proxied callers.
+    admin.require_admin(_admin_request(peer, host, extra), "Bearer admin-secret")
 
 
 def test_admin_auth_accepts_separate_bearer_token(monkeypatch) -> None:

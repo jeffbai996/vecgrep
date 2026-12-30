@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .proposal import Proposal, ProposalError, _body_of, render_doc
+from .proposal import _ID_RE, Proposal, ProposalError, _body_of, render_doc
 
 
 def _writethrough_cmd(corpus: str) -> str | None:
@@ -134,7 +134,9 @@ class ProposalStore:
         self._path(proposal_id).unlink(missing_ok=True)
 
 
-def _verify_searchable(svc, corpus: str, doc_id: str, content: str) -> bool:
+def _verify_searchable(
+    svc, corpus: str, doc_id: str, content: str, *, target: Path | None = None
+) -> bool:
     """Confirm the just-written doc is retrievable. Best-effort: query with a
     slice of the content and check the new doc_id shows up in the results."""
     probe = (content or "").strip().split("\n", 1)[0][:120] or doc_id
@@ -142,9 +144,23 @@ def _verify_searchable(svc, corpus: str, doc_id: str, content: str) -> bool:
         results = svc.search(probe, corpus_name=corpus, top_k=10)
     except Exception:  # noqa: BLE001 -- Write failures become explicit confirmation results instead of losing the user operation.
         return False
+    expected_target = target.resolve() if target is not None else None
     for r in results:
         sid = getattr(r, "source_id", "") or ""
-        if doc_id in sid:
+        if not sid:
+            continue
+        sid_path = Path(sid)
+        if expected_target is not None:
+            if sid == doc_id or sid == str(target) or sid == str(expected_target):
+                return True
+            try:
+                if sid_path.resolve() == expected_target:
+                    return True
+            except OSError:
+                pass
+            if sid_path.parent == Path(".") and sid_path.stem == doc_id:
+                return True
+        elif sid_path.stem == doc_id:
             return True
     return False
 
@@ -163,6 +179,12 @@ def confirm(
     Mirror write-throughs mutate their upstream store rather than vecgrep's
     local file/index, so they deliberately stay outside this lock.
     """
+    pending = store.get(proposal_id)
+    if pending is not None and pending.corpus != corpus:
+        raise ConfirmError(
+            f"Proposal {proposal_id!r} belongs to corpus {pending.corpus!r}, "
+            f"not {corpus!r}."
+        )
     locks = getattr(svc, "locks", None)
     guard = (
         nullcontext()
@@ -231,8 +253,19 @@ def _confirm_locked(
             f"No pending proposal {proposal_id!r} — confirm must cite a live "
             "proposal id (a stale or replayed confirm is rejected)."
         )
+    if proposal.corpus != corpus:
+        raise ConfirmError(
+            f"Proposal {proposal_id!r} belongs to corpus {proposal.corpus!r}, "
+            f"not {corpus!r}."
+        )
+    if not _ID_RE.fullmatch(proposal.doc_id or ""):
+        raise ConfirmError(
+            f"Proposal {proposal_id!r} has invalid doc_id {proposal.doc_id!r}."
+        )
 
     target = Path(proposal.target_path)
+    if target.is_symlink():
+        raise ConfirmError(f"Refusing symlink target {target}")
 
     # ── WRITE-THROUGH: if this corpus is a mirror of an upstream store, route the
     #    confirmed op there instead of touching the local mirror file. The human-
@@ -253,7 +286,11 @@ def _confirm_locked(
                 target.read_text()
             )
         for absorbed_id in absorbs:
+            if not _ID_RE.fullmatch(absorbed_id or ""):
+                raise ConfirmError(f"Invalid absorbed doc id {absorbed_id!r}.")
             absorbed = target.parent / f"{absorbed_id}.md"
+            if absorbed.is_symlink():
+                raise ConfirmError(f"Refusing symlink absorbed target {absorbed}")
             if absorbed.exists() and _is_protected_frontmatter(absorbed.read_text()):
                 is_protected = True
         if is_protected and (protected_ack or "").strip() != proposal.doc_id:
@@ -268,6 +305,14 @@ def _confirm_locked(
         if res.ok:
             store.delete(proposal_id)  # consume only on a successful upstream write
         return res
+
+    base = Path(corpus_dir).resolve()
+    resolved_target = target.resolve()
+    if resolved_target.parent != base:
+        raise ConfirmError(
+            f"Refusing target {resolved_target} outside corpus dir {base}"
+        )
+    target = resolved_target
 
     # ── DELETE: remove the target doc + its embeddings. Same human-confirm wall
     #    (confirmer required, checked above). The doc must still exist; a
@@ -331,7 +376,15 @@ def _confirm_locked(
     # escalate too — otherwise protection is bypassable by merging it away.
     absorbs = list(getattr(proposal, "merge_absorbs", []) or [])
     for _did in absorbs:
+        if not _ID_RE.fullmatch(_did or ""):
+            raise ConfirmError(f"Invalid absorbed doc id {_did!r}.")
         _p = target.parent / f"{_did}.md"
+        if _p.is_symlink():
+            raise ConfirmError(f"Refusing symlink absorbed target {_p}")
+        if _p.resolve().parent != base:
+            raise ConfirmError(
+                f"Refusing absorbed target {_p} outside corpus dir {base}"
+            )
         if _p.exists() and _is_protected_frontmatter(_p.read_text()):
             is_protected = True
     if is_protected and (protected_ack or "").strip() != proposal.doc_id:
@@ -370,8 +423,9 @@ def _confirm_locked(
             message=f"written but re-embed failed: {e}",
         )
 
-    searchable = _verify_searchable(svc, corpus, proposal.doc_id,
-                                    _body_of(rendered))
+    searchable = _verify_searchable(
+        svc, corpus, proposal.doc_id, _body_of(rendered), target=target
+    )
     store.delete(proposal_id)
     if searchable and absorbs:
         # Only now — canonical written, embedded, and retrievable. Anything
