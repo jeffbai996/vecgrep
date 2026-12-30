@@ -12,17 +12,83 @@ from .registry import register_adapter
 
 _MD_EXTS = {".md", ".markdown", ".mdx"}
 
+_FM_OPEN = re.compile(r"\A---\r?\n")
+_FM_CLOSE = re.compile(r"^---\r?$", re.MULTILINE)
 _FM_LINE = re.compile(r"^([A-Za-z][A-Za-z0-9_]*):\s*(.*)$")
+_FM_LIST_ITEM = re.compile(r"^\s*-\s+(.+)$")
 _RESERVED_FRONTMATTER_FIELDS = frozenset(FRONTMATTER_FIELDS)
+
+
+def _unquote_scalar(value: str) -> str:
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        try:
+            decoded = json.loads(value)
+        except json.JSONDecodeError:
+            decoded = None
+        if isinstance(decoded, str):
+            return decoded
+        if '"' not in value[1:-1]:
+            return value[1:-1]
+        return value
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        inner = value[1:-1]
+        if "'" not in inner.replace("''", ""):
+            return inner.replace("''", "'")
+    return value
+
+
+def _parse_flow_list(raw: str) -> list[str]:
+    try:
+        decoded = json.loads(raw)
+    except json.JSONDecodeError:
+        decoded = None
+    if isinstance(decoded, list) and all(isinstance(item, str) for item in decoded):
+        return decoded
+    inner = raw[1:-1].strip()
+    if not inner:
+        return []
+    items: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escaped = False
+    for ch in inner:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if quote == '"' and ch == "\\":
+            buf.append(ch)
+            escaped = True
+            continue
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+        elif ch == ",":
+            part = "".join(buf).strip()
+            if part:
+                items.append(_unquote_scalar(part))
+            buf = []
+        else:
+            buf.append(ch)
+    part = "".join(buf).strip()
+    if part:
+        items.append(_unquote_scalar(part))
+    return items
 
 
 def parse_frontmatter(text: str) -> dict:
     """Parse a leading YAML-ish frontmatter block into a flat dict.
 
     Recognises only the shape vecgrep itself renders (write/proposal.py): a
-    `---` fence, then `key: value` lines, with `[a, b, c]` for lists. No nested
-    maps, no anchors — deliberately tiny so it needs no YAML dependency and
-    can't be surprised by arbitrary markdown that merely contains `---` rules.
+    standalone `---` fence, then unindented `key: value` lines, with `[a, b, c]`
+    flow lists or YAML block-list continuations (`  - item`). No nested maps,
+    no anchors — deliberately tiny so it needs no YAML dependency and can't be
+    surprised by arbitrary markdown that merely contains `---` rules.
     Returns {} when there's no frontmatter block at the very top.
 
     Why this matters: without it, a markdown doc's frontmatter (status, tier,
@@ -30,44 +96,61 @@ def parse_frontmatter(text: str) -> dict:
     never reaches Document.metadata — so status/tier filters silently match
     nothing and superseded docs leak into default search.
     """
-    if not text.startswith("---"):
+    text = text.lstrip("\ufeff")
+    open_match = _FM_OPEN.match(text)
+    if not open_match:
         return {}
-    # Split off the block between the first two `---` fences.
-    rest = text[3:]
-    end = rest.find("\n---")
-    if end == -1:
+    close_match = _FM_CLOSE.search(text, open_match.end())
+    if not close_match:
         return {}
-    block = rest[:end]
+    block = text[open_match.end():close_match.start()]
     meta: dict = {}
-    for line in block.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
+    active_list_key: str | None = None
+    for raw_line in block.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
             continue
-        m = _FM_LINE.match(line)
+        if raw_line[0].isspace():
+            if active_list_key is not None:
+                lm = _FM_LIST_ITEM.match(raw_line)
+                if lm:
+                    item_raw = lm.group(1).strip()
+                    if item_raw:
+                        item = _unquote_scalar(item_raw)
+                        cur = meta.get(active_list_key)
+                        if isinstance(cur, list):
+                            cur.append(item)
+                        else:
+                            meta[active_list_key] = [item]
+                    continue
+            active_list_key = None
+            continue
+        if active_list_key is not None:
+            lm = _FM_LIST_ITEM.match(raw_line)
+            if lm:
+                item_raw = lm.group(1).strip()
+                if item_raw:
+                    item = _unquote_scalar(item_raw)
+                    cur = meta.get(active_list_key)
+                    if isinstance(cur, list):
+                        cur.append(item)
+                    else:
+                        meta[active_list_key] = [item]
+                continue
+        active_list_key = None
+        m = _FM_LINE.match(raw_line.rstrip())
         if not m:
             continue
         key, raw = m.group(1), m.group(2).strip()
         if key in meta and key in _RESERVED_FRONTMATTER_FIELDS:
             raise AdapterError(f"duplicate reserved frontmatter field: {key}")
-        if raw.startswith("[") and raw.endswith("]"):
-            inner = raw[1:-1].strip()
-            try:
-                decoded = json.loads(raw)
-            except json.JSONDecodeError:
-                decoded = None
-            if isinstance(decoded, list) and all(
-                isinstance(item, str) for item in decoded
-            ):
-                meta[key] = decoded
-            else:
-                # Backward compatibility for vecgrep's original unquoted
-                # `[alpha, beta]` representation.
-                meta[key] = (
-                    [x.strip() for x in inner.split(",") if x.strip()]
-                    if inner else []
-                )
+        if not raw:
+            meta[key] = ""
+            active_list_key = key
+        elif raw.startswith("[") and raw.endswith("]"):
+            meta[key] = _parse_flow_list(raw)
         else:
-            meta[key] = raw
+            meta[key] = _unquote_scalar(raw)
     return meta
 
 
@@ -85,7 +168,7 @@ class MarkdownAdapter(Adapter):
     def load(self, source: str) -> Iterator[Document]:
         p = Path(source)
         try:
-            text = p.read_text(encoding="utf-8", errors="replace")
+            text = p.read_text(encoding="utf-8-sig", errors="replace")
         except OSError as e:
             raise AdapterError(f"Could not read {source}: {e}") from e
         # Markdown is mostly plaintext for embedding purposes — preserving

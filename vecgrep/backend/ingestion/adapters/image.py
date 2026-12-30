@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -23,12 +24,12 @@ class ImageAdapter(Adapter):
         path = Path(source)
         try:
             queue = VisualQueue.default()
-            text = queue.result(path) or ''
-            state = queue.state(path)
-        except (OSError, ValueError) as exc:
+            enrichment, state = queue.lookup(path)
+            text = enrichment or ''
+        except (OSError, ValueError, sqlite3.Error) as exc:
             raise AdapterError(f'Could not queue image {source}: {exc}') from exc
         yield Document(str(path.resolve()), text, {
             'adapter': self.name, 'path': str(path.resolve()),
             'visual_state': state, 'visual_original': str(path.resolve()),
-            'visual_generated': True,
+            'visual_generated': bool(text),
         })

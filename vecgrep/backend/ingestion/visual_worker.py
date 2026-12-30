@@ -17,6 +17,19 @@ from .visual_queue import VisualQueue
 logger = logging.getLogger(__name__)
 
 
+_PERMANENT_ERROR_NAMES = frozenset({
+    'UnidentifiedImageError',
+    'DecompressionBombError',
+    'PdfiumError',
+    'PdfReadError',
+    'FileNotDecryptedError',
+})
+
+
+def _is_permanent_error(exc: Exception) -> bool:
+    return isinstance(exc, ValueError) or type(exc).__name__ in _PERMANENT_ERROR_NAMES
+
+
 def process_one(queue: VisualQueue, *, processor: Callable[[Path], tuple[str, bool, str]]) -> bool:
     job = queue.claim()
     if job is None:
@@ -32,9 +45,13 @@ def process_one(queue: VisualQueue, *, processor: Callable[[Path], tuple[str, bo
             queue.retry(job, error, text=text)
             logger.info('Visual enrichment pending for %s: %s', job['source'], error)
     except Exception as exc:  # noqa: BLE001 -- An individual enrichment failure must be recorded without stopping the consumer.
-        # A malformed source cannot terminate the queue consumer.
-        queue.retry(job, f'{type(exc).__name__}: {exc}')
-        logger.warning('Visual enrichment failed for %s: %s', job['source'], exc)
+        # Permanent format/limit errors will never succeed on retry.
+        if _is_permanent_error(exc):
+            queue.fail(job, f'{type(exc).__name__}: {exc}')
+            logger.warning('Visual enrichment permanently failed for %s: %s', job['source'], exc)
+        else:
+            queue.retry(job, f'{type(exc).__name__}: {exc}')
+            logger.warning('Visual enrichment failed for %s: %s', job['source'], exc)
     return True
 
 

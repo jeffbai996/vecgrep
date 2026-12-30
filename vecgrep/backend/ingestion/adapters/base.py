@@ -36,7 +36,7 @@ def _get_cached_json_file(p: Path) -> object | None:
         if key in _JSON_PARSE_CACHE:
             return _JSON_PARSE_CACHE[key]
     try:
-        obj = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        obj = json.loads(p.read_text(encoding="utf-8-sig", errors="replace"))
     except (OSError, json.JSONDecodeError):
         return None
     with _JSON_PARSE_LOCK:
@@ -61,7 +61,7 @@ def load_json_file(p: Path, source: str) -> object:
     if obj is not None:
         return obj
     try:
-        return json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        return json.loads(p.read_text(encoding="utf-8-sig", errors="replace"))
     except (OSError, json.JSONDecodeError) as e:
         raise AdapterError(f"Could not parse {source}: {e}") from e
 

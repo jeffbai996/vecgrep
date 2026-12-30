@@ -14,6 +14,7 @@ from .registry import register_adapter
 # Tags whose content we always want to drop — they never contain user-readable prose.
 _STRIP_TAGS = ("script", "style", "noscript", "svg", "iframe", "form")
 _MAX_REDIRECTS = 5
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 
 
 def _public_address(address: str) -> bool:
@@ -60,18 +61,90 @@ def _assert_public_url(url: str, *, resolver=None) -> None:
     _public_destination(url, resolver=resolver)
 
 
+def _read_bounded_response(response: httpx.Response) -> httpx.Response:
+    if response.status_code in (301, 302, 303, 307, 308) and response.headers.get("location"):
+        return httpx.Response(
+            response.status_code,
+            headers=response.headers,
+            content=b"",
+            request=response.request,
+        )
+    if not response.headers.get("content-encoding"):
+        cl = response.headers.get("content-length")
+        if cl is not None:
+            try:
+                if int(cl) > MAX_RESPONSE_BYTES:
+                    raise AdapterError(
+                        f"Response body exceeds {MAX_RESPONSE_BYTES} byte limit"
+                    )
+            except ValueError:
+                pass
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in response.iter_bytes(chunk_size=65536):
+        total += len(chunk)
+        if total > MAX_RESPONSE_BYTES:
+            raise AdapterError(
+                f"Response body exceeds {MAX_RESPONSE_BYTES} byte limit"
+            )
+        chunks.append(chunk)
+    # iter_bytes() yields decoded bytes, so strip content-encoding/content-length
+    # before wrapping in a materialized httpx.Response (otherwise httpx tries to
+    # decompress content a second time).
+    if hasattr(response.headers, "raw"):
+        clean_headers = httpx.Headers(
+            [
+                (k, v)
+                for k, v in response.headers.raw
+                if k.lower() not in (b"content-encoding", b"content-length")
+            ]
+        )
+    else:
+        clean_headers = httpx.Headers(
+            {
+                k: v
+                for k, v in response.headers.items()
+                if k.lower() not in ("content-encoding", "content-length")
+            }
+        )
+    return httpx.Response(
+        response.status_code,
+        headers=clean_headers,
+        content=b"".join(chunks),
+        request=response.request,
+    )
+
+
+def _decode_response_text(response: httpx.Response) -> str:
+    try:
+        return response.text
+    except (UnicodeError, LookupError):
+        return response.content.decode("utf-8", errors="replace")
+
+
 def _get_public(url: str, headers: dict[str, str]) -> httpx.Response:
     original, addresses = _public_destination(url)
     # One pool per hop. Use the vetted numeric address for the dial while
     # retaining the URL's authority for Host, TLS SNI and certificate checks.
     with httpx.Client(trust_env=False, follow_redirects=False, timeout=20.0) as client:
         for index, address in enumerate(addresses):
+            endpoint = original.copy_with(host=address)
+            req_headers = {**headers, "Host": original.netloc.decode("ascii")}
+            req_ext = {"sni_hostname": original.raw_host.decode("ascii").rstrip(".")}
             try:
-                return client.get(
-                    original.copy_with(host=address),
-                    headers={**headers, "Host": original.netloc.decode("ascii")},
-                    extensions={"sni_hostname": original.raw_host.decode("ascii").rstrip(".")},
+                if hasattr(client, "stream"):
+                    with client.stream(
+                        "GET", endpoint, headers=req_headers, extensions=req_ext
+                    ) as response:
+                        return _read_bounded_response(response)
+                response = client.get(
+                    endpoint, headers=req_headers, extensions=req_ext
                 )
+                if len(response.content) > MAX_RESPONSE_BYTES:
+                    raise AdapterError(
+                        f"Response body exceeds {MAX_RESPONSE_BYTES} byte limit"
+                    )
+                return response
             except (httpx.ConnectError, httpx.ConnectTimeout):
                 if index == len(addresses) - 1:
                     raise
@@ -104,13 +177,14 @@ class URLAdapter(Adapter):
         except httpx.HTTPError as e:
             raise AdapterError(f"Failed to fetch {source}: {e}") from e
 
-        ctype = r.headers.get("content-type", "")
+        ctype = r.headers.get("content-type", "").lower()
+        raw_text = _decode_response_text(r)
         if "html" not in ctype and "xml" not in ctype:
             # Treat anything non-HTML as text-ish. If it's binary, .text will
             # be lossy but we don't try to be clever here.
-            text = r.text
+            text = raw_text
         else:
-            soup = BeautifulSoup(r.text, "html.parser")
+            soup = BeautifulSoup(raw_text, "html.parser")
             for tag in soup(_STRIP_TAGS):
                 tag.decompose()
             title = (soup.title.string or "").strip() if soup.title else ""

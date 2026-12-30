@@ -27,14 +27,15 @@ class PDFAdapter(Adapter):
         p = Path(source)
         try:
             reader = PdfReader(str(p))
-        except (OSError, PdfReadError) as e:
+            pages = list(reader.pages)
+        except (OSError, PdfReadError, ValueError, KeyError, TypeError) as e:
             raise AdapterError(f"Could not open PDF {source}: {e}") from e
 
         # Concatenate page text with page markers. Stays as one Document so
         # the chunker decides chunk boundaries — page-per-doc fragmented too
         # aggressively in testing.
         parts: list[str] = []
-        for i, page in enumerate(reader.pages, start=1):
+        for i, page in enumerate(pages, start=1):
             try:
                 txt = page.extract_text() or ""
             except Exception:  # noqa: BLE001 -- One unreadable PDF page must not discard text from the other pages.
@@ -47,9 +48,9 @@ class PDFAdapter(Adapter):
         if enabled():
             try:
                 queue = VisualQueue.default()
-                enrichment = queue.result(p)
+                enrichment, visual_state = queue.lookup(p)
                 visual_metadata = {
-                    "visual_state": queue.state(p),
+                    "visual_state": visual_state,
                     "visual_original": str(p.resolve()),
                     "visual_generated": bool(enrichment),
                 }
@@ -73,7 +74,7 @@ class PDFAdapter(Adapter):
             metadata={
                 "adapter": self.name,
                 "path": str(p.resolve()),
-                "pages": len(reader.pages),
+                "pages": len(pages),
                 **visual_metadata,
             },
         )

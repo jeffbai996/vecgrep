@@ -25,6 +25,7 @@ contextualize.apply().
 """
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import os
@@ -32,7 +33,9 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import httpx
 
@@ -113,9 +116,11 @@ class Endpoint:
 
     def refused(self, reason: str) -> None:
         """A busy reply: cool the endpoint, unless its other slots are still being served."""
-        if self.active > 1:
+        with self._active_lock:
+            active = self.active
+        if active > 1:
             logger.debug("context endpoint %s refused one of %d requests: %s",
-                         self.name, self.active, reason)
+                         self.name, active, reason)
             return
         self.cool(reason)
 
@@ -141,18 +146,32 @@ def slots_busy(ep: Endpoint, client: httpx.Client) -> bool:
         return False
     try:
         slots = client.get(ep.slots_url, timeout=5).json()
-        return any(slot.get("is_processing") for slot in slots)
+        if not isinstance(slots, list):
+            return True
+        processing_count = sum(
+            1 for slot in slots if isinstance(slot, dict) and slot.get("is_processing")
+        )
+        with ep._active_lock:
+            own_active = ep.active
+        return processing_count > own_active
     except Exception:  # noqa: BLE001 -- an unreadable server is not borrowed
         return True
 
 
-_THINK = re.compile(r"<think>.*?</think>", re.S)
+_THINK = re.compile(r"<think>.*?</think>", re.DOTALL)
+
+
+def _strip_thinking(text: str) -> str:
+    text = _THINK.sub("", text or "")
+    text = text.split("</think>")[-1]
+    if "<think>" in text:
+        text = text.split("<think>", 1)[0]
+    return text
 
 
 def clean(text: str) -> str:
     """The model's reply as one plain context line, or '' if it gave none."""
-    text = _THINK.sub("", text or "")
-    text = text.split("</think>")[-1]
+    text = _strip_thinking(text)
     text = " ".join(text.split()).strip().strip('"').strip()
     return redact_context(text)[:MAX_CONTEXT_CHARS]
 
@@ -187,62 +206,127 @@ def generate(ep: Endpoint, payload: dict, client: httpx.Client) -> str:
     return context
 
 
+def _are_contiguous_spans(prev: dict, curr: dict) -> bool:
+    """True when `prev` and `curr` overlap, touch, or have only whitespace between them."""
+    if not ("start" in prev and "end" in prev and "start" in curr and "end" in curr):
+        return True
+    p_start, p_end = int(prev["start"]), int(prev["end"])
+    c_start, c_end = int(curr["start"]), int(curr["end"])
+    if c_start < p_start or c_end < c_start or p_end < p_start:
+        return False
+    gap = c_start - p_end
+    if gap <= 0:
+        return True
+    after = prev.get("after") or ""
+    return gap <= len(after) and not after[:gap].strip()
+
+
 def generate_batch(ep: Endpoint, payloads: list[dict], client: httpx.Client) -> list[str]:
     """Contexts for neighbouring chunks of one document, in order, from one request."""
+    for prev, curr in itertools.pairwise(payloads):
+        if not _are_contiguous_spans(prev, curr):
+            raise ValueError("batch chunks are not contiguous")
     chunks = "\n".join(f'<chunk id="{i}">{p["chunk"]}</chunk>' for i, p in enumerate(payloads, 1))
     body = f"{payloads[0]['before']}{chunks}{payloads[-1]['after']}"
     prompt = BATCH_PROMPT.format(title=payloads[0]["title"], body=body, count=len(payloads))
     reply = _complete(ep, redact_context(prompt),
                       120 * len(payloads) + 50, client,
                       system=BATCH_SYSTEM_PROMPT)
-    reply = _THINK.sub("", reply).split("</think>")[-1]
+    reply = _strip_thinking(reply)
     start, end = reply.find("{"), reply.rfind("}")
     contexts = json.loads(reply[start:end + 1])["contexts"] if start >= 0 < end else None
-    if not isinstance(contexts, list) or len(contexts) != len(payloads):
-        raise ValueError("batch reply did not hold one context per chunk")
-    cleaned = [clean(str(c)) for c in contexts]
+    if (
+        not isinstance(contexts, list)
+        or len(contexts) != len(payloads)
+        or not all(isinstance(c, str) for c in contexts)
+    ):
+        raise ValueError("batch reply did not hold one string context per chunk")
+    cleaned = [clean(c) for c in contexts]
     if not all(cleaned):
         raise ValueError("batch reply held an empty context")
     return cleaned
+
+
+def _is_url(source: str) -> bool:
+    return source.startswith(("http://", "https://"))
+
+
+def _normalize_source_for_index(source: str) -> str:
+    if _is_url(source) or "#" not in source:
+        return source
+    if Path(source).exists():
+        return source
+    return source.split("#", 1)[0]
+
+
+def _local_source_gone(source: str) -> bool:
+    if _is_url(source):
+        return False
+    return not Path(_normalize_source_for_index(source)).exists()
+
+
+def _matches_failed_entry(source: str, post_source: str, failed_entries: list[str]) -> bool:
+    prefixes = (f"{source}: ", f"{post_source}: ")
+    return any(entry.startswith(prefixes) for entry in failed_entries)
 
 
 def reindex_via_api(api: str, token: str):
     """True when reindexed, False to retry later, None when the source is gone."""
     def reindex(corpus: str, source: str, chunker: str) -> bool | None:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
+        post_source = _normalize_source_for_index(source)
         try:
             r = httpx.post(f"{api}/api/index", headers=headers, timeout=1800,
-                           json={"source": source, "corpus": corpus, "chunker": chunker,
+                           json={"source": post_source, "corpus": corpus, "chunker": chunker,
                                  "refresh": True})
         except httpx.HTTPError as exc:
             logger.warning("reindex of %s in %s failed: %s", source, corpus, exc)
             return False
-        if 400 <= r.status_code < 500 and r.status_code not in BUSY_STATUS:
-            # A deleted or renamed source answers 4xx forever; retrying it
-            # every pass only fills the log.
-            logger.info("reindex of %s in %s refused (%s); dropping its queued chunks",
-                        source, corpus, r.status_code)
-            return None
+        if r.status_code in (401, 403, 405):
+            logger.error("reindex of %s in %s rejected (HTTP %s); keeping queued chunks",
+                         source, corpus, r.status_code)
+            return False
+        if r.status_code in (400, 404):
+            if _local_source_gone(source):
+                logger.info("reindex of %s in %s refused (%s) and local path is missing; dropping its queued chunks",
+                            source, corpus, r.status_code)
+                return None
+            logger.warning("reindex of %s in %s refused (HTTP %s) while source still exists; retrying later",
+                           source, corpus, r.status_code)
+            return False
         if r.status_code >= 400:
             logger.warning("reindex of %s in %s failed: HTTP %s", source, corpus, r.status_code)
+            return False
+        payload = r.json() if r.content else {}
+        failed_entries = [e for e in (payload.get("failed") or []) if isinstance(e, str)]
+        if _matches_failed_entry(source, post_source, failed_entries):
+            if _local_source_gone(source):
+                logger.info("reindex of %s in %s reported failed and local path is missing; dropping",
+                            source, corpus)
+                return None
+            logger.warning("reindex of %s in %s reported failed; retrying later", source, corpus)
             return False
         return True
 
     def reindex_batch(corpus: str, sources: list[str], chunker: str) -> dict[str, bool | None]:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
+        normalized = {s: _normalize_source_for_index(s) for s in sources}
+        post_sources = list(dict.fromkeys(normalized.values()))
         try:
             r = httpx.post(
                 f"{api}/api/index",
                 headers=headers,
                 timeout=1800,
-                json={"sources": sources, "corpus": corpus, "chunker": chunker, "refresh": True},
+                json={"sources": post_sources, "corpus": corpus, "chunker": chunker, "refresh": True},
             )
         except httpx.HTTPError as exc:
             logger.warning("batch reindex (%d sources) in %s failed: %s", len(sources), corpus, exc)
             return {s: False for s in sources}
-        if r.status_code == 422:
-            return {s: reindex(corpus, s, chunker) for s in sources}
-        if 400 <= r.status_code < 500 and r.status_code not in BUSY_STATUS:
+        if r.status_code in (401, 403, 405):
+            logger.error("batch reindex (%d sources) in %s rejected (HTTP %s); keeping queued chunks",
+                         len(sources), corpus, r.status_code)
+            return {s: False for s in sources}
+        if r.status_code in (400, 404, 422):
             logger.info("batch reindex (%d sources) in %s refused (%s); falling back per-source",
                         len(sources), corpus, r.status_code)
             return {s: reindex(corpus, s, chunker) for s in sources}
@@ -251,12 +335,14 @@ def reindex_via_api(api: str, token: str):
                            len(sources), corpus, r.status_code)
             return {s: False for s in sources}
         payload = r.json() if r.content else {}
-        failed_entries = payload.get("failed") or []
-        failed_sources: set[str] = set()
-        for entry in failed_entries:
-            if isinstance(entry, str):
-                failed_sources.add(entry.split(": ", 1)[0])
-        return {s: (None if s in failed_sources else True) for s in sources}
+        failed_entries = [e for e in (payload.get("failed") or []) if isinstance(e, str)]
+        outcomes: dict[str, bool | None] = {}
+        for s in sources:
+            if _matches_failed_entry(s, normalized[s], failed_entries):
+                outcomes[s] = None if _local_source_gone(s) else False
+            else:
+                outcomes[s] = True
+        return outcomes
 
     reindex.batch = reindex_batch  # type: ignore[attr-defined]
     return reindex
@@ -285,46 +371,77 @@ def process_group(store: ContextStore, jobs: list, ep: Endpoint, client: httpx.C
     if len(jobs) == 1:
         return [process(store, jobs[0], ep, client)]
     try:
-        contexts = generate_batch(ep, [json.loads(j["payload"]) for j in jobs], client)
-    except EndpointBusy as exc:
-        ep.refused(str(exc))
-        store.release_many([job["key"] for job in jobs])
-        return ["busy"] * len(jobs)
-    except Exception as exc:  # noqa: BLE001 -- an unusable batch reply retries chunk by chunk
-        logger.info("context batch on %s fell back to single chunks: %s", ep.name, exc)
+        parsed = [(job, json.loads(job["payload"])) for job in jobs]
+    except Exception:  # noqa: BLE001 -- isolate malformed payload per chunk
         return [process(store, job, ep, client) for job in jobs]
-    store.finish_many([(job["key"], context, f"{ep.name}:{ep.model}") for job, context in zip(jobs, contexts)])
-    return ["done"] * len(jobs)
+
+    runs: list[list[tuple[object, dict]]] = []
+    for item in parsed:
+        if runs and _are_contiguous_spans(runs[-1][-1][1], item[1]):
+            runs[-1].append(item)
+        else:
+            runs.append([item])
+
+    outcomes: list[str] = []
+    for run_idx, run in enumerate(runs):
+        if len(run) == 1:
+            outcomes.append(process(store, run[0][0], ep, client))
+            continue
+        if not ep.live(time.monotonic()):
+            remaining_keys = [j["key"] for r in runs[run_idx:] for j, _ in r]
+            store.release_many(remaining_keys)
+            outcomes.extend(["busy"] * len(remaining_keys))
+            break
+        try:
+            contexts = generate_batch(ep, [payload for _, payload in run], client)
+        except EndpointBusy as exc:
+            ep.refused(str(exc))
+            remaining_keys = [j["key"] for r in runs[run_idx:] for j, _ in r]
+            store.release_many(remaining_keys)
+            outcomes.extend(["busy"] * len(remaining_keys))
+            break
+        except Exception as exc:  # noqa: BLE001 -- an unusable batch reply retries chunk by chunk
+            logger.info("context batch on %s fell back to single chunks: %s", ep.name, exc)
+            outcomes.extend(process(store, job, ep, client) for job, _ in run)
+            continue
+        store.finish_many([
+            (job["key"], context, f"{ep.name}:{ep.model}")
+            for (job, _), context in zip(run, contexts)
+        ])
+        outcomes.extend(["done"] * len(run))
+    return outcomes
 
 
 def reindex_ready(store: ContextStore, reindex) -> int:
-    rows = store.ready_sources()
-    if not rows:
+    ready = store.ready_done_keys()
+    if not ready:
         return 0
     batch_fn = getattr(reindex, "batch", None)
-    groups: dict[tuple[str, str], list[str]] = {}
-    for row in rows:
-        groups.setdefault((row["corpus"], row["chunker"]), []).append(row["source"])
+    groups: dict[tuple[str, str], list[tuple[str, list[str]]]] = {}
+    for corpus, source, chunker, keys in ready:
+        groups.setdefault((corpus, chunker), []).append((source, keys))
     count = 0
-    for (corpus, chunker), sources in groups.items():
-        if callable(batch_fn) and len(sources) > 1:
-            for i in range(0, len(sources), REINDEX_BATCH_SIZE):
-                chunk = sources[i:i + REINDEX_BATCH_SIZE]
-                outcomes = batch_fn(corpus, chunk, chunker)
-                to_drop = [s for s in chunk if outcomes.get(s) is None]
-                to_forget = [s for s in chunk if outcomes.get(s) is True]
+    for (corpus, chunker), items in groups.items():
+        if callable(batch_fn) and len(items) > 1:
+            for i in range(0, len(items), REINDEX_BATCH_SIZE):
+                chunk = items[i:i + REINDEX_BATCH_SIZE]
+                sources = [s for s, _ in chunk]
+                outcomes = batch_fn(corpus, sources, chunker)
+                to_drop = [s for s, _ in chunk if outcomes.get(s) is None]
+                keys_to_forget = [k for s, ks in chunk if outcomes.get(s) is True for k in ks]
+                succeeded = sum(1 for s, _ in chunk if outcomes.get(s) is True)
                 if to_drop:
                     store.drop_sources(corpus, to_drop)
-                if to_forget:
-                    store.forget_sources(corpus, to_forget)
-                    count += len(to_forget)
+                if keys_to_forget:
+                    store.forget_keys(keys_to_forget)
+                count += succeeded
         else:
-            for source in sources:
+            for source, keys in items:
                 outcome = reindex(corpus, source, chunker)
                 if outcome is None:
                     store.drop_source(corpus, source)
                 elif outcome:
-                    store.forget_source(corpus, source)
+                    store.forget_keys(keys)
                     count += 1
     return count
 
@@ -336,12 +453,14 @@ def run_once(store: ContextStore, endpoints: list[Endpoint], reindex,
     slots = [ep for ep in endpoints if ep.live(now) for _ in range(ep.concurrency)]
     jobs = store.claim(len(slots)) if slots else []
     stats = {"claimed": len(jobs), "done": 0, "busy": 0, "failed": 0, "reindexed": 0}
-    client = client or httpx.Client()
-    if jobs:
-        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
-            for outcome in pool.map(lambda pair: process(store, pair[0], pair[1], client),
-                                    zip(jobs, slots)):
-                stats[outcome] += 1
+    with (httpx.Client() if client is None else nullcontext(client)) as active_client:
+        if jobs:
+            with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+                for outcome in pool.map(
+                    lambda pair: process(store, pair[0], pair[1], active_client),
+                    zip(jobs, slots),
+                ):
+                    stats[outcome] += 1
     stats["reindexed"] = reindex_ready(store, reindex)
     return stats
 

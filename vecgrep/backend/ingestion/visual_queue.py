@@ -12,10 +12,15 @@ from pathlib import Path
 
 PROCESSOR_VERSION = 'visual-v1'
 MAX_SOURCE_BYTES = 200 * 1024 * 1024
+DEFAULT_MAX_ATTEMPTS = 5
 
 
 def enabled() -> bool:
     return os.environ.get('VECGREP_VISUAL_ENABLED', '').lower() in {'1', 'true', 'yes'}
+
+
+def current_version() -> str:
+    return os.environ.get('VECGREP_VISUAL_VERSION', PROCESSOR_VERSION)
 
 
 def fingerprint(path: Path) -> str:
@@ -33,6 +38,9 @@ class VisualQueue:
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
+            # Must be set before tables are created on a fresh database.
+            if db.execute('PRAGMA auto_vacuum').fetchone()[0] == 0:
+                db.execute('PRAGMA auto_vacuum=INCREMENTAL')
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS jobs (
                     key TEXT PRIMARY KEY, source TEXT NOT NULL, digest TEXT NOT NULL,
@@ -44,6 +52,11 @@ class VisualQueue:
                     source TEXT NOT NULL, corpus TEXT NOT NULL, chunker TEXT NOT NULL,
                     delivered TEXT NOT NULL DEFAULT '', PRIMARY KEY(source, corpus));
             ''')
+        try:
+            with self.connect() as db:
+                db.execute('PRAGMA journal_mode=WAL')
+        except sqlite3.OperationalError:
+            pass
 
     @classmethod
     def default(cls) -> VisualQueue:
@@ -52,8 +65,10 @@ class VisualQueue:
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.path, timeout=10)
+        db = sqlite3.connect(self.path, timeout=30)
         db.row_factory = sqlite3.Row
+        db.execute('PRAGMA synchronous=NORMAL')
+        db.execute('PRAGMA journal_size_limit=33554432')
         try:
             with db:
                 yield db
@@ -63,26 +78,32 @@ class VisualQueue:
     def enqueue(self, path: Path) -> str:
         source = str(path.resolve())
         digest = fingerprint(path)
-        version = os.environ.get('VECGREP_VISUAL_VERSION', PROCESSOR_VERSION)
+        version = current_version()
         key = hashlib.sha256(f'{source}\0{digest}\0{version}'.encode()).hexdigest()
         with self.connect() as db:
-            # A changed source invalidates unfinished work; cached results are
-            # selected by content hash, so an old description cannot leak in.
-            db.execute("UPDATE jobs SET state='cancelled' WHERE source=? AND key!=? AND state IN ('pending','running')", (source, key))
+            # A changed source invalidates unfinished work; stale-version done
+            # rows are also cancelled so version bumps never ping-pong delivery.
+            db.execute(
+                "UPDATE jobs SET state='cancelled' "
+                "WHERE source=? AND key!=? AND (state IN ('pending','running') OR (state='done' AND version!=?))",
+                (source, key, version),
+            )
             db.execute('INSERT OR IGNORE INTO jobs(key,source,digest,version) VALUES(?,?,?,?)', (key, source, digest, version))
             db.execute("UPDATE jobs SET state='pending',due=0,error='' WHERE key=? AND state='cancelled'", (key,))
         return key
 
-    def result(self, path: Path) -> str | None:
+    def lookup(self, path: Path) -> tuple[str | None, str]:
+        """Enqueue/deduplicate `path` once and return (cached_text_or_None, state)."""
         key = self.enqueue(path)
         with self.connect() as db:
-            row = db.execute('SELECT text FROM jobs WHERE key=?', (key,)).fetchone()
-        return row['text'] or None
+            row = db.execute('SELECT text, state FROM jobs WHERE key=?', (key,)).fetchone()
+        return (row['text'] or None), row['state']
+
+    def result(self, path: Path) -> str | None:
+        return self.lookup(path)[0]
 
     def state(self, path: Path) -> str:
-        key = self.enqueue(path)
-        with self.connect() as db:
-            return db.execute('SELECT state FROM jobs WHERE key=?', (key,)).fetchone()['state']
+        return self.lookup(path)[1]
 
     def target(self, path: Path, corpus: str, chunker: str) -> None:
         with self.connect() as db:
@@ -95,10 +116,17 @@ class VisualQueue:
             else:
                 db.execute('DELETE FROM targets WHERE source=? AND corpus=?', (source, corpus))
 
-    def claim(self, *, now: float | None = None, lease_s: int = 7200) -> dict | None:
+    def claim(self, *, now: float | None = None, lease_s: int = 7200,
+              max_attempts: int = DEFAULT_MAX_ATTEMPTS) -> dict | None:
         now = time.time() if now is None else now
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            db.execute(
+                "UPDATE jobs SET state='failed', lease=0, "
+                "error=CASE WHEN error='' THEN 'lease attempts exhausted' ELSE error END "
+                "WHERE state='running' AND lease<=? AND attempts>=?",
+                (now, max_attempts),
+            )
             row = db.execute("SELECT * FROM jobs WHERE (state='pending' AND due<=?) OR (state='running' AND lease<=?) ORDER BY due,key LIMIT 1", (now, now)).fetchone()
             if row is None:
                 return None
@@ -120,16 +148,48 @@ class VisualQueue:
             changed = db.execute("UPDATE jobs SET state=?,text=?,error='',lease=0 WHERE key=? AND token=? AND state='running'", ('done' if current else 'cancelled', text if current else '', job['key'], job['token'])).rowcount
         return bool(changed and current)
 
-    def retry(self, job: dict, error: str, *, text: str = '', now: float | None = None) -> None:
+    def fail(self, job: dict, error: str, *, text: str = '') -> None:
+        """Mark a running job terminally failed (or cancelled if its source changed)."""
+        current = self.current(job)
+        with self.connect() as db:
+            db.execute(
+                "UPDATE jobs SET state=?,text=CASE WHEN ?!='' THEN ? ELSE text END,error=?,due=0,lease=0 "
+                "WHERE key=? AND token=? AND state='running'",
+                ('failed' if current else 'cancelled', text if current else '', text if current else '',
+                 error[:1000], job['key'], job['token']),
+            )
+
+    def retry(self, job: dict, error: str, *, text: str = '', now: float | None = None,
+              max_attempts: int = DEFAULT_MAX_ATTEMPTS) -> None:
         now = time.time() if now is None else now
         current = self.current(job)
-        delay = min(3600, 60 * 2 ** min(job['attempts'] - 1, 6))
+        if not current:
+            next_state = 'cancelled'
+            due = 0.0
+        elif job['attempts'] >= max_attempts:
+            next_state = 'failed'
+            due = 0.0
+        else:
+            next_state = 'pending'
+            delay = min(3600, 60 * 2 ** min(max(job['attempts'] - 1, 0), 6))
+            due = now + delay
         with self.connect() as db:
-            db.execute("UPDATE jobs SET state=?,text=CASE WHEN ?!='' THEN ? ELSE text END,error=?,due=?,lease=0 WHERE key=? AND token=? AND state='running'", ('pending' if current else 'cancelled', text if current else '', text if current else '', error[:1000], now + delay, job['key'], job['token']))
+            db.execute(
+                "UPDATE jobs SET state=?,text=CASE WHEN ?!='' THEN ? ELSE text END,error=?,due=?,lease=0 "
+                "WHERE key=? AND token=? AND state='running'",
+                (next_state, text if current else '', text if current else '',
+                 error[:1000], due, job['key'], job['token']),
+            )
 
     def deliveries(self) -> list[dict]:
+        version = current_version()
         with self.connect() as db:
-            rows = db.execute("SELECT j.*,t.corpus,t.chunker,t.delivered FROM jobs j JOIN targets t ON j.source=t.source WHERE j.text!='' AND j.state IN ('done','pending')").fetchall()
+            rows = db.execute(
+                "SELECT j.*,t.corpus,t.chunker,t.delivered FROM jobs j "
+                "JOIN targets t ON j.source=t.source "
+                "WHERE j.text!='' AND j.state IN ('done','pending') AND j.version=?",
+                (version,),
+            ).fetchall()
         out = []
         for row in rows:
             item = dict(row)
@@ -139,8 +199,14 @@ class VisualQueue:
         return out
 
     def allows_delivery(self, source: str, corpus: str, key: str) -> bool:
+        version = current_version()
         with self.connect() as db:
-            row = db.execute("SELECT j.* FROM jobs j JOIN targets t ON j.source=t.source WHERE j.key=? AND j.source=? AND t.corpus=? AND j.state IN ('done','pending') AND j.text!=''", (key, str(Path(source).resolve()), corpus)).fetchone()
+            row = db.execute(
+                "SELECT j.* FROM jobs j JOIN targets t ON j.source=t.source "
+                "WHERE j.key=? AND j.source=? AND t.corpus=? AND j.version=? "
+                "AND j.state IN ('done','pending') AND j.text!=''",
+                (key, str(Path(source).resolve()), corpus, version),
+            ).fetchone()
         return row is not None and self.current(dict(row))
 
     def delivered(self, item: dict) -> None:

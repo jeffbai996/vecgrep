@@ -303,3 +303,155 @@ def test_visual_size_limit_does_not_block_native_pdf_text(tmp_path, monkeypatch)
     assert 'Native report text' in doc.text
     assert doc.metadata['visual_state'] == 'unavailable'
     assert 'limit' in doc.metadata['visual_error']
+
+
+# ── R2 hardening regressions ──
+
+
+def test_visual_queue_uses_wal_pragmas_and_prevents_version_bump_ping_pong(tmp_path, monkeypatch):
+    source = tmp_path / 'chart.png'
+    source.write_bytes(b'chart-bytes')
+    q = VisualQueue(tmp_path / 'queue.db')
+
+    with q.connect() as db:
+        assert db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+        assert db.execute('PRAGMA synchronous').fetchone()[0] == 1
+        assert db.execute('PRAGMA journal_size_limit').fetchone()[0] == 33554432
+        assert db.execute('PRAGMA auto_vacuum').fetchone()[0] == 2
+
+    # Complete and deliver under visual-v1.
+    monkeypatch.setenv('VECGREP_VISUAL_VERSION', 'visual-v1')
+    k1 = q.enqueue(source)
+    q.target(source, 'documents', 'sentence_window')
+    j1 = q.claim(now=100)
+    assert j1 is not None
+    q.complete(j1, 'v1 description', now=101)
+    [d1] = q.deliveries()
+    assert q.allows_delivery(str(source), 'documents', k1)
+    q.delivered(d1)
+    assert q.deliveries() == []
+
+    # Bump version to visual-v2: stale visual-v1 must not be deliverable even before enqueue.
+    monkeypatch.setenv('VECGREP_VISUAL_VERSION', 'visual-v2')
+    assert q.deliveries() == []
+    assert not q.allows_delivery(str(source), 'documents', k1)
+
+    # Enqueue under visual-v2 cancels stale v1 done row; completing v2 delivers once without ping-pong.
+    k2 = q.enqueue(source)
+    assert k2 != k1
+    j2 = q.claim(now=102)
+    assert j2 is not None and j2['key'] == k2
+    q.complete(j2, 'v2 description', now=103)
+    deliveries = q.deliveries()
+    assert len(deliveries) == 1 and deliveries[0]['key'] == k2
+    q.delivered(deliveries[0])
+    assert q.deliveries() == []
+
+
+def test_visual_queue_max_attempts_and_permanent_errors_fail_terminally(tmp_path):
+    from vecgrep.backend.ingestion.visual_worker import process_one
+
+    # 1. retry() transitions to 'failed' once attempts reach max_attempts.
+    source = tmp_path / 'flaky.png'
+    source.write_bytes(b'flaky')
+    q = VisualQueue(tmp_path / 'queue.db')
+    q.enqueue(source)
+    for attempt in range(1, 4):
+        job = q.claim(now=1000 * attempt, max_attempts=3)
+        assert job is not None and job['attempts'] == attempt
+        q.retry(job, f'err {attempt}', now=1000 * attempt, max_attempts=3)
+    assert q.status()[0]['state'] == 'failed'
+    assert q.claim(now=999999, max_attempts=3) is None
+
+    # 2. process_one() fails permanent ValueError immediately on attempt 1.
+    bad = tmp_path / 'oversize.pdf'
+    bad.write_bytes(b'big')
+    q2 = VisualQueue(tmp_path / 'queue2.db')
+    q2.enqueue(bad)
+
+    def raise_limit(_path):
+        raise ValueError('PDF exceeds the 40-page enrichment limit')
+
+    assert process_one(q2, processor=raise_limit)
+    assert q2.status()[0]['state'] == 'failed'
+    assert '40-page' in q2.status()[0]['error']
+    assert q2.claim(now=999999) is None
+
+
+def test_visual_processor_keeps_vision_enabled_after_per_page_value_error(tmp_path, monkeypatch):
+    import httpx
+    from pypdf import PdfWriter
+
+    from vecgrep.backend.ingestion import visual_processor as vp
+
+    source = tmp_path / 'two-pages.pdf'
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=100)
+    writer.add_blank_page(width=200, height=100)
+    with source.open('wb') as handle:
+        writer.write(handle)
+
+    monkeypatch.setattr(vp, 'ocr', lambda *a, **kw: '')
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            # Empty content -> parse_vision raises ValueError on page 1 only.
+            return httpx.Response(200, json={'done': True, 'message': {'content': ''}})
+        return httpx.Response(200, json={'done': True, 'done_reason': 'stop', 'message': {'content': 'Page 2 chart'}})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        processor = vp.VisualProcessor(
+            vision_url='http://example.test', model='test', scratch=tmp_path, client=client,
+        )
+        text, complete, error = processor(source)
+
+    assert len(calls) == 2
+    assert 'Page 2 chart' in text
+    assert not complete
+    assert 'Vision page 1: ValueError' in error
+
+
+def test_image_adapter_hashes_once_sets_visual_generated_and_wraps_sqlite_error(tmp_path, monkeypatch):
+    import sqlite3
+
+    from vecgrep.backend.ingestion import visual_queue as vq
+    from vecgrep.backend.ingestion.adapters.base import AdapterError
+    from vecgrep.backend.ingestion.adapters.image import ImageAdapter
+
+    monkeypatch.setenv('VECGREP_VISUAL_ENABLED', '1')
+    source = tmp_path / 'chart.png'
+    source.write_bytes(b'img-bytes')
+
+    hashes = []
+    orig_fp = vq.fingerprint
+
+    def counting_fp(path):
+        hashes.append(path)
+        return orig_fp(path)
+
+    monkeypatch.setattr(vq, 'fingerprint', counting_fp)
+
+    doc = next(ImageAdapter().load(str(source)))
+    assert doc.metadata['visual_state'] == 'pending'
+    assert doc.metadata['visual_generated'] is False
+    assert len(hashes) == 1
+
+    # Complete enrichment -> visual_generated flips to True, still hashed only once per load.
+    q = VisualQueue.default()
+    job = q.claim()
+    assert job is not None
+    q.complete(job, 'Chart description')
+    hashes.clear()
+    doc2 = next(ImageAdapter().load(str(source)))
+    assert doc2.metadata['visual_generated'] is True
+    assert len(hashes) == 1
+
+    # sqlite3.Error from queue wraps cleanly in AdapterError.
+    def broken_default():
+        raise sqlite3.OperationalError('database is locked')
+
+    monkeypatch.setattr('vecgrep.backend.ingestion.adapters.image.VisualQueue.default', broken_default)
+    with pytest.raises(AdapterError, match='Could not queue image'):
+        list(ImageAdapter().load(str(source)))

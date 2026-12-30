@@ -210,14 +210,18 @@ def _metadata_value(value: Any, *, sensitive: bool = False) -> Any:
     return redact_secrets(value) if isinstance(value, str) else value
 
 
+_FM_OPEN_RE = re.compile(r"\A---\r?(?:\n|\Z)")
+_FM_CLOSE_RE = re.compile(r"\r?\n---\r?(?=\n|\Z)")
+
+
 def _mask_frontmatter(text: str, meta: dict) -> str:
-    # The flat frontmatter parser also lifts indented fields into metadata.
-    # Mask both representations, including duplicate and multiline values, and
-    # still mask sensitive lines through EOF when the closing fence is missing.
-    end = text.find("\n---", 3)
-    closed = end >= 0
-    head = text[:end] if closed else text
-    tail = text[end:] if closed else ""
+    # Mask both text and lifted metadata representations, including duplicate
+    # and multiline values, and still mask sensitive lines through EOF when the
+    # closing standalone `---` fence is missing.
+    close_match = _FM_CLOSE_RE.search(text, 3)
+    closed = close_match is not None
+    head = text[:close_match.start()] if closed else text
+    tail = text[close_match.start():] if closed else ""
     safe = []
     sensitive_indent = None
     unclosed_flow = False
@@ -270,19 +274,27 @@ def redact_document(doc: Document) -> Document:
         key: value if key in routing else _metadata_value(value, sensitive=_sensitive_key(key))
         for key, value in doc.metadata.items()
     }
-    # Match entire PEM blocks before masking individual field headers.
-    text = doc.text
-    if adapter == "markdown" and text.startswith("---"):
+    # Strip leading UTF-8 BOM before detecting markdown frontmatter, and match
+    # entire PEM blocks before masking individual field headers.
+    text = doc.text.lstrip("\ufeff")
+    if adapter == "markdown" and _FM_OPEN_RE.match(text):
         text = _mask_frontmatter(_PRIVATE_KEY.sub(REDACTION_MASK, text), meta)
     text = redact_secrets(text)
     if text == doc.text and meta == doc.metadata:
         return doc
     source_id = doc.source_id
     if adapter in {"chatgpt_export", "claude_export"}:
-        # ID-less conversations use the title as a fragment. Keep real IDs
-        # and paths stable without collapsing distinct masked titles together.
+        # ID-less conversations use the title as a fragment (optionally with an
+        # index suffix when duplicate titles occur). Keep real IDs and paths
+        # stable without collapsing distinct masked titles together.
         title = doc.metadata.get("title")
-        if title and title != meta["title"] and source_id == f"{meta.get('path')}#{title}":
-            fragment = hashlib.sha256(title.encode()).hexdigest()
-            source_id = f"{meta['path']}#{fragment}"
+        if title and title != meta["title"]:
+            prefix = f"{meta.get('path')}#{title}"
+            if source_id == prefix:
+                fragment = hashlib.sha256(title.encode()).hexdigest()
+                source_id = f"{meta['path']}#{fragment}"
+            elif source_id.startswith(f"{prefix}-"):
+                suffix = source_id[len(prefix):]
+                fragment = hashlib.sha256(title.encode()).hexdigest()
+                source_id = f"{meta['path']}#{fragment}{suffix}"
     return replace(doc, source_id=source_id, text=text, metadata=meta)

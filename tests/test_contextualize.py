@@ -659,3 +659,209 @@ def test_context_masks_queued_input_generated_output_and_cached_text(store, monk
         assert len(texts) == 2 and all(token not in text for text in texts)
         db.execute("UPDATE contexts SET context = ?", (token,))
     assert token not in repr(store.get_many(["one", "two"]))
+
+
+# ── R2 hardening regressions ──
+
+
+def test_reindex_via_api_preserves_queue_on_auth_errors_and_existing_files_and_normalizes_fragments(
+    tmp_path, monkeypatch
+):
+    existing = tmp_path / "export.json"
+    existing.write_text("[]", encoding="utf-8")
+    colon_file = tmp_path / "notes: 2026.md"
+    colon_file.write_text("hi", encoding="utf-8")
+    seen_bodies = []
+
+    # 1. 401/403/405 must NEVER drop queued chunks (return False, not None).
+    for status in (401, 403, 405):
+        monkeypatch.setattr(
+            W.httpx,
+            "post",
+            lambda url, _status=status, **kw: httpx.Response(_status, request=httpx.Request("POST", url)),
+        )
+        reindex = W.reindex_via_api("http://api", "tok")
+        assert reindex("chats", "/gone.md", "sentence_window") is False
+        assert reindex.batch("chats", ["/gone.md", str(existing)], "sentence_window") == {
+            "/gone.md": False,
+            str(existing): False,
+        }
+
+    # 2. 400/404 drops ONLY when non-URL local backing path is truly absent.
+    for status in (400, 404):
+        monkeypatch.setattr(
+            W.httpx,
+            "post",
+            lambda url, _status=status, **kw: httpx.Response(_status, request=httpx.Request("POST", url)),
+        )
+        reindex = W.reindex_via_api("http://api", "")
+        assert reindex("chats", str(existing), "sentence_window") is False
+        assert reindex("chats", f"{existing}#conv-1", "sentence_window") is False
+        assert reindex("chats", "https://example.com/page", "sentence_window") is False
+        assert reindex("chats", "/definitely/missing/export.json#conv-1", "sentence_window") is None
+
+    # 3. Fragment source_ids are normalized before POSTing; failed entries with colons match via prefix
+    # and return False unless backing path is confirmed gone.
+    def post_ok(url, **kw):
+        seen_bodies.append(kw["json"])
+        return httpx.Response(
+            200,
+            json={
+                "docs": 1,
+                "chunks": 1,
+                "skipped": 0,
+                "failed": [
+                    f"{colon_file}: ValueError: boom",
+                    "/missing: file.md: FileNotFoundError: gone",
+                ],
+            },
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(W.httpx, "post", post_ok)
+    reindex = W.reindex_via_api("http://api", "")
+    assert reindex("chats", f"{existing}#conv-1", "sentence_window") is True
+    assert seen_bodies[-1]["source"] == str(existing)
+
+    batch_out = reindex.batch(
+        "chats",
+        [f"{existing}#conv-1", f"{existing}#conv-2", str(colon_file), "/missing: file.md"],
+        "sentence_window",
+    )
+    assert seen_bodies[-1]["sources"] == [str(existing), str(colon_file), "/missing: file.md"]
+    assert batch_out[f"{existing}#conv-1"] is True
+    assert batch_out[f"{existing}#conv-2"] is True
+    assert batch_out[str(colon_file)] is False
+    assert batch_out["/missing: file.md"] is None
+
+
+def test_slots_busy_ignores_endpoints_own_active_requests():
+    def one_busy(request):
+        return httpx.Response(200, json=[{"id": 0, "is_processing": True}, {"id": 1, "is_processing": False}])
+
+    def two_busy(request):
+        return httpx.Response(200, json=[{"id": 0, "is_processing": True}, {"id": 1, "is_processing": True}])
+
+    lane = _endpoint("lane", concurrency=2)
+    lane.slots_url = "http://lane.test/slots"
+    lane.enter()
+    try:
+        assert not W.slots_busy(lane, httpx.Client(transport=httpx.MockTransport(one_busy)))
+        assert W.slots_busy(lane, httpx.Client(transport=httpx.MockTransport(two_busy)))
+    finally:
+        lane.leave()
+
+
+def test_clean_strips_unclosed_truncated_think_and_batch_rejects_non_string_contexts(store):
+    assert W.clean("<think>truncated reasoning without closing tag") == ""
+    assert W.clean("Real answer<think>stray open") == "Real answer"
+
+    _two_docs(store)
+    group = store.claim_group(3)
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"contexts": [null, {"bad": 1}, "ok"]}'}}]},
+            )
+        return httpx.Response(200, json={"choices": [{"message": {"content": "single ok"}}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert W.process_group(store, group, _endpoint("box"), client) == ["done"] * 3
+    # 1 rejected batch + 3 single-chunk fallbacks; never stored literal "None" or dict repr.
+    assert len(calls) == 4
+    vals = list(store.get_many([r["key"] for r in group]).values())
+    assert vals == ["single ok"] * 3
+
+
+def test_non_contiguous_chunks_are_not_merged_into_one_batch(store):
+    doc = Document(
+        source_id="/t/sparse.md",
+        text="alpha block. " + ("middle filler sentence. " * 250) + "omega block.",
+        metadata={"title": "sparse"},
+    )
+    c1 = _chunk(doc, "alpha block.")
+    c2 = _chunk(doc, "omega block.")
+    payload1 = C.job_payload(doc, c1)
+    payload2 = C.job_payload(doc, c2)
+    assert payload1["start"] == c1.start and payload1["end"] == c1.end
+    assert payload2["start"] == c2.start and payload2["end"] == c2.end
+
+    with pytest.raises(ValueError, match="contiguous"):
+        W.generate_batch(_endpoint("box"), [payload1, payload2], _reply('{"contexts": ["a", "b"]}'))
+
+    C.apply(store, "chats", "sentence_window", doc, [c1, c2])
+    group = store.claim_group(2)
+    prompts = []
+
+    def capture(request):
+        body = json.loads(request.content)
+        prompts.append(body["messages"][-1]["content"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ctx"}}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(capture))
+    assert W.process_group(store, group, _endpoint("box"), client) == ["done", "done"]
+    assert len(prompts) == 2
+    assert "<chunk>alpha block.</chunk>" in prompts[0] and "omega block." not in prompts[0]
+    assert "<chunk>omega block.</chunk>" in prompts[1] and "alpha block." not in prompts[1]
+
+
+def test_context_store_fails_exhausted_leases_snapshots_done_keys_and_run_once_closes_client(
+    store, monkeypatch
+):
+    # 1. Poison-pill expired leases fail instead of infinite re-claim.
+    _queue(store, 1)
+    for _ in range(3):
+        claimed = store.claim(1, lease_s=-1.0, max_attempts=3)
+        assert len(claimed) == 1
+    assert store.claim(1, lease_s=60.0, max_attempts=3) == []
+    assert store.counts().get("failed", 0) == 1
+
+    # Also verified via claim_group.
+    store2 = C.ContextStore(store.path.with_name("contexts2.db"))
+    _queue(store2, 1)
+    for _ in range(3):
+        claimed = store2.claim_group(1, lease_s=-1.0, max_attempts=3)
+        assert len(claimed) == 1
+    assert store2.claim_group(1, lease_s=60.0, max_attempts=3) == []
+    assert store2.counts().get("failed", 0) == 1
+
+    # 2. Snapshot done keys before reindex() so a chunk finishing mid-reindex is NOT wiped.
+    store3 = C.ContextStore(store.path.with_name("contexts3.db"))
+    doc = _doc("first. second.")
+    c1, c2 = _chunk(doc, "first."), _chunk(doc, "second.")
+    C.apply(store3, "chats", "sentence_window", doc, [c1])
+    [j1] = store3.claim(1)
+    store3.finish(j1["key"], "ctx1", "m")
+
+    def reindex_with_concurrent_finish(corpus, source, chunker):
+        # While reindex is in flight, a second chunk is queued and completed.
+        C.apply(store3, "chats", "sentence_window", doc, [c2])
+        [j2] = store3.claim(1)
+        store3.finish(j2["key"], "ctx2", "m")
+        return True
+
+    assert W.reindex_ready(store3, reindex_with_concurrent_finish) == 1
+    # c2 must still be 'done' and ready for the next reindex pass!
+    assert store3.counts().get("done", 0) == 1
+    assert len(store3.ready_sources()) == 1
+
+    # 3. run_once closes a self-created httpx.Client.
+    closed = []
+
+    class _TrackingClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(W.httpx, "Client", _TrackingClient)
+    W.run_once(store3, [], lambda c, s, ch: True)
+    assert closed == [True]

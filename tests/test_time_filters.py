@@ -435,3 +435,23 @@ class TestSchemaFieldFilters:
         r = _result(metadata={"status": "active", "tier": "protected"})
         assert _passes_filters(r, ["meta.status=active", "meta.tier=protected"]) is True
         assert _passes_filters(r, ["meta.status=active", "meta.tier=normal"]) is False
+
+
+def test_bom_quoted_frontmatter_and_labeled_tz_timestamp_work_end_to_end(tmp_path):
+    from vecgrep.backend.ingestion.adapters.markdown import MarkdownAdapter
+    from vecgrep.backend.privacy import is_opt_in_only, is_retired
+
+    p = tmp_path / "entry.md"
+    p.write_bytes(
+        b'\xef\xbb\xbf---\n'
+        b'status: "retired"\n'
+        b"tags: ['opt-in-only']\n"
+        b'date: 2026-01-15T08:30:00-07:00 (PT)\n'
+        b'---\n\nbody\n'
+    )
+    [doc] = list(MarkdownAdapter().load(str(p)))
+    assert is_retired(doc.metadata)
+    assert is_opt_in_only(doc.metadata)
+    r = _hit(doc.timestamp, source_id=doc.source_id, metadata=doc.metadata)
+    assert _passes_filters(r, ["after:2026-01-15T15:00", "before:2026-01-15T16:00"])
+    assert _passes_filters(r, ["meta.status=retired"])

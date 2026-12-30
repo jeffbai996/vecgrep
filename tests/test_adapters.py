@@ -679,3 +679,452 @@ def test_redact_document_masks_unclosed_markdown_frontmatter_through_eof():
     assert f"{ib_pwd}: {REDACTION_MASK}" in safe.text
     assert "status: active" in safe.text
     assert "Ordinary paragraph after unclosed frontmatter." in safe.text
+
+
+# ── R2 hardening regressions ──
+
+
+def test_markdown_frontmatter_handles_bom_strict_fences_quotes_and_block_lists(tmp_path):
+    import pytest
+
+    from vecgrep.backend.ingestion.adapters.base import AdapterError, Document
+    from vecgrep.backend.ingestion.adapters.markdown import parse_frontmatter
+    from vecgrep.backend.ingestion.redact import REDACTION_MASK, redact_document
+
+    # Leading UTF-8 BOM, quoted scalars, single-quoted flow lists, block lists,
+    # nested indented keys that must NOT hijack top-level keys, and non-fence `----` / `---text`.
+    raw = (
+        "\ufeff---\r\n"
+        'status: "retired"\r\n'
+        "expires_at: '2020-01-01T00:00:00Z'\r\n"
+        "tags:\r\n"
+        "  - opt-in-only\r\n"
+        "  - 'quarantine'\r\n"
+        "nested:\r\n"
+        "  status: active\r\n"
+        "  tier: normal\r\n"
+        "----\r\n"
+        "---not-a-fence\r\n"
+        "tier: 'protected'\r\n"
+        "alt_tags: ['opt-in-only', 'alpha, beta']\r\n"
+        'note: "a" and "b"\r\n'
+        "---\r\n"
+        "\r\n"
+        "Body text.\r\n"
+    )
+    fm = parse_frontmatter(raw)
+    assert fm["status"] == "retired"
+    assert fm["expires_at"] == "2020-01-01T00:00:00Z"
+    assert fm["tags"] == ["opt-in-only", "quarantine"]
+    assert fm["tier"] == "protected"
+    assert fm["alt_tags"] == ["opt-in-only", "alpha, beta"]
+    assert fm["note"] == '"a" and "b"'
+
+    # Horizontal rule `----` or `---not-a-fence` at top of file is NOT frontmatter.
+    assert parse_frontmatter("----\nstatus: retired\n---\nbody\n") == {}
+    assert parse_frontmatter("---not-a-fence\nstatus: retired\n---\nbody\n") == {}
+
+    # Reading UTF-8-BOM file from disk strips BOM and populates metadata cleanly.
+    p = tmp_path / "bom.md"
+    p.write_bytes(b"\xef\xbb\xbf---\nstatus: \"retired\"\ntags: ['opt-in-only']\n---\n\nbody\n")
+    [doc] = list(MarkdownAdapter().load(str(p)))
+    assert not doc.text.startswith("\ufeff")
+    assert doc.metadata["status"] == "retired"
+    assert doc.metadata["tags"] == ["opt-in-only"]
+
+    # redact_document strips BOM and ignores fake `----`/`---not-a-fence` closers.
+    seed = "SyntheticBomSeed99"
+    bom_doc = Document(
+        "bom-secret.md",
+        f"\ufeff---\n----\n---not-a-fence\nTOTP_SEED:\n  - {seed}\n---\nbody\n",
+        metadata={"adapter": "markdown", "path": "bom-secret.md"},
+    )
+    safe = redact_document(bom_doc)
+    assert not safe.text.startswith("\ufeff")
+    assert seed not in safe.text
+    assert f"TOTP_SEED: {REDACTION_MASK}" in safe.text
+
+    # Unindented duplicate reserved field still raises AdapterError.
+    with pytest.raises(AdapterError, match="duplicate reserved"):
+        parse_frontmatter("---\nstatus: active\nstatus: retired\n---\nbody\n")
+
+
+def test_chatgpt_export_cycles_current_node_validation_timestamp_and_dedup(tmp_path):
+    from vecgrep.backend.ingestion.redact import redact_document
+
+    # 1. Cycle in children AND cycle in parent must terminate without hanging.
+    cyclic = tmp_path / "cyclic.json"
+    cyclic.write_text(
+        json.dumps([
+            {
+                "id": "cyc-children",
+                "title": "child cycle",
+                "create_time": 1700000100.5,
+                "mapping": {
+                    "n0": {"id": "n0", "parent": None, "children": ["n1"], "message": None},
+                    "n1": {
+                        "id": "n1",
+                        "parent": "n0",
+                        "children": ["n0"],
+                        "message": {
+                            "author": {"role": "user"},
+                            "content": {"content_type": "text", "parts": ["looping child"]},
+                        },
+                    },
+                },
+            },
+            {
+                "id": "cyc-parent",
+                "title": "parent cycle",
+                "current_node": "p2",
+                "create_time": 1700000200,
+                "mapping": {
+                    "p1": {
+                        "id": "p1",
+                        "parent": "p2",
+                        "children": ["p2"],
+                        "message": {
+                            "author": {"role": "user"},
+                            "content": {"content_type": "text", "parts": ["first"]},
+                        },
+                    },
+                    "p2": {
+                        "id": "p2",
+                        "parent": "p1",
+                        "children": ["p1"],
+                        "message": {
+                            "author": {"role": "assistant"},
+                            "content": {"content_type": "text", "parts": ["second"]},
+                        },
+                    },
+                },
+            },
+        ]),
+        encoding="utf-8",
+    )
+    docs = list(ChatGPTExportAdapter().load(str(cyclic)))
+    assert len(docs) == 2
+    assert "looping child" in docs[0].text
+    assert docs[0].timestamp == 1700000100.5
+    assert "first" in docs[1].text and "second" in docs[1].text
+    assert docs[1].timestamp == 1700000200.0
+
+    # 2. current_node chooses the active regenerated branch instead of abandoned children[0].
+    branched = tmp_path / "branched.json"
+    branched.write_text(
+        json.dumps([
+            {
+                "id": "b1",
+                "title": "regen",
+                "create_time": 1700000300,
+                "current_node": "n3",
+                "mapping": {
+                    "n0": {"id": "n0", "parent": None, "children": ["n1"], "message": None},
+                    "n1": {
+                        "id": "n1",
+                        "parent": "n0",
+                        "children": ["n2", "n3"],
+                        "message": {
+                            "author": {"role": "user"},
+                            "content": {"content_type": "text", "parts": ["question"]},
+                        },
+                    },
+                    "n2": {
+                        "id": "n2",
+                        "parent": "n1",
+                        "children": [],
+                        "message": {
+                            "author": {"role": "assistant"},
+                            "content": {"content_type": "text", "parts": ["abandoned draft"]},
+                        },
+                    },
+                    "n3": {
+                        "id": "n3",
+                        "parent": "n1",
+                        "children": [],
+                        "message": {
+                            "author": {"role": "assistant"},
+                            "content": {"content_type": "text", "parts": ["chosen regen"]},
+                        },
+                    },
+                },
+            }
+        ]),
+        encoding="utf-8",
+    )
+    [bdoc] = list(ChatGPTExportAdapter().load(str(branched)))
+    assert "chosen regen" in bdoc.text
+    assert "abandoned draft" not in bdoc.text
+
+    # 3. Malformed nodes/fields skipped cleanly; duplicate/missing ids disambiguated; BOM supported.
+    secret_title = "sk-" + "synthetic" * 4
+    messy = tmp_path / "messy.json"
+    messy.write_bytes(
+        b"\xef\xbb\xbf"
+        + json.dumps([
+            {
+                "id": "bad-mapping",
+                "title": "bad",
+                "mapping": ["not-a-dict"],
+            },
+            {
+                "id": "dup",
+                "title": "first dup",
+                "mapping": {
+                    "n0": "not-a-dict",
+                    "n1": {
+                        "parent": None,
+                        "children": "not-a-list",
+                        "message": {
+                            "author": "not-a-dict",
+                            "content": {"parts": ["ok-1"]},
+                        },
+                    },
+                },
+            },
+            {
+                "id": "dup",
+                "title": "second dup",
+                "mapping": {
+                    "n1": {
+                        "parent": None,
+                        "children": [],
+                        "message": {
+                            "author": {"role": "user"},
+                            "content": {"parts": ["ok-2"]},
+                        },
+                    },
+                },
+            },
+            {
+                "title": secret_title,
+                "mapping": {
+                    "n1": {
+                        "parent": None,
+                        "children": [],
+                        "message": {"author": {"role": "user"}, "content": "ok-3"},
+                    },
+                },
+            },
+            {
+                "title": secret_title,
+                "mapping": {
+                    "n1": {
+                        "parent": None,
+                        "children": [],
+                        "message": {"author": {"role": "user"}, "content": "ok-4"},
+                    },
+                },
+            },
+            {
+                "mapping": {
+                    "n1": {
+                        "parent": None,
+                        "children": [],
+                        "message": {"author": {"role": "user"}, "content": "ok-5"},
+                    },
+                },
+            },
+            {
+                "mapping": {
+                    "n1": {
+                        "parent": None,
+                        "children": [],
+                        "message": {"author": {"role": "user"}, "content": "ok-6"},
+                    },
+                },
+            },
+        ]).encode("utf-8")
+    )
+    assert ChatGPTExportAdapter.matches(str(messy))
+    mdocs = [redact_document(d) for d in ChatGPTExportAdapter().load(str(messy))]
+    assert len(mdocs) == 6
+    assert len({d.source_id for d in mdocs}) == 6
+    for d in mdocs:
+        assert secret_title not in d.source_id
+
+
+def test_url_adapter_enforces_streaming_cap_lowercase_ctype_and_decode_fallback(monkeypatch):
+    import gzip
+    import socket
+
+    import httpx
+    import pytest
+
+    from vecgrep.backend.ingestion.adapters import url as url_mod
+    from vecgrep.backend.ingestion.adapters.base import AdapterError
+    from vecgrep.backend.ingestion.adapters.url import URLAdapter
+
+    def pub_resolver(host, port, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", port or 443))]
+
+    monkeypatch.setattr(url_mod.socket, "getaddrinfo", pub_resolver)
+    monkeypatch.setattr(url_mod, "MAX_RESPONSE_BYTES", 1024)
+
+    real_client = httpx.Client
+
+    def _patch_client(handler):
+        def factory(**kwargs):
+            return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+        monkeypatch.setattr(url_mod.httpx, "Client", factory)
+
+    # 1. Oversize uncompressed stream is rejected with AdapterError.
+    _patch_client(lambda req: httpx.Response(200, headers={"content-type": "text/plain"}, content=b"x" * 2048))
+    with pytest.raises(AdapterError, match="limit"):
+        list(URLAdapter().load("https://example.com/big"))
+
+    # 2. Gzip bomb whose compressed body is tiny (<1024) but decoded bytes exceed cap is rejected.
+    bomb = gzip.compress(b"A" * 4096)
+    assert len(bomb) < 1024
+    _patch_client(
+        lambda req: httpx.Response(
+            200,
+            headers={"content-encoding": "gzip", "content-type": "text/plain"},
+            content=bomb,
+        )
+    )
+    with pytest.raises(AdapterError, match="limit"):
+        list(URLAdapter().load("https://example.com/bomb"))
+
+    # 3. Valid gzipped uppercase TEXT/HTML still strips <script> tags.
+    html_gz = gzip.compress(b"<html><head><title>Hi</title><script>evil()</script></head><body><p>Clean</p></body></html>")
+    _patch_client(
+        lambda req: httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip", "Content-Type": "TEXT/HTML; CHARSET=UTF-8"},
+            content=html_gz,
+        )
+    )
+    [html_doc] = list(URLAdapter().load("https://example.com/page"))
+    assert "Clean" in html_doc.text
+    assert "evil()" not in html_doc.text
+
+    # 4. Decoding errors (UnicodeError / LookupError) fall back to utf-8 replace instead of raising.
+    class _BrokenTextResponse:
+        status_code = 200
+        headers = httpx.Headers({"content-type": "text/plain; charset=bad"})
+        content = b"hello \xff world"
+
+        @property
+        def text(self):
+            raise LookupError("unknown encoding: bad")
+
+        def raise_for_status(self):
+            return None
+
+    monkeypatch.setattr(url_mod, "_get_public", lambda u, h: _BrokenTextResponse())
+    [fallback_doc] = list(URLAdapter().load("https://example.com/broken-enc"))
+    assert "hello" in fallback_doc.text and "world" in fallback_doc.text
+
+
+def test_pdf_adapter_wraps_encrypted_and_corrupt_pages_in_adapter_error(tmp_path, monkeypatch):
+    import pytest
+    from pypdf.errors import FileNotDecryptedError
+
+    from vecgrep.backend.ingestion.adapters import pdf as pdf_mod
+    from vecgrep.backend.ingestion.adapters.base import AdapterError
+
+    p = tmp_path / "enc.pdf"
+    p.write_bytes(b"%PDF-1.4")
+
+    class _EncryptedReader:
+        @property
+        def pages(self):
+            raise FileNotDecryptedError("File has not been decrypted")
+
+    monkeypatch.setattr(pdf_mod, "PdfReader", lambda _: _EncryptedReader())
+    with pytest.raises(AdapterError, match="Could not open PDF"):
+        list(pdf_mod.PDFAdapter().load(str(p)))
+
+    class _CorruptPagesReader:
+        @property
+        def pages(self):
+            raise KeyError("/Pages")
+
+    monkeypatch.setattr(pdf_mod, "PdfReader", lambda _: _CorruptPagesReader())
+    with pytest.raises(AdapterError, match="Could not open PDF"):
+        list(pdf_mod.PDFAdapter().load(str(p)))
+
+
+def test_claude_export_and_discord_jsonl_hardening(tmp_path):
+    # Claude export: BOM, timestamp, non-list chat_messages skipped, None text block ignored,
+    # duplicate/missing ids disambiguated.
+    cpath = tmp_path / "claude.json"
+    cpath.write_bytes(
+        b"\xef\xbb\xbf"
+        + json.dumps([
+            {
+                "uuid": "bad-msgs",
+                "name": "corrupt",
+                "created_at": "2026-05-18T06:45:21Z",
+                "chat_messages": "not-a-list",
+            },
+            {
+                "uuid": "dup-id",
+                "name": "first",
+                "created_at": "2026-05-18T06:45:21Z",
+                "chat_messages": [
+                    {
+                        "sender": "assistant",
+                        "content": [
+                            {"type": "tool_use", "text": None},
+                            {"type": "text", "text": "actual reply"},
+                        ],
+                    }
+                ],
+            },
+            {
+                "uuid": "dup-id",
+                "name": "second",
+                "created_at": "2026-05-19T00:00:00+00:00",
+                "chat_messages": [{"sender": "human", "content": "second msg"}],
+            },
+            {
+                "created_at": "2026-05-20T00:00:00Z",
+                "chat_messages": [{"sender": "human", "content": "nameless 1"}],
+            },
+            {
+                "created_at": "2026-05-20T01:00:00Z",
+                "chat_messages": [{"sender": "human", "content": "nameless 2"}],
+            },
+        ]).encode("utf-8")
+    )
+    assert ClaudeExportAdapter.matches(str(cpath))
+    cdocs = list(ClaudeExportAdapter().load(str(cpath)))
+    assert len(cdocs) == 4
+    assert len({d.source_id for d in cdocs}) == 4
+    assert "None" not in cdocs[0].text
+    assert "actual reply" in cdocs[0].text
+    assert cdocs[0].timestamp == _epoch("2026-05-18T06:45:21+00:00")
+    assert cdocs[1].timestamp == _epoch("2026-05-19T00:00:00+00:00")
+
+    # Discord JSONL: UTF-8 BOM, corrupt leading lines skipped up to 20 lines in matches(),
+    # nested author with None/empty name falls through to username/global_name, timestamp populated.
+    dpath = tmp_path / "chat.jsonl"
+    dpath.write_bytes(
+        b"\xef\xbb\xbf"
+        + (
+            "{broken-json-line\n"
+            '{"header": "meta"}\n'
+            + json.dumps({
+                "author": {"name": None, "username": "", "global_name": "Alice"},
+                "content": "hello there",
+                "timestamp": "2026-05-27T14:30:00-07:00",
+            })
+            + "\n"
+        ).encode("utf-8")
+    )
+    assert DiscordJSONLAdapter.matches(str(dpath))
+    [ddoc] = list(DiscordJSONLAdapter().load(str(dpath)))
+    assert "Alice: hello there" in ddoc.text
+    assert "None:" not in ddoc.text
+    assert ddoc.timestamp == _epoch("2026-05-27T14:30:00-07:00")
+
+
+def test_dates_strips_bom_and_preserves_iso_datetime_before_trailing_labels() -> None:
+    bom_text = "\ufeffSaved: 2026-05-18T06:45:21-07:00 (PT)\n\nbody"
+    assert extract_timestamp(bom_text) == _epoch("2026-05-18T06:45:21-07:00")
+
+    utc_labeled = "Date: 2026-05-18 14:30:00Z (UTC)\n\nbody"
+    assert extract_timestamp(utc_labeled) == _epoch("2026-05-18T14:30:00+00:00")

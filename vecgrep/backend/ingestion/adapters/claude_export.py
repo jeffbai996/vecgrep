@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from pathlib import Path
 
+from ..dates import parse_timestamp
 from .base import (
     Adapter,
     AdapterError,
@@ -39,9 +40,9 @@ def _block_text(block) -> str:
         return block
     if isinstance(block, dict):
         # Claude content blocks: {"type": "text", "text": "..."}
-        if "text" in block:
+        if block.get("text"):
             return str(block["text"])
-        if "content" in block:
+        if block.get("content"):
             return _content_text(block["content"])
     return ""
 
@@ -76,34 +77,60 @@ class ClaudeExportAdapter(Adapter):
         if not isinstance(data, list):
             raise AdapterError(f"{source}: expected top-level JSON list")
 
-        for conv in data:
+        resolved = str(p.resolve())
+        seen_source_ids: set[str] = set()
+        for idx, conv in enumerate(data):
             if not isinstance(conv, dict):
                 continue
-            messages = conv.get("chat_messages") or conv.get("messages") or []
+            messages = conv.get("chat_messages")
+            if not isinstance(messages, list):
+                messages = conv.get("messages")
+            if not isinstance(messages, list):
+                continue
             lines: list[str] = []
             for msg in messages:
                 if not isinstance(msg, dict):
                     continue
                 sender = msg.get("sender") or msg.get("role") or "?"
-                content = (
-                    _content_text(msg.get("content"))
-                    or msg.get("text", "")
-                )
-                if content:
+                content = _content_text(msg.get("content"))
+                if not content:
+                    fallback_text = msg.get("text")
+                    if isinstance(fallback_text, str):
+                        content = fallback_text
+                if content.strip():
                     lines.append(f"{sender}: {content}")
             if not lines:
                 continue
 
-            title = conv.get("name") or conv.get("title") or conv.get("uuid") or "untitled"
-            cid = conv.get("uuid") or conv.get("id") or title
+            raw_id = conv.get("uuid") or conv.get("id")
+            raw_title = conv.get("name") or conv.get("title")
+            title = str(raw_title) if raw_title else (str(raw_id) if raw_id else "untitled")
+            if raw_id:
+                base_cid = str(raw_id)
+            elif raw_title:
+                base_cid = str(raw_title)
+            else:
+                base_cid = f"untitled-{idx}"
+            source_id = f"{resolved}#{base_cid}"
+            if source_id in seen_source_ids:
+                suffix = idx
+                candidate = f"{resolved}#{base_cid}-{suffix}"
+                while candidate in seen_source_ids:
+                    suffix += 1
+                    candidate = f"{resolved}#{base_cid}-{suffix}"
+                source_id = candidate
+            seen_source_ids.add(source_id)
+
+            created_at = conv.get("created_at")
             yield Document(
-                source_id=f"{p.resolve()}#{cid}",
+                source_id=source_id,
                 text="\n\n".join(lines),
                 metadata={
                     "adapter": self.name,
-                    "path": str(p.resolve()),
+                    "path": resolved,
                     "title": title,
-                    "created_at": conv.get("created_at") or "",
+                    "created_at": created_at or "",
                     "message_count": len(lines),
                 },
+                timestamp=parse_timestamp(created_at),
             )

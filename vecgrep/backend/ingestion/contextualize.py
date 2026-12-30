@@ -56,6 +56,8 @@ def job_payload(doc, chunk) -> dict:
         "before": text[max(0, start - WINDOW_BEFORE):start],
         "chunk": chunk.text,
         "after": text[end:end + WINDOW_AFTER],
+        "start": start,
+        "end": end,
     }
 
 
@@ -132,11 +134,18 @@ class ContextStore:
                 [(k, c, s, ch, json.dumps(p), now) for k, c, s, ch, p in rows])
             return db.total_changes - before
 
-    def claim(self, limit: int, lease_s: float = 900.0) -> list[sqlite3.Row]:
+    def claim(self, limit: int, lease_s: float = 900.0, max_attempts: int = 3) -> list[sqlite3.Row]:
         """Pending jobs, oldest source first, leased so a crashed worker's return."""
         now = time.time()
-        # One statement, so concurrent claimers never take the same job.
+        # Retire poison-pill jobs whose previous leases exhausted max_attempts
+        # before claiming fresh work.
         with self.connect() as db:
+            db.execute(
+                "UPDATE jobs SET state = 'failed', lease = 0, "
+                "error = CASE WHEN error = '' THEN 'lease attempts exhausted' ELSE error END "
+                "WHERE state = 'pending' AND lease < ? AND attempts >= ?",
+                (now, max_attempts),
+            )
             return db.execute(
                 "UPDATE jobs SET lease = ?, attempts = attempts + 1 WHERE key IN ("
                 "SELECT key FROM jobs WHERE state = 'pending' AND lease < ? "
@@ -144,11 +153,19 @@ class ContextStore:
                 "RETURNING key, corpus, source, chunker, payload",
                 (now + lease_s, now, limit)).fetchall()
 
-    def claim_group(self, limit: int, lease_s: float = 900.0) -> list[sqlite3.Row]:
+    def claim_group(
+        self, limit: int, lease_s: float = 900.0, max_attempts: int = 3
+    ) -> list[sqlite3.Row]:
         """Up to `limit` pending jobs of the oldest waiting source, in chunk order,
         so one request can write contexts for neighbouring chunks together."""
         now = time.time()
         with self.connect() as db:
+            db.execute(
+                "UPDATE jobs SET state = 'failed', lease = 0, "
+                "error = CASE WHEN error = '' THEN 'lease attempts exhausted' ELSE error END "
+                "WHERE state = 'pending' AND lease < ? AND attempts >= ?",
+                (now, max_attempts),
+            )
             rows = db.execute(
                 "UPDATE jobs SET lease = ?, attempts = attempts + 1 WHERE key IN ("
                 "SELECT key FROM jobs WHERE state = 'pending' AND lease < ? "
@@ -209,6 +226,35 @@ class ContextStore:
             return db.execute(
                 "SELECT corpus, source, MIN(chunker) AS chunker FROM jobs GROUP BY corpus, source "
                 "HAVING SUM(state = 'pending') = 0 AND SUM(state = 'done') > 0").fetchall()
+
+    def ready_done_keys(self) -> list[tuple[str, str, str, list[str]]]:
+        """Snapshot (corpus, source, chunker, done_keys) for every ready source."""
+        with self.connect() as db:
+            ready = db.execute(
+                "SELECT corpus, source, MIN(chunker) AS chunker FROM jobs GROUP BY corpus, source "
+                "HAVING SUM(state = 'pending') = 0 AND SUM(state = 'done') > 0").fetchall()
+            out: list[tuple[str, str, str, list[str]]] = []
+            for row in ready:
+                keys = [
+                    r["key"]
+                    for r in db.execute(
+                        "SELECT key FROM jobs WHERE corpus = ? AND source = ? AND state = 'done'",
+                        (row["corpus"], row["source"]),
+                    ).fetchall()
+                ]
+                if keys:
+                    out.append((row["corpus"], row["source"], row["chunker"], keys))
+            return out
+
+    def forget_keys(self, keys: Sequence[str]) -> None:
+        """Drop only the exact snapshotted finished job keys."""
+        if not keys:
+            return
+        with self.connect() as db:
+            db.executemany(
+                "DELETE FROM jobs WHERE key = ? AND state = 'done'",
+                [(k,) for k in keys],
+            )
 
     def forget_source(self, corpus: str, source: str) -> None:
         """Drop a reindexed source's finished jobs; failures stay for inspection."""

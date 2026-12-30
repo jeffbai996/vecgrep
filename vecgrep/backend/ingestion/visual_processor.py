@@ -119,10 +119,16 @@ class VisualProcessor:
                     response.raise_for_status()
                     description = parse_vision(response.json())
                     page.append('[Generated visual description; verify details against original]\n' + description)
+                except httpx.TransportError as exc:
+                    errors.append(f'Vision page {number}: {type(exc).__name__}')
+                    # One unavailable host must not add a timeout per page.
+                    vision_available = False
+                except httpx.HTTPStatusError as exc:
+                    errors.append(f'Vision page {number}: {type(exc).__name__}')
+                    if exc.response.status_code >= 500:
+                        vision_available = False
                 except (httpx.HTTPError, ValueError, AttributeError, TypeError) as exc:
                     errors.append(f'Vision page {number}: {type(exc).__name__}')
-                    # One unavailable laptop must not add a timeout per page.
-                    vision_available = False
             if page:
                 sections.append(f'[page {number}]\n' + '\n\n'.join(page))
         if not self.vision_url:

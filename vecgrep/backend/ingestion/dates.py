@@ -14,6 +14,7 @@ many sources and must never raise.
 """
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,8 +24,22 @@ _LABELED_RE = re.compile(
     r"^\s*(?:date|saved|created|created_at|timestamp|ts)\s*[:=]\s*(.+?)\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
-# Bare YYYY-MM-DD anywhere in a filename stem.
+# ISO-8601 datetime prefix (preserves time and timezone offset before trailing
+# labels such as "(PT)" or "(UTC)").
+_ISO_DATETIME_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:?\d{2})?)"
+)
+# Bare YYYY-MM-DD anywhere in a filename stem or date fallback.
 _FILENAME_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+
+
+def _from_iso(candidate: str) -> datetime | None:
+    if candidate.endswith(("Z", "z")):
+        candidate = candidate[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(candidate)
+    except ValueError:
+        return None
 
 
 def _parse_iso(value: str) -> float | None:
@@ -32,23 +47,32 @@ def _parse_iso(value: str) -> float | None:
     value = value.strip().strip("\"'")
     if not value:
         return None
-    # datetime.fromisoformat handles 'YYYY-MM-DD' and full datetimes with
-    # offset. Python <3.11 chokes on a trailing 'Z'; normalize it.
-    candidate = value.replace("Z", "+00:00")
-    try:
-        dt = datetime.fromisoformat(candidate)
-    except ValueError:
+    dt = _from_iso(value)
+    if dt is None:
+        m = _ISO_DATETIME_RE.search(value)
+        if m:
+            dt = _from_iso(m.group(1))
+    if dt is None:
         # Fall back to a plain date prefix if the value has trailing junk.
         m = _FILENAME_DATE_RE.search(value)
-        if not m:
-            return None
-        try:
-            dt = datetime.fromisoformat(m.group(1))
-        except ValueError:
-            return None
+        if m:
+            dt = _from_iso(m.group(1))
+    if dt is None:
+        return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.timestamp()
+
+
+def parse_timestamp(value: object) -> float | None:
+    """Parse a numeric Unix epoch (seconds) or ISO date/datetime string."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) and value > 0 else None
+    if isinstance(value, str):
+        return _parse_iso(value)
+    return None
 
 
 def extract_timestamp(text: str, path: str | None = None) -> float | None:
@@ -61,6 +85,7 @@ def extract_timestamp(text: str, path: str | None = None) -> float | None:
     # deep in prose doesn't win over the document's own metadata. A memory
     # store writes `Saved: <iso>` near the top; transcripts use frontmatter
     # `date: <iso>`.
+    text = text.lstrip("\ufeff")
     head = "\n".join(text.splitlines()[:15])
     for m in _LABELED_RE.finditer(head):
         ts = _parse_iso(m.group(1))

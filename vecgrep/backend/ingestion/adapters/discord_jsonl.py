@@ -17,26 +17,33 @@ import json
 from collections.abc import Iterator
 from pathlib import Path
 
+from ..dates import extract_timestamp, parse_timestamp
 from .base import Adapter, AdapterError, Document
 from .registry import register_adapter
 
 _AUTHOR_KEYS = ("author", "username", "user", "from")
 _CONTENT_KEYS = ("content", "text", "message", "body")
 _TIMESTAMP_KEYS = ("timestamp", "ts", "time", "created_at", "date")
+_PEEK_LINE_LIMIT = 20
 
 
 def _peek_first_line(path: Path) -> dict | None:
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as f:
+        with path.open("r", encoding="utf-8-sig", errors="replace") as f:
+            checked = 0
             for line in f:
                 line = line.strip()
                 if not line:
                     continue
+                checked += 1
                 try:
                     obj = json.loads(line)
                 except json.JSONDecodeError:
-                    return None
-                return obj if isinstance(obj, dict) else None
+                    obj = None
+                if isinstance(obj, dict) and _looks_like_discord(obj):
+                    return obj
+                if checked >= _PEEK_LINE_LIMIT:
+                    break
     except OSError:
         return None
     return None
@@ -54,7 +61,7 @@ def _author_name(obj: dict) -> str:
         if isinstance(v, dict):
             # Discord exports often nest: {"author": {"name": "...", "id": "..."}}
             for sub in ("name", "username", "global_name"):
-                if sub in v:
+                if v.get(sub):
                     return str(v[sub])
         elif v:
             return str(v)
@@ -69,12 +76,17 @@ def _content_text(obj: dict) -> str:
     return ""
 
 
-def _timestamp(obj: dict) -> str | None:
+def _raw_timestamp(obj: dict) -> object | None:
     for k in _TIMESTAMP_KEYS:
         v = obj.get(k)
         if v:
-            return str(v)
+            return v
     return None
+
+
+def _timestamp(obj: dict) -> str | None:
+    v = _raw_timestamp(obj)
+    return str(v) if v is not None else None
 
 
 @register_adapter
@@ -94,13 +106,14 @@ class DiscordJSONLAdapter(Adapter):
     def load(self, source: str) -> Iterator[Document]:
         p = Path(source)
         try:
-            raw = p.read_text(encoding="utf-8", errors="replace")
+            raw = p.read_text(encoding="utf-8-sig", errors="replace")
         except OSError as e:
             raise AdapterError(f"Could not read {source}: {e}") from e
 
         lines: list[str] = []
         first_ts: str | None = None
         last_ts: str | None = None
+        doc_timestamp: float | None = None
         message_count = 0
 
         for raw_line in raw.splitlines():
@@ -117,11 +130,15 @@ class DiscordJSONLAdapter(Adapter):
             if not content:
                 continue
             author = _author_name(obj)
-            ts = _timestamp(obj)
+            raw_ts = _raw_timestamp(obj)
+            ts = str(raw_ts) if raw_ts is not None else None
             if ts and first_ts is None:
                 first_ts = ts
             if ts:
                 last_ts = ts
+            parsed_ts = parse_timestamp(raw_ts)
+            if parsed_ts is not None:
+                doc_timestamp = parsed_ts
             # One line per message keeps message boundaries visible to the
             # chunker — sentence-window then groups consecutive messages.
             lines.append(f"{author}: {content}")
@@ -146,8 +163,12 @@ class DiscordJSONLAdapter(Adapter):
         if last_ts:
             metadata["last_timestamp"] = last_ts
 
+        if doc_timestamp is None:
+            doc_timestamp = extract_timestamp("", str(p))
+
         yield Document(
             source_id=str(p.resolve()),
             text=text,
             metadata=metadata,
+            timestamp=doc_timestamp,
         )
