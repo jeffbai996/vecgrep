@@ -526,3 +526,60 @@ def test_factory_hands_the_overflow_url_to_the_backend(monkeypatch) -> None:
     assert isinstance(b, OllamaBackend)
     assert b.base_url == "http://primary:11434"
     assert b.overflow_url == "http://overflow:11434"
+
+
+def test_overflow_rejects_wrong_dim_and_invalid_url_and_benches() -> None:
+    now = [0.0]
+
+    def primary(req: httpx.Request) -> httpx.Response:
+        import json as _j
+        n = len(_j.loads(req.content)["input"])
+        return httpx.Response(200, json={"embeddings": [PRIMARY_VEC] * n})
+
+    def bad_dim(req: httpx.Request) -> httpx.Response:
+        import json as _j
+        n = len(_j.loads(req.content)["input"])
+        return httpx.Response(200, json={"embeddings": [[0.1, 0.2]] * n})
+
+    def bad_url(req: httpx.Request) -> httpx.Response:
+        raise httpx.InvalidURL("bad overflow url")
+
+    for handler in (bad_dim, bad_url):
+        b = OllamaBackend(
+            "http://primary:11434",
+            model="bge-m3",
+            overflow_url="http://overflow:11434",
+            clock=lambda: now[0],
+        )
+        b._client = httpx.Client(transport=httpx.MockTransport(primary))
+        b._overflows[0].client = httpx.Client(transport=httpx.MockTransport(handler))
+        assert b.embed(["a", "b"]) == [PRIMARY_VEC, PRIMARY_VEC]
+        assert b._overflows[0].benched_until > now[0]
+
+
+def test_overflow_worker_joins_peer_threads_on_exception() -> None:
+    import threading
+
+    joined = threading.Event()
+    started = threading.Event()
+
+    b = OllamaBackend(
+        "http://primary:11434",
+        model="bge-m3",
+        overflow_url="http://ov1:11434,http://ov2:11434",
+    )
+
+    def boom_on_first(endpoint, texts, timeout=None):
+        if endpoint.url == "http://ov1:11434":
+            assert started.wait(timeout=2.0)
+            raise RuntimeError("worker 0 exploded")
+        started.set()
+        import time as _t
+        _t.sleep(0.05)
+        joined.set()
+        return [PRIMARY_VEC] * len(texts)
+
+    b._embed_overflow = boom_on_first  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="worker 0 exploded"):
+        b._embed_windows_on_overflow([["a"], ["b"]])
+    assert joined.is_set()

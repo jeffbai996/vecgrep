@@ -1036,3 +1036,41 @@ def test_predict_direct_hf_forwards_token_type_ids() -> None:
     assert scores == [0.75]
     assert "token_type_ids" in seen
     assert seen["token_type_ids"].data[0][:3] == [0, 0, 1]
+
+
+def test_load_singleflights_concurrent_construction(monkeypatch) -> None:
+    import threading
+    import time
+
+    calls = 0
+    calls_lock = threading.Lock()
+    entered = threading.Event()
+    release = threading.Event()
+    sentinel = object()
+
+    def slow_construct(_name):
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+        entered.set()
+        assert release.wait(5)
+        return sentinel
+
+    monkeypatch.setattr(R, "_cache", {})
+    monkeypatch.setattr(R, "_load_locks", {})
+    monkeypatch.setattr(R, "_construct_model", slow_construct)
+
+    results: list[object] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(R._load("singleflight-model")))
+        for _ in range(3)
+    ]
+    for t in threads:
+        t.start()
+    assert entered.wait(5)
+    time.sleep(0.05)
+    release.set()
+    for t in threads:
+        t.join(5)
+    assert calls == 1
+    assert results == [sentinel, sentinel, sentinel]

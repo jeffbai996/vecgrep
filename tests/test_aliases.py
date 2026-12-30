@@ -162,3 +162,21 @@ def test_alias_expansion_can_be_disabled(svc, tmp_path, monkeypatch) -> None:
         return sum(1 for h in hits if "**ali**" in h.chunk)
     assert ali_hits(with_exp) >= ali_hits(without)
     assert ali_hits(with_exp) > 0
+
+
+def test_blank_canonical_punctuated_casefold_and_dedup(tmp_path: Path) -> None:
+    p = tmp_path / "aliases.json"
+    p.write_text(
+        json.dumps({"  ": ["skip"], "claude.ai": ["Claude.AI", "Anthropic Web"]}),
+        encoding="utf-8",
+    )
+    loaded = load_alias_map(p)
+    assert "  " not in loaded
+    expanded, matched = expand_query("check Claude.AI notes", loaded)
+    assert matched == ["claude.ai"]
+    # Neither claude.ai nor Claude.AI should be duplicated in additions.
+    assert expanded.casefold().count("claude.ai") == 1
+    assert "Anthropic Web" in expanded
+
+    dup_expanded, _ = expand_query("foo bar", {"foo": ["Baz", "baz"]})
+    assert dup_expanded.casefold().split().count("baz") == 1

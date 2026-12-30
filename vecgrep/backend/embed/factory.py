@@ -18,7 +18,7 @@ def _ollama_alive(base_url: str) -> bool:
     try:
         r = httpx.get(f"{base_url.rstrip('/')}/api/tags", timeout=2.0)
         return r.status_code == 200
-    except httpx.HTTPError:
+    except (httpx.HTTPError, httpx.InvalidURL):
         return False
 
 

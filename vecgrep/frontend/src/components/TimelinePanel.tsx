@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, Incident, TimelineGroup } from "../api";
 
 type Props = { corpus: string | null; corpusCount: number };
@@ -12,26 +12,50 @@ export default function TimelinePanel({ corpus, corpusCount }: Props) {
   const [incident, setIncident] = useState<Incident | null | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const reqIdRef = useRef(0);
+  const corpusRef = useRef(corpus);
+  corpusRef.current = corpus;
+
+  useEffect(() => {
+    reqIdRef.current += 1;
+    setGroups(null);
+    setIncident(undefined);
+    setError(null);
+    setBusy(false);
+  }, [corpus]);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!query.trim() || corpusCount === 0) return;
+    const reqId = ++reqIdRef.current;
+    const activeCorpus = corpus;
+    const activeMode = mode;
     setBusy(true);
     setError(null);
     const filters = filtersRaw.trim() ? filtersRaw.trim().split(/\s+/) : [];
     try {
-      if (mode === "timeline") {
-        setGroups(await api.timeline(query.trim(), corpus, 6, filters));
-        setIncident(undefined);
+      if (activeMode === "timeline") {
+        const nextGroups = await api.timeline(query.trim(), activeCorpus, 6, filters);
+        if (reqId === reqIdRef.current && activeCorpus === corpusRef.current) {
+          setGroups(nextGroups);
+          setIncident(undefined);
+        }
       } else {
-        setIncident(await api.incident(query.trim(), corpus, "hybrid", filters));
-        setGroups(null);
+        const nextIncident = await api.incident(query.trim(), activeCorpus, "hybrid", filters);
+        if (reqId === reqIdRef.current && activeCorpus === corpusRef.current) {
+          setIncident(nextIncident);
+          setGroups(null);
+        }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      if (mode === "timeline") setGroups([]); else setIncident(null);
+      if (reqId === reqIdRef.current && activeCorpus === corpusRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+        if (activeMode === "timeline") setGroups([]); else setIncident(null);
+      }
     } finally {
-      setBusy(false);
+      if (reqId === reqIdRef.current && activeCorpus === corpusRef.current) {
+        setBusy(false);
+      }
     }
   }
 
@@ -50,8 +74,8 @@ export default function TimelinePanel({ corpus, corpusCount }: Props) {
         </div>
         <div className="border-t border-zinc-800 p-2 flex items-center gap-2 flex-wrap">
           <div className="flex bg-zinc-900 rounded-lg p-0.5 text-[11px] font-mono">
-            <button type="button" onClick={() => setMode("timeline")} className={`px-3 py-1 rounded-md ${mode === "timeline" ? "bg-zinc-700 text-zinc-100" : "text-zinc-500"}`}>Timeline</button>
-            <button type="button" onClick={() => setMode("incident")} className={`px-3 py-1 rounded-md ${mode === "incident" ? "bg-zinc-700 text-zinc-100" : "text-zinc-500"}`}>Incident brief</button>
+            <button type="button" disabled={busy} onClick={() => setMode("timeline")} className={`px-3 py-1 rounded-md disabled:opacity-40 ${mode === "timeline" ? "bg-zinc-700 text-zinc-100" : "text-zinc-500"}`}>Timeline</button>
+            <button type="button" disabled={busy} onClick={() => setMode("incident")} className={`px-3 py-1 rounded-md disabled:opacity-40 ${mode === "incident" ? "bg-zinc-700 text-zinc-100" : "text-zinc-500"}`}>Incident brief</button>
           </div>
           <input value={filtersRaw} onChange={(e) => setFiltersRaw(e.target.value)} placeholder="Optional filters: after:7d speaker:alice source:*journal*" className="min-w-[240px] flex-1 bg-transparent px-2 py-1 text-[11px] font-mono text-zinc-400 placeholder:text-zinc-700 focus:outline-none" />
         </div>

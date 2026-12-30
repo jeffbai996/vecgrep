@@ -383,3 +383,115 @@ def test_default_client_has_bounded_connect():
     b._client = OllamaBackend._make_client()
     assert b._client.timeout.connect is not None
     assert b._client.timeout.connect <= 5.0
+
+
+def test_wrong_dim_vector_rejected_in_batch_and_single() -> None:
+    wrong = [0.1] * 8  # bge-m3 expects 1024
+    calls = {"batch": 0, "single": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        import json as _j
+        payload = _j.loads(req.content)["input"]
+        if isinstance(payload, list):
+            calls["batch"] += 1
+            return _rows([wrong] * len(payload))
+        calls["single"] += 1
+        return _ok(wrong)
+
+    b = _backend_with_handler(handler)
+    out = b.embed(["a", "b"])
+    assert calls["batch"] == 1
+    assert calls["single"] == 4  # 2 inputs x (1 try + 1 retry)
+    assert out == [[0.0] * 1024, [0.0] * 1024]
+
+
+def test_invalid_url_wrapped_as_embed_backend_error() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.InvalidURL("bad url")
+
+    b = _backend_with_handler(handler)
+    for texts in (["a", "b"], ["a"]):
+        try:
+            b.embed(texts)
+        except EmbedBackendError:
+            pass
+        else:
+            raise AssertionError(f"expected EmbedBackendError for {texts!r}")
+
+
+def test_ollama_close_closes_primary_and_overflow_clients() -> None:
+    closed: list[str] = []
+
+    class _Closable:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def close(self) -> None:
+            closed.append(self.label)
+
+    b = OllamaBackend("http://primary", model="bge-m3", overflow_url="http://ov1,http://ov2")
+    b._client = _Closable("primary")  # type: ignore[assignment]
+    b._overflows[0].client = _Closable("ov1")  # type: ignore[assignment]
+    b._overflows[1].client = _Closable("ov2")  # type: ignore[assignment]
+    b.close()
+    assert closed == ["primary", "ov1", "ov2"]
+
+
+def test_factory_ollama_alive_catches_invalid_url(monkeypatch) -> None:
+    from vecgrep.backend.embed import factory
+
+    def boom(*_a, **_k):
+        raise httpx.InvalidURL("malformed")
+
+    monkeypatch.setattr(httpx, "get", boom)
+    assert factory._ollama_alive("http://bad url") is False
+
+
+def test_openai_backend_validates_indices_dim_finiteness_and_close() -> None:
+    from types import SimpleNamespace
+
+    from vecgrep.backend.embed.openai import OpenAIBackend
+
+    closed = []
+
+    class _Client:
+        def __init__(self, data):
+            self.embeddings = SimpleNamespace(
+                create=lambda **_kw: SimpleNamespace(data=data)
+            )
+
+        def close(self):
+            closed.append(True)
+
+    b = OpenAIBackend.__new__(OpenAIBackend)
+    b.model = "custom"
+    b.dim = 2
+    b._client = _Client([])
+    assert b.embed([]) == []
+
+    # Out-of-order response items are sorted by index.
+    b._client = _Client([
+        SimpleNamespace(index=1, embedding=[2.0, 3.0]),
+        SimpleNamespace(index=0, embedding=[0.5, 1.5]),
+    ])
+    assert b.embed(["first", "second"]) == [[0.5, 1.5], [2.0, 3.0]]
+
+    # Non-contiguous indices, wrong dim, and NaN are rejected.
+    for bad_data in (
+        [SimpleNamespace(index=0, embedding=[1.0, 2.0]),
+         SimpleNamespace(index=2, embedding=[3.0, 4.0])],
+        [SimpleNamespace(index=0, embedding=[1.0])],
+        [SimpleNamespace(index=0, embedding=[float("nan"), 1.0])],
+        [SimpleNamespace(index=0, embedding=[1.0, 2.0])],  # short count for 2 inputs
+    ):
+        b._client = _Client(bad_data)
+        inputs = ["a", "b"] if len(bad_data) == 2 or bad_data[0].embedding == [1.0, 2.0] else ["a"]
+        try:
+            b.embed(inputs)
+        except EmbedBackendError:
+            pass
+        else:
+            raise AssertionError(f"expected EmbedBackendError for {bad_data!r}")
+
+    b.close()
+    assert closed == [True]

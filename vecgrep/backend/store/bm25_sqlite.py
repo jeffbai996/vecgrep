@@ -1019,7 +1019,13 @@ class BM25SqliteStore:
             expr, expr_params = _json_set_expr(val)
             payload_args.append(f"'$.metadata.{key}', {expr}")
             payload_vals.extend(expr_params)
-        payload_set_sql = f"json_set(payload, {', '.join(payload_args)})"
+        payload_target = (
+            "CASE WHEN json_type(payload, '$.metadata') = 'object' "
+            "THEN payload ELSE json_set(payload, '$.metadata', json('{}')) END"
+            if meta_items
+            else "payload"
+        )
+        payload_set_sql = f"json_set({payload_target}, {', '.join(payload_args)})"
 
         meta_clauses: list[str] = []
         meta_vals: list[Any] = []
@@ -1032,7 +1038,11 @@ class BM25SqliteStore:
                 expr, expr_params = _json_set_expr(val)
                 m_args.append(f"'$.{key}', {expr}")
                 meta_vals.extend(expr_params)
-            meta_clauses.append(f"meta_json = json_set(meta_json, {', '.join(m_args)})")
+            meta_clauses.append(
+                "meta_json = json_set("
+                "CASE WHEN json_type(meta_json) = 'object' THEN meta_json ELSE '{}' END, "
+                f"{', '.join(m_args)})"
+            )
         meta_set_sql = ", ".join(meta_clauses)
 
         unique_ids = list(dict.fromkeys(cids))

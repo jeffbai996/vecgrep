@@ -491,6 +491,7 @@ class RerankerError(RuntimeError):
 
 _cache: dict[str, object] = {}
 _lock = threading.Lock()
+_load_locks: dict[str, threading.Lock] = {}
 _warming: dict[str, threading.Event] = {}
 _failed_at: dict[str, float] = {}
 
@@ -759,30 +760,38 @@ class _WorkerClient:
         self._connection = None
         self._starting = False
         self._retiring = False
+        self._generation = 0
         self._failed_at: float | None = None
         self._last_used = time.monotonic()
         self._idle_timer: threading.Timer | None = None
         self._pressure_logged = False
 
-    def _mark_ready(self) -> None:
+    def _mark_ready(self, generation: int | None = None) -> bool:
         with self._state_lock:
+            if generation is not None and self._generation != generation:
+                return False
             self._starting = False
             self._failed_at = None
             self._last_used = time.monotonic()
             self.ready.set()
             self.attempt_done.set()
         self._arm_idle_timer()
+        return True
 
-    def _arm_idle_timer(self) -> None:
+    def _arm_idle_timer(self, delay: float | None = None) -> None:
         idle = RERANK_WORKER_IDLE_S
         delays = []
-        if idle > 0:
+        if delay is not None:
+            delays.append(max(0.01, delay))
+        elif idle > 0:
             delays.append(idle)
         if RERANK_WORKER_PRESSURE_FILE:
             delays.append(RERANK_WORKER_PRESSURE_POLL_S)
         if not delays:
             return
         with self._state_lock:
+            if self._retiring or not self.ready.is_set():
+                return
             if self._idle_timer is not None:
                 self._idle_timer.cancel()
             timer = threading.Timer(min(delays), self._retire_if_idle)
@@ -792,17 +801,26 @@ class _WorkerClient:
         timer.start()
 
     def _retire_if_idle(self) -> None:
+        if not self.is_ready():
+            return
         # A predict may have landed just before the timer fired; if so, the
         # clock was reset and this firing is stale — re-arm for the remainder.
         idle = RERANK_WORKER_IDLE_S
         pressure = _worker_pressure_active()
         if not self._call_lock.acquire(blocking=False):
-            self._arm_idle_timer()
+            with self._state_lock:
+                still_active = self.ready.is_set() and not self._retiring
+            if still_active:
+                self._arm_idle_timer()
             return
         try:
+            if not self.is_ready():
+                return
             with self._state_lock:
+                if self._retiring:
+                    return
                 elapsed = time.monotonic() - self._last_used
-            if pressure and self.is_ready():
+            if pressure:
                 logger.info(
                     "retiring reranker worker %s under host memory pressure",
                     self.model_name,
@@ -810,12 +828,10 @@ class _WorkerClient:
                 self._retire(terminate=False)
                 return
             if idle > 0 and elapsed < idle:
-                self._arm_idle_timer()
+                self._arm_idle_timer(delay=max(min(1.0, idle), idle - elapsed))
                 return
             if idle <= 0:
                 self._arm_idle_timer()
-                return
-            if not self.is_ready():
                 return
             logger.info(
                 "retiring idle reranker worker %s after %.0fs", self.model_name, elapsed
@@ -886,6 +902,8 @@ class _WorkerClient:
             stale_connection = self._connection
             self._process = None
             self._connection = None
+            self._generation += 1
+            generation = self._generation
             self._starting = True
             self.ready.clear()
             self.attempt_done.clear()
@@ -896,16 +914,32 @@ class _WorkerClient:
                 pass
         threading.Thread(
             target=self._start,
+            args=(generation,),
             name="vecgrep-rerank-worker-warm",
             daemon=True,
         ).start()
         return self.attempt_done
 
-    def _start(self) -> None:
+    @staticmethod
+    def _terminate_process(process) -> None:
+        if process is None:
+            return
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=2)
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=2)
+
+    def _start(self, generation: int | None = None) -> None:
         import multiprocessing
 
+        if generation is None:
+            with self._state_lock:
+                generation = self._generation
         process = None
         parent_connection = None
+        child_connection = None
         try:
             context = multiprocessing.get_context("spawn")
             parent_connection, child_connection = context.Pipe()
@@ -923,36 +957,66 @@ class _WorkerClient:
             process.start()
             # Own the live child before any fallible post-start operation so
             # startup cleanup can always find and retire it.
+            stale = False
             with self._state_lock:
-                self._process = process
-                self._connection = parent_connection
+                if self._generation != generation or self._retiring:
+                    stale = True
+                else:
+                    self._process = process
+                    self._connection = parent_connection
+            if stale:
+                self._terminate_process(process)
+                return
             child_connection.close()
+            child_connection = None
             if not parent_connection.poll(RERANK_WORKER_START_TIMEOUT_S):
                 raise TimeoutError("reranker worker load timed out")
             response = parent_connection.recv()
             if not response or response[0] != "ready":
                 detail = ": ".join(str(part) for part in response[1:])
                 raise RerankerError(detail or "reranker worker failed to load")
-            self._mark_ready()
+            if not self._mark_ready(generation):
+                self._terminate_process(process)
+                return
             logger.info("reranker worker %s ready pid=%s", self.model_name, process.pid)
         except Exception as exc:  # noqa: BLE001 -- External model and process failures cross this worker boundary as explicit error results.
-            logger.warning("reranker worker %s failed to start: %s", self.model_name, exc)
+            with self._state_lock:
+                is_current = self._generation == generation
+            if is_current:
+                logger.warning("reranker worker %s failed to start: %s", self.model_name, exc)
             if parent_connection is not None:
                 try:
                     parent_connection.close()
                 except OSError:
                     pass
             if process is not None:
-                self._retire(terminate=True)
-            with self._state_lock:
-                self._starting = False
-                self._failed_at = time.monotonic()
-                self.ready.clear()
-                self.attempt_done.set()
+                if is_current:
+                    retired_gen = self._retire(terminate=True)
+                    with self._state_lock:
+                        if self._generation == retired_gen:
+                            self._starting = False
+                            self._failed_at = time.monotonic()
+                            self.ready.clear()
+                            self.attempt_done.set()
+                else:
+                    self._terminate_process(process)
+            elif is_current:
+                with self._state_lock:
+                    if self._generation == generation:
+                        self._starting = False
+                        self._failed_at = time.monotonic()
+                        self.ready.clear()
+                        self.attempt_done.set()
+        finally:
+            if child_connection is not None:
+                try:
+                    child_connection.close()
+                except OSError:
+                    pass
 
     def predict(self, query: str, texts: list[str]) -> list[float]:
         if not self._call_lock.acquire(timeout=RERANK_QUEUE_WAIT_S):
-            raise RuntimeError(f"rerank worker queue busy after {RERANK_QUEUE_WAIT_S:.1f}s")
+            raise RerankerError(f"rerank worker queue busy after {RERANK_QUEUE_WAIT_S:.1f}s")
         try:
             if not self.is_ready():
                 raise RerankerError(f"reranker worker '{self.model_name}' is not ready")
@@ -1007,10 +1071,12 @@ class _WorkerClient:
             type(exc).__name__,
         )
 
-    def _retire(self, *, terminate: bool) -> None:
+    def _retire(self, *, terminate: bool) -> int:
         with self._state_lock:
             process = self._process
             connection = self._connection
+            self._generation += 1
+            retired_gen = self._generation
             self._retiring = True
             self._connection = None
             self.ready.clear()
@@ -1047,6 +1113,7 @@ class _WorkerClient:
                 if self._process is process and (process is None or not process.is_alive()):
                     self._process = None
                 self._retiring = False
+        return retired_gen
 
     def stop(self) -> None:
         with self._call_lock:
@@ -1243,12 +1310,18 @@ def score_cache_size() -> int:
 def _load(model_name: str):
     with _lock:
         cached = _cache.get(model_name)
-    if cached is not None:
-        return cached
-    model = _construct_model(model_name)
-    with _lock:
-        _cache[model_name] = model
-    return model
+        if cached is not None:
+            return cached
+        model_lock = _load_locks.setdefault(model_name, threading.Lock())
+    with model_lock:
+        with _lock:
+            cached = _cache.get(model_name)
+            if cached is not None:
+                return cached
+        model = _construct_model(model_name)
+        with _lock:
+            _cache[model_name] = model
+        return model
 
 
 def _predict_scores(query: str, pending: list[str], model_name: str) -> list[float]:

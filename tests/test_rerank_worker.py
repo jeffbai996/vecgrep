@@ -150,7 +150,7 @@ def test_prediction_timeout_opens_circuit_before_retry(monkeypatch):
     worker.ready.set()
     worker.attempt_done.set()
     started = []
-    monkeypatch.setattr(worker, "_start", lambda: started.append(True))
+    monkeypatch.setattr(worker, "_start", lambda *_a: started.append(True))
 
     with pytest.raises(rr.RerankerError, match="prediction timed out"):
         worker.predict("q", ["candidate"])
@@ -320,8 +320,9 @@ def test_worker_respawns_on_next_rerank_after_idle(monkeypatch):
     assert worker.is_ready() is False
 
     started = []
-    monkeypatch.setattr(worker, "_start", lambda: started.append(True))
+    monkeypatch.setattr(worker, "_start", lambda *_a: started.append(True))
     worker.ensure_started()
+    time.sleep(0.05)
     assert started == [True]
 
 
@@ -426,3 +427,82 @@ def test_pressure_never_retires_an_inflight_prediction(monkeypatch):
         worker._call_lock.release()
         if worker._idle_timer is not None:
             worker._idle_timer.cancel()
+
+
+def test_retire_if_idle_noop_when_not_ready(monkeypatch):
+    worker = rr._WorkerClient("model")
+    armed = []
+    monkeypatch.setattr(worker, "_arm_idle_timer", lambda *a, **kw: armed.append(True))
+    worker._retire_if_idle()
+    assert armed == []
+
+
+def test_queue_timeout_raises_reranker_error(monkeypatch):
+    monkeypatch.setattr(rr, "RERANK_QUEUE_WAIT_S", 0.01)
+    worker = rr._WorkerClient("model")
+    worker._call_lock.acquire()
+    try:
+        with pytest.raises(rr.RerankerError, match="queue busy"):
+            worker.predict("q", ["a"])
+    finally:
+        worker._call_lock.release()
+
+
+def test_stale_start_aborts_without_setting_failed_at(monkeypatch):
+    import multiprocessing
+
+    worker = rr._WorkerClient("model")
+    worker._generation = 2
+    worker._starting = True
+    process = _Process()
+    parent = _Connection([])
+    child_closed = []
+
+    class ChildPipe:
+        def close(self):
+            child_closed.append(True)
+
+    class Context:
+        def Pipe(self):
+            return parent, ChildPipe()
+
+        def Process(self, **kwargs):
+            return process
+
+    monkeypatch.setattr(multiprocessing, "get_context", lambda method: Context())
+    # Launch with stale generation 1 != current generation 2.
+    worker._start(generation=1)
+    assert not process.is_alive()
+    assert child_closed == [True]
+    assert worker._failed_at is None
+    assert worker._starting is True  # did not clobber newer generation state
+
+
+def test_start_closes_child_pipe_when_process_start_raises(monkeypatch):
+    import multiprocessing
+
+    worker = rr._WorkerClient("model")
+    worker._generation = 1
+    worker._starting = True
+    child_closed = []
+
+    class ChildPipe:
+        def close(self):
+            child_closed.append(True)
+
+    class BrokenProcess(_Process):
+        def start(self):
+            raise RuntimeError("spawn failed")
+
+    class Context:
+        def Pipe(self):
+            return _Connection([]), ChildPipe()
+
+        def Process(self, **kwargs):
+            return BrokenProcess()
+
+    monkeypatch.setattr(multiprocessing, "get_context", lambda method: Context())
+    worker._start(generation=1)
+    assert child_closed == [True]
+    assert worker._starting is False
+    assert worker._failed_at is not None

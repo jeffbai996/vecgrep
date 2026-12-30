@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   ExplorerDocument,
@@ -40,8 +40,14 @@ export default function BrowsePanel({ corpus, corpusNames, revealSource, onRevea
   const [error, setError] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  const listReqIdRef = useRef(0);
+  const previewReqIdRef = useRef(0);
+  const corpusRef = useRef(corpus);
+  corpusRef.current = corpus;
 
   useEffect(() => {
+    listReqIdRef.current += 1;
+    previewReqIdRef.current += 1;
     setPath([]);
     setQueryInput("");
     setQuery("");
@@ -50,30 +56,35 @@ export default function BrowsePanel({ corpus, corpusNames, revealSource, onRevea
     setListing(null);
     setSelectedId(null);
     setPreview(null);
+    setBusy(false);
+    setPreviewBusy(false);
     setError(null);
+    setPreviewError(null);
   }, [corpus]);
 
   useEffect(() => {
     if (!corpus) return;
-    let current = true;
+    const reqId = ++listReqIdRef.current;
+    const activeCorpus = corpus;
     setBusy(true);
     setError(null);
-    api.explore(corpus, { path, query, sort, offset, limit: PAGE_SIZE })
+    api.explore(activeCorpus, { path, query, sort, offset, limit: PAGE_SIZE })
       .then((response) => {
-        if (current) setListing(response);
+        if (reqId === listReqIdRef.current && activeCorpus === corpusRef.current) {
+          setListing(response);
+        }
       })
       .catch((reason) => {
-        if (current) {
+        if (reqId === listReqIdRef.current && activeCorpus === corpusRef.current) {
           setListing(null);
           setError(reason instanceof Error ? reason.message : String(reason));
         }
       })
       .finally(() => {
-        if (current) setBusy(false);
+        if (reqId === listReqIdRef.current && activeCorpus === corpusRef.current) {
+          setBusy(false);
+        }
       });
-    return () => {
-      current = false;
-    };
   }, [corpus, path, query, sort, offset, reloadKey]);
 
   useEffect(() => {
@@ -84,11 +95,14 @@ export default function BrowsePanel({ corpus, corpusNames, revealSource, onRevea
 
   async function openSource(sourceId: string, reveal = false) {
     if (!corpus) return;
+    const reqId = ++previewReqIdRef.current;
+    const activeCorpus = corpus;
     setSelectedId(sourceId);
     setPreviewBusy(true);
     setPreviewError(null);
     try {
-      const source = await api.explorerSource(corpus, sourceId);
+      const source = await api.explorerSource(activeCorpus, sourceId);
+      if (reqId !== previewReqIdRef.current || activeCorpus !== corpusRef.current) return;
       setPreview(source);
       if (reveal) {
         setPath(source.parent_path);
@@ -97,18 +111,23 @@ export default function BrowsePanel({ corpus, corpusNames, revealSource, onRevea
         setQuery("");
       }
     } catch (reason) {
+      if (reqId !== previewReqIdRef.current || activeCorpus !== corpusRef.current) return;
       setPreview(null);
       setPreviewError(reason instanceof Error ? reason.message : String(reason));
     } finally {
-      setPreviewBusy(false);
+      if (reqId === previewReqIdRef.current && activeCorpus === corpusRef.current) {
+        setPreviewBusy(false);
+      }
     }
   }
 
   function openFolder(nextPath: string[]) {
+    previewReqIdRef.current += 1;
     setPath(nextPath);
     setOffset(0);
     setSelectedId(null);
     setPreview(null);
+    setPreviewBusy(false);
     setPreviewError(null);
   }
 

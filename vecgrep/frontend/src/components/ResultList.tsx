@@ -68,6 +68,14 @@ export default function ResultList({
   onRevealSource,
 }: Props) {
   const [expanded, setExpanded] = useState<Record<string, ExpandState>>({});
+  const expandReqRef = useRef<Record<string, number>>({});
+  const responseGenRef = useRef(0);
+
+  useEffect(() => {
+    responseGenRef.current += 1;
+    expandReqRef.current = {};
+    setExpanded({});
+  }, [response]);
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
@@ -75,8 +83,10 @@ export default function ResultList({
       setExpanded((current) => {
         const keys = Object.keys(current);
         if (!keys.length) return current;
+        const lastKey = keys[keys.length - 1];
+        expandReqRef.current[lastKey] = (expandReqRef.current[lastKey] || 0) + 1;
         const next = { ...current };
-        delete next[keys[keys.length - 1]];
+        delete next[lastKey];
         return next;
       });
     }
@@ -88,6 +98,7 @@ export default function ResultList({
     const ref = rowRef(row);
     const key = `${ref.corpus}:${ref.chunk_id}`;
     if (expanded[key]) {
+      expandReqRef.current[key] = (expandReqRef.current[key] || 0) + 1;
       setExpanded((current) => {
         const next = { ...current };
         delete next[key];
@@ -95,25 +106,36 @@ export default function ResultList({
       });
       return;
     }
+    const gen = responseGenRef.current;
+    const reqId = (expandReqRef.current[key] || 0) + 1;
+    expandReqRef.current[key] = reqId;
     setExpanded((current) => ({
       ...current,
       [key]: { data: null, loading: true, error: null },
     }));
     try {
       const data = await api.getChunk(ref.corpus, ref.chunk_id, 3000);
-      setExpanded((current) => ({
-        ...current,
-        [key]: { data, loading: false, error: null },
-      }));
+      if (gen !== responseGenRef.current || expandReqRef.current[key] !== reqId) return;
+      setExpanded((current) => {
+        if (!current[key]) return current;
+        return {
+          ...current,
+          [key]: { data, loading: false, error: null },
+        };
+      });
     } catch (error) {
-      setExpanded((current) => ({
-        ...current,
-        [key]: {
-          data: null,
-          loading: false,
-          error: error instanceof Error ? error.message : "Failed to fetch context",
-        },
-      }));
+      if (gen !== responseGenRef.current || expandReqRef.current[key] !== reqId) return;
+      setExpanded((current) => {
+        if (!current[key]) return current;
+        return {
+          ...current,
+          [key]: {
+            data: null,
+            loading: false,
+            error: error instanceof Error ? error.message : "Failed to fetch context",
+          },
+        };
+      });
     }
   }
 

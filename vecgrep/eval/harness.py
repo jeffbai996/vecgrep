@@ -175,7 +175,16 @@ def corpus_bytes(svc: VecgrepService, corpus: str) -> tuple[int, int]:
         home / "qdrant" / "collection" / coll,
     ]
     q = next((_du(p) for p in candidates if p.exists()), 0)
-    b = _du(home / "bm25" / f"{corpus}.pkl")
+    bm25_dir = home / "bm25"
+    b = sum(
+        _du(p)
+        for p in (
+            bm25_dir / f"{corpus}.db",
+            bm25_dir / f"{corpus}.db-wal",
+            bm25_dir / f"{corpus}.db-shm",
+            bm25_dir / f"{corpus}.pkl",
+        )
+    )
     return q, b
 
 
@@ -289,18 +298,18 @@ def run_config(
         searched = sorted(set(actual_corpora.values()))
 
     saved_decay: dict[str, float | None] = {}
-    if cfg.decay_half_life_days != "keep":
-        for a in set(searched):
-            saved_decay[a] = svc.registry.get(a).decay_half_life_days
-            svc.set_decay(a, cfg.decay_half_life_days)
     saved_bm25w: dict[str, float | None] = {}
-    for logical, w in cfg.bm25_weight_by_corpus.items():
-        a = cfg.corpora.get(logical, logical)
-        if a in saved_bm25w or not svc.registry.has(a):
-            continue
-        saved_bm25w[a] = getattr(svc.registry.get(a), "bm25_weight", None)
-        svc.set_bm25_weight(a, w)
     try:
+        if cfg.decay_half_life_days != "keep":
+            for a in set(searched):
+                saved_decay[a] = svc.registry.get(a).decay_half_life_days
+                svc.set_decay(a, cfg.decay_half_life_days)
+        for logical, w in cfg.bm25_weight_by_corpus.items():
+            a = cfg.corpora.get(logical, logical)
+            if a in saved_bm25w or not svc.registry.has(a):
+                continue
+            saved_bm25w[a] = getattr(svc.registry.get(a), "bm25_weight", None)
+            svc.set_bm25_weight(a, w)
         from ..backend import rerank as rerank_mod
 
         rerank_mod.clear_score_cache()

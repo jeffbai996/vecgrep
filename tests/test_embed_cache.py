@@ -128,7 +128,12 @@ def test_warm_corpus_reindexes_without_embedding(tmp_path, monkeypatch):
     monkeypatch.setenv("VECGREP_EMBED_CACHE_MAX_ROWS", str(len(corpus)))
     cache = EmbedCache(tmp_path / "embed.db")
     inner = _Counting()
-    cache.put_many(inner.identity, corpus, [[float(i + 1)] for i in range(len(corpus))])
+    cache.put_many(
+        inner.identity,
+        corpus,
+        [[float(i + 1), 0.0, 0.0, 0.0] for i in range(len(corpus))],
+        dim=inner.dim,
+    )
 
     wrapped = CachedBackend(inner, cache)
     for i in range(0, len(corpus), 10):
@@ -1061,5 +1066,55 @@ def test_put_many_atomic_when_eviction_flushes_touches_and_ignores_duplicates(
             (sha_a,),
         ).fetchone()[0]
         assert after_ts >= fresh_ts
+    finally:
+        cache.close()
+
+
+def test_put_many_and_cached_backend_enforce_dim_finiteness_count_and_close(tmp_path):
+    from vecgrep.backend.embed.base import EmbedBackendError
+
+    cache = EmbedCache(tmp_path / "embed.db")
+    try:
+        cache.put_many(
+            "fake:fake-1",
+            ["good", "wrong_dim", "nan_vec", "inf_vec"],
+            [
+                [1.0, 2.0, 3.0, 4.0],
+                [1.0, 2.0],
+                [float("nan"), 1.0, 2.0, 3.0],
+                [float("inf"), 1.0, 2.0, 3.0],
+            ],
+            dim=4,
+        )
+        assert list(cache.get_many("fake:fake-1", ["good", "wrong_dim", "nan_vec", "inf_vec"])) == [
+            EmbedCache._sha("good")
+        ]
+
+        # Seed a corrupted wrong-dim row and NaN row directly; CachedBackend must re-embed them.
+        cache.put_many("fake:fake-1", ["bad_dim_cached"], [[9.0, 9.0]], dim=None)
+        closed_inner = []
+
+        class _ClosableCounting(_Counting):
+            def close(self):
+                closed_inner.append(True)
+
+        inner = _ClosableCounting()
+        wrapped = CachedBackend(inner, cache)
+        out = wrapped.embed(["good", "bad_dim_cached"])
+        assert inner.calls == 1
+        assert len(out[0]) == 4 and out[0] == [1.0, 2.0, 3.0, 4.0]
+        assert len(out[1]) == 4
+
+        class _ShortBackend(_Counting):
+            def embed(self, texts: list[str]) -> list[list[float]]:
+                return [[1.0, 2.0, 3.0, 4.0]] * (len(texts) - 1)
+
+        with pytest.raises(EmbedBackendError, match="vectors"):
+            CachedBackend(_ShortBackend(), cache).embed(["m1", "m2"])
+
+        wrapped.close()
+        assert closed_inner == [True]
+        # Shared cache remains usable after CachedBackend.close().
+        assert cache.get_many("fake:fake-1", ["good"])
     finally:
         cache.close()

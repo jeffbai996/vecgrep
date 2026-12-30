@@ -79,7 +79,7 @@ def summarize(results: list[CaseResult], neg_floor_pct: float = 60.0) -> dict:
     row["p@3"] = _pct(statistics.mean(r.precision_at(3) for r in graded)) if graded else None
     row["p@5"] = _pct(statistics.mean(r.precision_at(5) for r in graded)) if graded else None
     row["misses"] = [r.case.id for r in graded if r.first_hit_rank is None]
-    row["forbid_leaks"] = sum(1 for r in graded if r.forbid_hits)
+    row["forbid_leaks"] = sum(1 for r in results if r.forbid_hits)
     if negs:
         row["neg_fp_rate"] = _pct(sum(1 for r in negs if r.top_pct >= neg_floor_pct) / len(negs))
         row["neg_top_pct_mean"] = round(statistics.mean(r.top_pct for r in negs), 1)

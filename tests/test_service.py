@@ -1255,3 +1255,168 @@ def test_search_non_positive_top_k_returns_empty(svc, make_doc):
     assert svc.search("alpha", "notes", top_k=0) == []
     assert svc.search("alpha", "notes", top_k=-3) == []
     assert svc.search_with_diagnostics("alpha", "notes", top_k=0).results == []
+
+
+def test_service_close_closes_caches_stores_and_backends(persistent_svc):
+    closed: list[str] = []
+
+    class _ClosableBackend:
+        name = "stub"
+        model = "stub-1"
+        dim = 16
+
+        def close(self):
+            closed.append("backend")
+
+    persistent_svc._backend_cache["stub:stub-1"] = _ClosableBackend()
+    persistent_svc._backend_cache["auto"] = persistent_svc._backend_cache["stub:stub-1"]
+    orig_exp = persistent_svc.explorer_store.close
+    persistent_svc.explorer_store.close = lambda: (closed.append("explorer"), orig_exp())  # type: ignore[method-assign]
+    orig_cache = persistent_svc._embed_cache.close
+    persistent_svc._embed_cache.close = lambda: (closed.append("cache"), orig_cache())  # type: ignore[method-assign]
+    persistent_svc.close()
+    assert closed == ["backend", "cache", "explorer"]
+    assert persistent_svc._embed_cache is None
+    assert persistent_svc._backend_cache == {}
+
+
+def test_failover_closes_evicted_backend(vg_home, monkeypatch):
+    from vecgrep.backend.embed.base import EmbedBackend, EmbedBackendError
+
+    closed: list[str] = []
+
+    class _Dead(EmbedBackend):
+        name = "dead"
+        model = "m"
+        dim = 16
+
+        def embed(self, texts):
+            raise EmbedBackendError("down")
+
+        def close(self):
+            closed.append("dead")
+
+    class _Good(EmbedBackend):
+        name = "good"
+        model = "m"
+        dim = 16
+
+        def embed(self, texts):
+            return [[0.5] * 16 for _ in texts]
+
+    svc = VecgrepService(ephemeral=False)
+    try:
+        svc._backend_cache["auto"] = _Dead()
+        monkeypatch.setattr(
+            "vecgrep.backend.service.get_embed_backend", lambda *_a, **_k: _Good()
+        )
+        assert svc._embed_query_with_failover(None, "hi") == [0.5] * 16
+        assert closed == ["dead"]
+    finally:
+        svc.close()
+
+
+def test_index_validates_corpus_name_and_skips_prewarm_for_visual_key(svc, make_doc, monkeypatch):
+    from vecgrep.backend.store import CorpusError
+
+    doc = make_doc("a.md", "alpha beta")
+    for bad in ("__migrate__tmp", "../escape"):
+        with pytest.raises(CorpusError, match="Invalid corpus name"):
+            svc.index(str(doc), bad)
+
+    prewarmed = []
+    monkeypatch.setattr(
+        svc, "_prewarm_index_embeddings", lambda *a, **k: (prewarmed.append(True), ({}, {}))[1]
+    )
+    with pytest.raises(CorpusError, match="Visual delivery"):
+        svc.index(str(doc), "notes", visual_key="dead-key")
+    assert prewarmed == []
+
+
+def test_readonly_embed_cache_missing_db_sets_none_and_rebuild_drops_explorer(vg_home, make_doc):
+    svc = VecgrepService(ephemeral=False, embed_cache_read_only=True)
+    try:
+        assert svc._embed_cache is None
+        svc._backend_cache["auto"] = __import__(
+            "tests.conftest", fromlist=["StubEmbed"]
+        ).StubEmbed(dim=16)
+        svc.index(str(make_doc("a.md", "alpha beta gamma")), "notes")
+        svc.explore("notes")
+        assert "notes" in svc._explorer_cache
+        svc.rebuild_bm25("notes")
+        assert "notes" not in svc._explorer_cache
+    finally:
+        svc.close()
+
+
+def test_nonfinite_weight_and_decay_raise_value_error(svc, make_doc):
+    svc.index(str(make_doc("a.md", "alpha beta")), "notes")
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            svc.set_decay("notes", bad)
+        with pytest.raises(ValueError):
+            svc.set_rank_weight("notes", bad)
+        with pytest.raises(ValueError):
+            svc.set_bm25_weight("notes", bad)
+
+
+def test_discovery_corpus_counts_and_expiry_gates_hide_unseen_docs(svc, make_doc):
+    from datetime import datetime, timedelta, timezone
+
+    from vecgrep.backend.privacy import audience
+    from vecgrep.backend.store import CorpusError
+
+    past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    soon = (datetime.now(timezone.utc) + timedelta(seconds=0.3)).isoformat()
+    pub = make_doc("pub.md", "public visible document content")
+    priv = make_doc(
+        "priv.md",
+        "---\ntags: [opt-in-only]\n---\n\nsecret private document content",
+    )
+    exp = make_doc(
+        "exp.md",
+        f"---\nexpires_at: {past}\n---\n\nalready expired content",
+    )
+    soon_doc = make_doc(
+        "soon.md",
+        f"---\nexpires_at: {soon}\n---\n\nexpiring very soon content",
+    )
+    svc.index(str(pub), "mixed")
+    svc.index(str(priv), "mixed")
+    svc.index(str(exp), "mixed")
+    svc.index(str(soon_doc), "mixed")
+
+    with audience(private=False):
+        dc = svc.discovery_corpus("mixed")
+        assert dc.doc_count == 2
+        assert str(priv) not in dc.sources
+        assert str(exp) not in dc.sources
+        assert svc.get_source("mixed", str(exp)) is None
+        assert svc.browse("mixed", source_path="*exp*") == []
+        from vecgrep.backend.service import _chunk_id
+        exp_cid = _chunk_id("mixed", str(exp), 0)
+        assert svc.get_chunk_window("mixed", exp_cid, 100) is None
+        with pytest.raises(CorpusError):
+            svc.related(exp_cid, "mixed")
+        rollup = svc.summarize_corpus("mixed")
+        assert all(s["source_id"] != str(exp) for s in rollup["sample_chunks"])
+
+        import time as _t
+        _t.sleep(0.35)
+        dc_after = svc.discovery_corpus("mixed")
+        assert dc_after.doc_count == 1
+        assert str(soon_doc) not in dc_after.sources
+
+
+def test_export_corpus_refuses_qdrant_server_mode(svc, make_doc, tmp_path):
+    from vecgrep.backend.store import CorpusError
+
+    svc.index(str(make_doc("a.md", "alpha beta")), "notes")
+    svc.ephemeral = False
+    svc.settings.qdrant_url = "http://127.0.0.1:6333"
+    try:
+        with pytest.raises(CorpusError, match="server mode"):
+            svc.export_corpus("notes", tmp_path / "out.tar.gz")
+    finally:
+        svc.ephemeral = True
+        svc.settings.qdrant_url = None

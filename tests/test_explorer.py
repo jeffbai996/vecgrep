@@ -377,3 +377,24 @@ def test_partial_catalog_cannot_advance_generation(tmp_path):
     store.set_generation("notes", (101.0, 2, 9))
     assert store.generation("notes") is None
     store.close()
+
+
+def test_explorer_handles_nonfinite_out_of_range_epoch_zero_and_dotdot() -> None:
+    from pathlib import Path
+
+    from vecgrep.backend.explorer import _file_parts, _timestamp, build_catalog, list_catalog
+
+    for bad in (float("nan"), float("inf"), float("-inf"), 1e20, -1e20, True):
+        assert _timestamp(bad) is None
+    assert _timestamp(0) == 0.0
+    assert _file_parts("/root/a/../b/file.md", Path("/root")) == ["b", "file.md"]
+    assert ".." not in _file_parts("../escape/file.md", None)
+
+    catalog = build_catalog([
+        {"source_id": "/root/dir/first.md", "doc_timestamp": None},
+        {"source_id": "/root/dir/epoch.md", "doc_timestamp": 0.0},
+        {"source_id": "/root/other/x.md", "doc_timestamp": None},
+    ])
+    listing = list_catalog(catalog, corpus="c")
+    dir_folder = next(f for f in listing["folders"] if f["name"] == "dir")
+    assert dir_folder["latest_timestamp"] == 0.0

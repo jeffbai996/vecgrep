@@ -51,7 +51,7 @@ def load_alias_map(path: Path | str) -> dict[str, list[str]]:
         return {}
     out: dict[str, list[str]] = {}
     for canonical, forms in raw.items():
-        if not isinstance(canonical, str) or not isinstance(forms, list):
+        if not isinstance(canonical, str) or not canonical.strip() or not isinstance(forms, list):
             continue
         clean = [f for f in forms if isinstance(f, str) and f.strip()]
         if clean:
@@ -81,7 +81,7 @@ def _form_in_query(form: str, query: str) -> bool:
     if re.fullmatch(r"[A-Za-z0-9_\- ]+", form) and re.search(r"[A-Za-z0-9]", form):
         return re.search(rf"(?<![A-Za-z0-9]){re.escape(form)}(?![A-Za-z0-9])",
                          query, re.IGNORECASE) is not None
-    return form in query
+    return form.casefold() in query.casefold()
 
 
 def expand_query(query: str, alias_map: dict[str, list[str]]) -> tuple[str, list[str]]:
@@ -93,13 +93,16 @@ def expand_query(query: str, alias_map: dict[str, list[str]]) -> tuple[str, list
     """
     matched: list[str] = []
     additions: list[str] = []
+    seen_folded: set[str] = set()
     for canonical, alternates in alias_map.items():
         all_forms = [canonical, *alternates]
         if not any(_form_in_query(f, query) for f in all_forms):
             continue
         matched.append(canonical)
         for f in all_forms:
-            if not _form_in_query(f, query) and f not in additions:
+            folded = f.casefold()
+            if not _form_in_query(f, query) and folded not in seen_folded:
+                seen_folded.add(folded)
                 additions.append(f)
     if not additions:
         return query, matched

@@ -85,23 +85,28 @@ def _is_too_long(body: str) -> bool:
     return "exceeds the context length" in b or "input length" in b
 
 
-def _is_finite_vector(vec: object) -> bool:
+def _is_finite_vector(vec: object, expected_dim: int | None = None) -> bool:
     """True only for a non-empty list of finite numbers (no NaN/inf).
 
     The vector comes straight from a JSON response, so a malformed row (a
     number, a string, nulls, booleans) is refused here instead of raising
     TypeError outside the paths that fall back on a bad answer."""
-    return (isinstance(vec, list) and bool(vec)
-            and all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
-                    for x in vec))
+    if not (isinstance(vec, list) and bool(vec)):
+        return False
+    if expected_dim is not None and len(vec) != expected_dim:
+        return False
+    return all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+               for x in vec)
 
 
-def _transport_reason(e: httpx.HTTPError) -> str:
+def _transport_reason(e: BaseException) -> str:
     """The route-receipt reason code for a request that never got an answer.
 
     `error` covers a connection that broke mid-answer (read errors, protocol
     errors): neither slow nor unreachable.
     """
+    if isinstance(e, httpx.InvalidURL):
+        return "invalid_url"
     if isinstance(e, httpx.TimeoutException):
         return "timeout"
     if isinstance(e, httpx.ConnectError):
@@ -209,6 +214,19 @@ class OllamaBackend(EmbedBackend):
         """httpx client with a fast connect + generous read timeout."""
         return make_http_client(timeout=httpx.Timeout(read, connect=connect))
 
+    def close(self) -> None:
+        """Close primary and overflow HTTP clients."""
+        clients = [self._client, *(o.client for o in self._overflows)]
+        seen: set[int] = set()
+        for client in clients:
+            if client is None or id(client) in seen:
+                continue
+            seen.add(id(client))
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001, S110 -- best-effort resource cleanup
+                pass
+
     def embed_one(self, text: str) -> list[float]:
         if self.query_overflow and self._overflows:
             endpoint = self._claim_overflow()
@@ -313,11 +331,15 @@ class OllamaBackend(EmbedBackend):
                 work(workers[0])
             return results
         threads = [threading.Thread(target=work, args=(e,), daemon=True) for e in workers[1:]]
-        for t in threads:
-            t.start()
-        work(workers[0])
-        for t in threads:
-            t.join()
+        started: list[threading.Thread] = []
+        try:
+            for t in threads:
+                t.start()
+                started.append(t)
+            work(workers[0])
+        finally:
+            for t in started:
+                t.join()
         return results
 
     def _embed_overflow(
@@ -352,15 +374,16 @@ class OllamaBackend(EmbedBackend):
                 # The overflow host's gate answers 503 while its GPU is in use
                 # for something else; that is a refusal, not an outage.
                 reason = "refused" if r.status_code == 503 else f"http_{r.status_code}"
-        except httpx.HTTPError as e:
+        except (httpx.HTTPError, httpx.InvalidURL) as e:
             reason = _transport_reason(e)
         except (ValueError, AttributeError):
             reason = "bad_response"
+        expected_dim = getattr(self, "dim", None)
         if (
             isinstance(data, dict)
             and isinstance(rows, list)
             and len(rows) == len(texts)
-            and all(_is_finite_vector(v) for v in rows)
+            and all(_is_finite_vector(v, expected_dim) for v in rows)
         ):
             record(data, model=self.model, route="overflow")
             return rows
@@ -406,7 +429,7 @@ class OllamaBackend(EmbedBackend):
                 f"Could not reach Ollama at {self.base_url}. "
                 "Start it with `ollama serve` (or set VECGREP_OLLAMA_URL)."
             ) from e
-        except httpx.HTTPError as e:
+        except (httpx.HTTPError, httpx.InvalidURL) as e:
             failed(_transport_reason(e))
             raise EmbedBackendError("Embedding request failed; retry the query.") from e
         if r.status_code != 200:
@@ -423,8 +446,9 @@ class OllamaBackend(EmbedBackend):
             failed("bad_response")
             return None
         rows = data.get("embeddings")
+        expected_dim = getattr(self, "dim", None)
         if (not isinstance(rows, list) or len(rows) != len(texts)
-                or not all(_is_finite_vector(v) for v in rows)):
+                or not all(_is_finite_vector(v, expected_dim) for v in rows)):
             # The tokens were still spent; the receipt keeps them.
             failed("bad_vectors", data)
             return None
@@ -474,7 +498,7 @@ class OllamaBackend(EmbedBackend):
                     f"Could not reach Ollama at {self.base_url}. "
                     "Start it with `ollama serve` (or set VECGREP_OLLAMA_URL)."
                 ) from e
-            except httpx.HTTPError as e:
+            except (httpx.HTTPError, httpx.InvalidURL) as e:
                 raise EmbedBackendError("Embedding request failed; retry the query.") from e
 
             if r.status_code == 404:
@@ -520,8 +544,8 @@ class OllamaBackend(EmbedBackend):
             if vec is None:
                 last_reason = f"response missing 'embeddings' field: {str(data)[:120]}"
                 continue
-            if not _is_finite_vector(vec):
-                last_reason = "embedding contained NaN/inf"
+            if not _is_finite_vector(vec, getattr(self, "dim", None)):
+                last_reason = "embedding contained NaN/inf or wrong dimension"
                 continue
             return vec
 

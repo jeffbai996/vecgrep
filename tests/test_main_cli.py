@@ -165,6 +165,9 @@ class _DoctorService:
     def list_corpora(self):
         return [SimpleNamespace(name="cli")]
 
+    def corpus_summaries(self):
+        return self.list_corpora()
+
     def diagnose(self, *, corpora=None):
         self.diagnose_scope = corpora
         if self.reconciled and self.post_repair_issues is not None:
@@ -691,3 +694,83 @@ def test_serve_cli_access_log_defaults_off_and_honors_flag_and_env(monkeypatch):
     res_env = runner.invoke(cli, ["serve", "--host", "127.0.0.1", "--port", "18765"])
     assert res_env.exit_code == 0, res_env.output
     assert calls[-1]["access_log"] is True
+
+
+def test_doctor_corpus_uses_corpus_summaries_not_list_corpora(monkeypatch):
+    class _SummaryOnlyDoctor(_DoctorService):
+        def list_corpora(self):
+            raise AssertionError("doctor --corpus should call corpus_summaries()")
+
+        def corpus_summaries(self):
+            return [SimpleNamespace(name="cli")]
+
+    svc = _SummaryOnlyDoctor()
+    monkeypatch.setattr("vecgrep.cli.main.VecgrepService", lambda **_: svc)
+    res = CliRunner().invoke(cli, ["doctor", "--corpus", "cli"])
+    assert res.exit_code == 0, res.output
+
+
+def test_do_delete_source_url_encodes_source(monkeypatch):
+    seen: list[str] = []
+    monkeypatch.setattr(m, "_api_alive", lambda: True)
+    monkeypatch.setattr(m, "_delete", lambda path: seen.append(path))
+    m._do_delete_source("/dir/a b?c#d.md", "my corpus")
+    assert seen == ["/api/corpora/my%20corpus/source/%2Fdir%2Fa%20b%3Fc%23d.md"]
+
+
+def test_watch_requeues_failed_quiet_paths(tmp_path: Path):
+    f = tmp_path / "quiet.md"
+    f.write_text("settled", encoding="utf-8")
+    _aged(f, 20 * 60)
+    m._WATCH_PENDING.clear()
+    m._WATCH_PENDING.add(str(f))
+    with (
+        patch("watchfiles.watch", return_value=iter([set()])),
+        patch.object(m, "_do_index", side_effect=[None, RuntimeError("transient")]),
+    ):
+        res = CliRunner().invoke(
+            cli, ["watch", str(tmp_path), "--corpus", "test", "--quiet-period", "300"]
+        )
+    assert res.exit_code == 0, res.output
+    assert str(f) in m._WATCH_PENDING
+    m._WATCH_PENDING.clear()
+
+
+def test_do_write_validates_name_before_mkdir_and_exits_nonzero_on_failure(
+    vg_home: Path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    with pytest.raises(click.ClickException, match="Invalid corpus name"):
+        m._do_write("../evil", "body", None, None, ())
+    assert not (vg_home / "write" / "../evil").exists()
+
+    from vecgrep.backend.write import confirm as _C
+
+    monkeypatch.setattr(
+        _C,
+        "confirm",
+        lambda *_a, **_k: SimpleNamespace(ok=False, path="/tmp/x.md", message="index failed"),
+    )
+    monkeypatch.setattr(m, "VecgrepService", lambda **_k: SimpleNamespace())
+    with pytest.raises(click.exceptions.Exit) as exc:
+        m._do_write("notes", "body", None, None, ())
+    assert exc.value.exit_code == 1
+
+
+def test_init_skips_env_controlled_fields_when_not_passed(vg_home: Path, monkeypatch):
+    saved: list[dict] = []
+    monkeypatch.setenv("VECGREP_OLLAMA_URL", "http://env-ollama:11434")
+    monkeypatch.setenv("VECGREP_EMBED_MODEL", "env-model")
+    from vecgrep.backend import config as cfg_mod
+
+    monkeypatch.setattr(cfg_mod, "_settings", None)
+    monkeypatch.setattr(m, "update_config", lambda vals: saved.append(vals))
+
+    res = CliRunner().invoke(cli, ["init", "--yes"])
+    assert res.exit_code == 0, res.output
+    assert saved == []
+
+    res2 = CliRunner().invoke(cli, ["init", "--model", "explicit-model", "--yes"])
+    assert res2.exit_code == 0, res2.output
+    assert saved == [{"embed_model": "explicit-model"}]

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from ..store import CorpusError, CorpusRegistry
 
 
 class IndexRequest(BaseModel):
@@ -13,6 +15,15 @@ class IndexRequest(BaseModel):
     # Reprocess unchanged sources, embedding only chunks whose embedded text changed.
     refresh: bool = False
     include: str | None = None  # filename glob for directory indexing, e.g. "*.md"
+
+    @field_validator("corpus")
+    @classmethod
+    def _validate_corpus(cls, v: str) -> str:
+        try:
+            CorpusRegistry.validate_user_name(v)
+        except CorpusError as exc:
+            raise ValueError(str(exc)) from exc
+        return v
 
     @model_validator(mode="after")
     def _require_source_or_sources(self) -> IndexRequest:
@@ -34,13 +45,13 @@ class SearchRequest(BaseModel):
     query: str
     corpus: str | None = None
     corpora: list[str] | None = None
-    top_k: int | None = Field(None, ge=1)
+    top_k: int | None = Field(None, ge=1, le=500)
     mode: str = "hybrid"
     rerank: bool = False  # opt-in: benchmark showed +127ms tax + quality wash on default-on
     rerank_model: str | None = None
     # Score at most this many candidates. The server's own limit still applies;
     # a request can only ask for fewer.
-    rerank_pool: int | None = Field(None, ge=1)
+    rerank_pool: int | None = Field(None, ge=1, le=500)
     filters: list[str] = []
     explain: bool = False
     # Breadth mode: top full_k hits keep context; the rest degrade to
@@ -136,11 +147,22 @@ class Calibration(BaseModel):
 class TimelineRequest(BaseModel):
     query: str
     corpus: str | None = None
-    top_k: int = Field(10, ge=1)
-    max_groups: int = Field(4, ge=1)
-    padding: int = Field(1200, ge=0)
+    top_k: int = Field(10, ge=1, le=100)
+    max_groups: int = Field(4, ge=1, le=20)
+    padding: int = Field(1200, ge=0, le=20000)
     mode: str = "hybrid"
     filters: list[str] = []
+
+
+class CompareRequest(BaseModel):
+    query: str = Field(min_length=1)
+    corpus: str = Field(min_length=1)
+    a_after: str | None = None
+    a_before: str | None = None
+    b_after: str | None = None
+    b_before: str | None = None
+    top_k: int = Field(8, ge=1, le=100)
+    mode: str = "hybrid"
 
 
 class IncidentRequest(BaseModel):
@@ -242,13 +264,18 @@ class CorpusContextRequest(BaseModel):
 
 
 class WeightRequest(BaseModel):
-    # None / omitted resets to neutral 1.0; a positive number sets the weight.
-    weight: float | None = None
+    # None / omitted resets to neutral 1.0; a finite positive number sets the weight.
+    weight: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+
+class Bm25WeightRequest(BaseModel):
+    # None / omitted clears the override; a finite number >= 0 sets the weight.
+    weight: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class DecayRequest(BaseModel):
-    # None / omitted disables decay; a positive number sets the half-life.
-    half_life_days: float | None = None
+    # None / omitted disables decay; a finite positive number sets the half-life.
+    half_life_days: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 class ConfigOut(BaseModel):

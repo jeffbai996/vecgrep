@@ -169,9 +169,13 @@ class QdrantStore:
 
     @staticmethod
     def _is_missing_collection_error(exc: BaseException) -> bool:
-        if getattr(exc, "status_code", None) == 404:
-            return True
-        msg = str(exc).lower()
+        parts = [str(exc)]
+        content = getattr(exc, "content", None)
+        if isinstance(content, (bytes, bytearray)):
+            parts.append(content.decode("utf-8", errors="ignore"))
+        elif isinstance(content, str):
+            parts.append(content)
+        msg = " ".join(parts).lower()
         return "collection" in msg and (
             "not found" in msg or "doesn't exist" in msg or "does not exist" in msg
         )

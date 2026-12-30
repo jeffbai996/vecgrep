@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import sqlite3
 import struct
@@ -137,6 +138,17 @@ def _encode(vec: list[float]) -> bytes:
     a = array("f", vec)
     a.byteswap()
     return a.tobytes()
+
+
+def _is_valid_vector(vec: object, dim: int | None) -> bool:
+    if not (isinstance(vec, list) and bool(vec)):
+        return False
+    if dim is not None and len(vec) != dim:
+        return False
+    return all(
+        isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+        for x in vec
+    )
 
 
 def _decode(raw) -> list[float]:
@@ -479,12 +491,12 @@ class EmbedCache:
         if hashes is not None and len(hashes) == len(texts):
             valid_pairs = [
                 (h, v) for _t, h, v in zip(texts, hashes, vectors)
-                if v and any(v)
+                if _is_valid_vector(v, dim) and any(v)
             ]
         else:
             valid_pairs = [
                 (self._sha(t), v) for t, v in zip(texts, vectors)
-                if v and any(v)
+                if _is_valid_vector(v, dim) and any(v)
             ]
         if not valid_pairs:
             return
@@ -849,6 +861,14 @@ class CachedBackend(EmbedBackend):
     def identity(self) -> str:
         return self._identity
 
+    def close(self) -> None:
+        closer = getattr(self._inner, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:  # noqa: BLE001, S110 -- best-effort resource cleanup
+                pass
+
     def embed_one(self, text: str) -> list[float]:
         # An ingestion fallback may have cached a zero vector. It is never a
         # valid query embedding, and must not suppress dependency failover.
@@ -859,12 +879,12 @@ class CachedBackend(EmbedBackend):
             else {}
         )
         vector = cached.get(sha)
-        if vector is None or not any(vector):
+        if not _is_valid_vector(vector, self.dim) or not any(vector):  # type: ignore[arg-type]
             vector = self._inner.embed_one(text)
-            if not vector or not any(vector):
+            if not _is_valid_vector(vector, self.dim) or not any(vector):
                 raise EmbedBackendError("Embedding backend could not produce a valid query vector.")
             self._cache.put_many(self._identity, [text], [vector], self.dim, hashes=[sha])
-        return vector
+        return vector  # type: ignore[return-value]
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
@@ -874,9 +894,17 @@ class CachedBackend(EmbedBackend):
         if self.bypass:
             # Refresh: re-embed everything, overwrite cache entries.
             vectors = self._inner.embed(texts)
+            if len(vectors) != len(texts):
+                raise EmbedBackendError(
+                    f"Embedding backend returned {len(vectors)} vectors for {len(texts)} inputs."
+                )
             self._cache.put_many(identity, texts, vectors, self.dim, hashes=shas)
             return vectors
-        cached = self._cache.get_many(identity, texts, hashes=shas)
+        raw_cached = self._cache.get_many(identity, texts, hashes=shas)
+        cached = {
+            sha: vec for sha, vec in raw_cached.items()
+            if _is_valid_vector(vec, self.dim)
+        }
         # One entry per distinct missing text: a batch that repeats a text
         # embeds it once and every occurrence shares the result.
         missing: dict[str, str] = {}
@@ -892,6 +920,11 @@ class CachedBackend(EmbedBackend):
                 sub_texts = missing_texts[start:end]
                 sub_hashes = missing_shas[start:end]
                 sub_vectors = self._inner.embed(sub_texts)
+                if len(sub_vectors) != len(sub_texts):
+                    raise EmbedBackendError(
+                        f"Embedding backend returned {len(sub_vectors)} vectors "
+                        f"for {len(sub_texts)} inputs."
+                    )
                 self._cache.put_many(
                     identity, sub_texts, sub_vectors, self.dim, hashes=sub_hashes
                 )

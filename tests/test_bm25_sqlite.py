@@ -854,3 +854,15 @@ def test_search_non_positive_top_k_returns_empty(tmp_path) -> None:
     ])
     assert lite.search("c", "deploy checklist", 0) == []
     assert lite.search("c", "deploy checklist", -5) == []
+
+
+def test_patch_payload_coerces_non_object_metadata_before_setting_nested_keys(tmp_path) -> None:
+    lite = BM25SqliteStore(tmp_path)
+    lite.replace("c", [
+        ("id-null", "alpha", {"source_id": "a.md", "metadata": None}),
+        ("id-missing", "beta", {"source_id": "b.md"}),
+    ])
+    updated = lite.patch_payload("c", ["id-null", "id-missing"], metadata={"author": "jeff"})
+    assert updated == 2
+    assert lite.get_by_id("c", "id-null")["metadata"] == {"author": "jeff"}
+    assert lite.get_by_id("c", "id-missing")["metadata"] == {"author": "jeff"}

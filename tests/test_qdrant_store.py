@@ -258,3 +258,18 @@ def test_count_propagates_transient_errors_and_zeroes_only_missing_collections()
     fake.count = missing
     assert s.count("notes") == 0
     assert "notes" not in s._known_collections
+
+
+def test_generic_404_without_collection_message_is_not_treated_as_missing_collection() -> None:
+    s, fake = _store_with_fake()
+    s._known_collections = {"notes"}
+
+    def wrong_prefix(**_kwargs):
+        exc = RuntimeError("404 Not Found")
+        exc.status_code = 404
+        raise exc
+
+    fake.count = wrong_prefix
+    with pytest.raises(RuntimeError, match="404 Not Found"):
+        s.count("notes")
+    assert "notes" in s._known_collections

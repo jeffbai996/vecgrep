@@ -188,3 +188,42 @@ def test_import_rejects_invalid_metadata_before_storage_mutation(
             persistent_svc.import_corpus(archive)
 
     persistent_svc.store.client.get_collections()
+
+
+def test_import_rename_does_not_register_corpus_when_rekey_count_mismatch(
+    persistent_svc, make_doc, tmp_path, monkeypatch
+):
+    persistent_svc.index(str(make_doc("doc.md", "rename staging test text")), "orig")
+    archive = persistent_svc.export_corpus("orig", tmp_path / "orig.tar.gz")
+    persistent_svc.delete_corpus("orig")
+
+    from vecgrep.backend.store.qdrant_store import QdrantStore
+
+    orig_count = QdrantStore.count
+
+    def short_dest_count(self, name: str) -> int:
+        if name == "vecgrep__renamed":
+            return 0
+        return orig_count(self, name)
+
+    monkeypatch.setattr(QdrantStore, "count", short_dest_count)
+    with pytest.raises(CorpusError, match="incomplete"):
+        persistent_svc.import_corpus(archive, rename="renamed")
+    assert not persistent_svc.registry.has("renamed")
+    # Staging collection uses a unique __import_tmp__<hex> name.
+    names = persistent_svc.store.list_collections()
+    assert any(n.startswith("__import_tmp__") for n in names)
+    assert "vecgrep__renamed__import_tmp" not in names
+
+
+def test_import_refuses_existing_collection_directory_collision(
+    persistent_svc, make_doc, tmp_path
+):
+    persistent_svc.index(str(make_doc("doc.md", "collision test")), "orig")
+    archive = persistent_svc.export_corpus("orig", tmp_path / "orig.tar.gz")
+    persistent_svc.delete_corpus("orig")
+
+    collision_dir = persistent_svc.settings.qdrant_path / "collection" / "vecgrep__orig"
+    collision_dir.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(CorpusError, match="already exists"):
+        persistent_svc.import_corpus(archive)

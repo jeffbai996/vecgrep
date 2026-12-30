@@ -110,7 +110,7 @@ from .timeline import (
     parse_events,
 )
 from .privacy import is_retired, is_withheld, opt_in_withheld, private_audience
-from .write.temp import is_expired
+from .write.temp import expires_at_of, is_expired
 
 
 def _env_int(name: str, default: int | None) -> int | None:
@@ -1011,21 +1011,64 @@ class VecgrepService:
         # sidecar. Cache their rendered tree by corpus generation; canonical
         # search data remains Qdrant + BM25.
         self._explorer_cache: OrderedDict[
-            str, tuple[CatalogGeneration, dict[bool, ExplorerCatalog]]
+            str, tuple[CatalogGeneration, dict[bool, tuple[ExplorerCatalog, float | None]]]
         ] = OrderedDict()
         self._explorer_cache_lock = threading.Lock()
         # Embedding cache lives on disk except in ephemeral mode. Wrapping
         # is opt-in per backend in _backend_for() so tests / mocks can
         # bypass it by sticking a backend directly into _backend_cache.
+        cache_db = self.settings.home / "embed_cache.db"
         self._embed_cache: EmbedCache | None = (
-            None if ephemeral else EmbedCache(
-                self.settings.home / "embed_cache.db",
+            None if (ephemeral or (embed_cache_read_only and not cache_db.exists()))
+            else EmbedCache(
+                cache_db,
                 read_only=embed_cache_read_only,
                 max_rows=self.settings.embed_cache_max_rows,
             )
         )
         if recover_pending:
             self.recover_pending_mutations()
+
+    def close(self) -> None:
+        """Flush and close caches, derived stores, backends, and the vector client."""
+        with self._backend_cache_lock:
+            backends = list(self._backend_cache.values())
+            self._backend_cache.clear()
+        seen_backends: set[int] = set()
+        for backend in backends:
+            if id(backend) in seen_backends:
+                continue
+            seen_backends.add(id(backend))
+            closer = getattr(backend, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception as exc:  # noqa: BLE001 -- best-effort resource cleanup
+                    logger.warning("embed backend close failed: %s", exc)
+        if self._embed_cache is not None:
+            cache = self._embed_cache
+            self._embed_cache = None
+            try:
+                cache.close()
+            except Exception as exc:  # noqa: BLE001 -- best-effort resource cleanup
+                logger.warning("embed cache close failed: %s", exc)
+        try:
+            self.explorer_store.close()
+        except Exception as exc:  # noqa: BLE001 -- best-effort resource cleanup
+            logger.warning("explorer store close failed: %s", exc)
+        close_bm25 = getattr(self.bm25, "close_all", None)
+        if callable(close_bm25):
+            try:
+                close_bm25()
+            except Exception as exc:  # noqa: BLE001 -- best-effort resource cleanup
+                logger.warning("bm25 close_all failed: %s", exc)
+        client = getattr(self.store, "client", None)
+        close_client = getattr(client, "close", None)
+        if callable(close_client):
+            try:
+                close_client()
+            except Exception as exc:  # noqa: BLE001 -- best-effort resource cleanup
+                logger.warning("qdrant client close failed: %s", exc)
 
     # ----- mutation recovery --------------------------------------------------
     def recover_pending_mutations(self) -> list[str]:
@@ -1109,6 +1152,7 @@ class VecgrepService:
                 raise RuntimeError(
                     f"BM25 rebuild for {corpus.name} read {rebuilt} points; expected {expected}"
                 )
+            self._drop_explorer_catalog(corpus.name)
 
     def _has_pending_recovery(self, corpus_name: str) -> bool:
         return (
@@ -1405,13 +1449,26 @@ class VecgrepService:
             # (re-probing primary→fallback). Clearing 'auto' too forces a true
             # re-resolve rather than reusing the same dead object.
             key = self._cache_key_for(corpus)
+            evicted = False
+            still_referenced = False
             with self._backend_cache_lock:
                 # Do not evict a healthy replacement another request resolved
                 # after this request captured its now-stale backend reference.
                 if self._backend_cache.get(key) is backend:
                     self._backend_cache.pop(key, None)
+                    evicted = True
                 if self._backend_cache.get("auto") is backend:
                     self._backend_cache.pop("auto", None)
+                    evicted = True
+                if evicted:
+                    still_referenced = any(b is backend for b in self._backend_cache.values())
+            if evicted and not still_referenced:
+                closer = getattr(backend, "close", None)
+                if callable(closer):
+                    try:
+                        closer()
+                    except Exception:  # noqa: BLE001, S110 -- best-effort resource cleanup
+                        pass
             backend = self._backend_for(corpus)
             return backend.embed_one(query)
 
@@ -1551,8 +1608,18 @@ class VecgrepService:
         prewarmed_chunks: dict[tuple[str, str], list[Chunk]] = {}
         prewarmed_vectors: dict[tuple[str, str], list[float]] = {}
         loaded = _LoadedDocs()
+        visual_key = kwargs.get("visual_key")
+        allow_internal = bool(kwargs.get("_allow_internal", False))
+        if corpus_name == EPHEMERAL_NAME:
+            if not self.ephemeral:
+                raise CorpusError("Use --ephemeral to write to the ephemeral corpus.")
+        elif allow_internal:
+            self.registry.validate_name(corpus_name)
+        else:
+            self.registry.validate_user_name(corpus_name)
         if (
-            not force
+            visual_key is None
+            and not force
             and not kwargs.get("bypass_embed_cache")
             and kwargs.get("resume_source_counts") is None
         ):
@@ -1738,6 +1805,7 @@ class VecgrepService:
         prewarmed_chunks: dict[tuple[str, str], list[Chunk]] | None = None,
         prewarmed_vectors: dict[tuple[str, str], list[float]] | None = None,
         loaded: _LoadedDocs | None = None,
+        _allow_internal: bool = False,
     ) -> tuple[int, int, int]:
         """Index a source into a corpus. Returns (docs, chunks, skipped).
 
@@ -1756,8 +1824,13 @@ class VecgrepService:
         rather than a fourth return value, so (docs, chunks, skipped) callers
         keep working.
         """
-        if corpus_name == EPHEMERAL_NAME and not self.ephemeral:
-            raise CorpusError("Use --ephemeral to write to the ephemeral corpus.")
+        if corpus_name == EPHEMERAL_NAME:
+            if not self.ephemeral:
+                raise CorpusError("Use --ephemeral to write to the ephemeral corpus.")
+        elif _allow_internal:
+            self.registry.validate_name(corpus_name)
+        else:
+            self.registry.validate_user_name(corpus_name)
 
         # Directories don't have a single adapter — they walk and dispatch
         # per-file in _expand. Only resolve an adapter for non-directory sources.
@@ -3105,7 +3178,7 @@ class VecgrepService:
             for rec in self._explorer_records_for(corpus.name):
                 source_id = str(rec.get("source_id") or "")
                 meta = rec.get("metadata") or {}
-                if is_withheld(meta, include_retired=include_retired):
+                if is_withheld(meta, include_retired=include_retired) or is_expired(meta):
                     continue
                 if channel is not None:
                     have = str(meta.get("channel", "")).strip().strip("\"'")
@@ -3219,7 +3292,7 @@ class VecgrepService:
             if qdrant_payload is not None:
                 payload = qdrant_payload
             meta = payload.get("metadata", {}) or {}
-            if is_withheld(meta, include_retired=include_retired):
+            if is_withheld(meta, include_retired=include_retired) or is_expired(meta):
                 return None
             # Whole document, not the hit's chunk — resolved from the carrier.
             source_text = self._source_text_for(corpus.name, source_id)
@@ -3280,29 +3353,41 @@ class VecgrepService:
 
     def _discovery_records(self, corpus_name: str) -> list[dict]:
         return [record for record in self._explorer_records_for(corpus_name)
-                if not is_withheld(record.get("metadata"))]
+                if not is_withheld(record.get("metadata"))
+                and not is_expired(record.get("metadata"))]
 
     def _explorer_catalog_for(self, corpus_name: str) -> ExplorerCatalog:
         corpus = self.registry.get(corpus_name, include_sources=False)
         generation = self._explorer_generation(corpus)
         is_priv = private_audience()
+        now = time.time()
         with self._explorer_cache_lock:
             cached = self._explorer_cache.get(corpus.name)
             if cached is not None and cached[0] == generation:
                 by_audience = cached[1]
-                if is_priv in by_audience:
-                    self._explorer_cache.move_to_end(corpus.name)
-                    return by_audience[is_priv]
+                entry = by_audience.get(is_priv)
+                if entry is not None:
+                    catalog, earliest_expiry = entry
+                    if earliest_expiry is None or now < earliest_expiry:
+                        self._explorer_cache.move_to_end(corpus.name)
+                        return catalog
 
         records = self._discovery_records(corpus.name)
         catalog = build_catalog(records)
+        earliest_expiry: float | None = None
+        for rec_entry in catalog.entries:
+            exp = expires_at_of(rec_entry.metadata)
+            if exp is not None:
+                exp_ts = exp.timestamp()
+                if exp_ts > now and (earliest_expiry is None or exp_ts < earliest_expiry):
+                    earliest_expiry = exp_ts
         with self._explorer_cache_lock:
             cached = self._explorer_cache.get(corpus.name)
             if cached is not None and cached[0] == generation:
                 by_audience = dict(cached[1])
             else:
                 by_audience = {}
-            by_audience[is_priv] = catalog
+            by_audience[is_priv] = (catalog, earliest_expiry)
             self._explorer_cache[corpus.name] = (generation, by_audience)
             self._explorer_cache.move_to_end(corpus.name)
             if len(self._explorer_cache) > _EXPLORER_CACHE_MAX_ENTRIES:
@@ -3386,7 +3471,10 @@ class VecgrepService:
             corpus = self.registry.get(corpus_name, include_sources=False)
             collection = _collection_for(corpus.name)
             seed_payload = self.store.get_by_id(collection, chunk_id)
-            if seed_payload is not None and is_withheld(seed_payload.get("metadata")):
+            if seed_payload is not None and (
+                is_withheld(seed_payload.get("metadata"))
+                or is_expired(seed_payload.get("metadata"))
+            ):
                 raise CorpusError(
                     f"chunk '{chunk_id}' not found in corpus '{corpus_name}'"
                 )
@@ -3525,7 +3613,7 @@ class VecgrepService:
             compact_samples: list[tuple[str, int, str]] = []
             if not invalid_window:
                 for p in self.bm25.iter_payloads(corpus.name):
-                    if is_withheld(p.get("metadata")):
+                    if is_withheld(p.get("metadata")) or is_expired(p.get("metadata")):
                         continue
                     doc_ts = p.get("doc_timestamp")
                     if has_window:
@@ -4901,6 +4989,10 @@ class VecgrepService:
         No re-index needed — decay is applied at search time from the
         per-chunk doc_timestamp already in each payload.
         """
+        if half_life_days is not None and (
+            isinstance(half_life_days, bool) or not math.isfinite(half_life_days)
+        ):
+            raise ValueError("half-life must be a finite positive number (or omit to disable decay)")
         with self.locks.write(name):
             self._recover_corpus_locked(name)
             corpus = self.registry.get(name)
@@ -4912,6 +5004,10 @@ class VecgrepService:
 
     def set_bm25_weight(self, name: str, weight: float | None) -> Corpus:
         """Pin (or with None, unpin) a corpus's BM25 fusion weight."""
+        if weight is not None and (
+            isinstance(weight, bool) or not math.isfinite(weight)
+        ):
+            raise ValueError("bm25 weight must be a finite non-negative number (or omit to use the default)")
         with self.locks.write(name):
             self._recover_corpus_locked(name)
             corpus = self.registry.get(name)
@@ -4923,6 +5019,10 @@ class VecgrepService:
 
     def set_rank_weight(self, name: str, weight: float | None) -> Corpus:
         """Set (or reset, with None) a corpus's cross-corpus rank weight."""
+        if weight is not None and (
+            isinstance(weight, bool) or not math.isfinite(weight)
+        ):
+            raise ValueError("rank weight must be a finite positive number (or omit to reset to 1.0)")
         with self.locks.write(name):
             self._recover_corpus_locked(name)
             corpus = self.registry.get(name)
@@ -4984,7 +5084,7 @@ class VecgrepService:
                 payload = self.bm25.get_by_id(corpus.name, chunk_id)
             if payload is None:
                 return None
-            if is_withheld(payload.get("metadata"), include_retired=include_retired):
+            if is_withheld(payload.get("metadata"), include_retired=include_retired) or is_expired(payload.get("metadata")):
                 return None
             chunk_start = int(payload.get("chunk_start", 0))
             chunk_end = int(payload.get("chunk_end", 0))
@@ -5088,10 +5188,14 @@ class VecgrepService:
     def discovery_corpus(self, name: str) -> Corpus:
         with self.locks.read(name, timeout=self._search_admission_timeout()):
             corpus = self.registry.get(name)
-            visible = {entry.source_id for entry in self._explorer_catalog_for(name).entries}
+            entries = self._explorer_catalog_for(name).entries
+            visible = {entry.source_id for entry in entries}
             corpus.sources = [sid for sid in corpus.sources if sid in visible]
             corpus.source_hashes = {sid: h for sid, h in corpus.source_hashes.items()
                                     if sid in visible}
+            if not private_audience():
+                corpus.doc_count = len(entries)
+                corpus.chunk_count = sum(entry.chunk_count for entry in entries)
             return corpus
 
     def list_corpora(self) -> list[Corpus]:
@@ -5723,7 +5827,7 @@ class VecgrepService:
         try:
             for src in old.sources:
                 try:
-                    self.index(src, temp_name, chunker_name=old.chunker)
+                    self.index(src, temp_name, chunker_name=old.chunker, _allow_internal=True)
                 except (AdapterError, EmbedBackendError) as e:
                     skipped.append(f"{src}: {e}")
         finally:
@@ -5814,6 +5918,7 @@ class VecgrepService:
         self.mutations.finish(name)
         self.store.drop_collection(source)
         self.bm25.drop(temp_name)
+        self._drop_explorer_catalog(temp_name)
         if self.registry.has(temp_name):
             self.registry.delete(temp_name)
         return target
@@ -5832,6 +5937,10 @@ class VecgrepService:
         import tempfile
 
         corpus = self.registry.get(name)
+        if self.settings.qdrant_url and not self.ephemeral:
+            raise CorpusError(
+                "export_corpus is not supported in Qdrant server mode"
+            )
         # Force an explicit close on the qdrant client so the storage dir is
         # in a consistent state before we tar it. Re-create on next use.
         self.store.client.close()
@@ -5910,17 +6019,24 @@ class VecgrepService:
                     "Pass --rename to import under a different name."
                 )
 
+            # Construct Corpus before closing storage so malformed metadata fails
+            # cleanly without leaving partially restored files on disk.
+            meta["name"] = target_name
+            meta["updated_at"] = time.time()
+            corpus = Corpus(**meta)
+
             # Close current store so we can write into its dir.
             self.store.client.close()
 
             # Restore qdrant collection. If we're renaming, stage the archived
-            # collection under a temporary name so we can stream-rekey point IDs
-            # and payload["corpus"] cleanly without scrolling while mutating.
+            # collection under a unique non-user-valid name so we can
+            # stream-rekey point IDs and payload["corpus"] cleanly without
+            # scrolling while mutating or colliding with concurrent imports.
             src_qdrant = staging / "qdrant" / "collection"
             old_collection = _collection_for(archive_name)
             new_collection = _collection_for(target_name)
             needs_rekey = target_name != archive_name
-            rekey_collection = f"{new_collection}__import_tmp"
+            rekey_collection = f"__import_tmp__{uuid.uuid4().hex}"
             copied_collection = False
             if src_qdrant.is_dir():
                 src_collection_dir = src_qdrant / old_collection
@@ -5929,6 +6045,10 @@ class VecgrepService:
                         self.settings.qdrant_path / "collection"
                         / (rekey_collection if needs_rekey else new_collection)
                     )
+                    if dest_collection_dir.exists():
+                        raise CorpusError(
+                            f"Collection directory already exists: {dest_collection_dir.name}"
+                        )
                     dest_collection_dir.parent.mkdir(parents=True, exist_ok=True)
                     _copytree(src_collection_dir, dest_collection_dir)
                     copied_collection = True
@@ -5963,14 +6083,6 @@ class VecgrepService:
             # index is rebuilt from the imported documents on the next index
             # (bm25_store load is a no-op when the .pkl is absent), so skipping
             # the untrusted pickle is safe and closes the RCE vector.
-
-            # Corpus dataclass defaults make old archives compatible; using
-            # the complete metadata mapping means new routing/weight/storage
-            # fields survive export/import without one-off copy code.
-            meta["name"] = target_name
-            meta["updated_at"] = time.time()
-            corpus = Corpus(**meta)
-            self.registry.upsert(corpus)
 
         # Re-open store so the new collection is visible.
         self.store = QdrantStore(
@@ -6033,6 +6145,9 @@ class VecgrepService:
                     f"Imported rename copy incomplete for '{target_name}'; staged collection retained."
                 )
             self.store.drop_collection(rekey_collection)
+
+        # Register only after any rekey copy count verification has succeeded.
+        self.registry.upsert(corpus)
 
         # Rebuild the BM25 index from the restored points. We deliberately did NOT
         # import the tarball's bm25.pkl (loading an attacker-supplied pickle is
@@ -6316,7 +6431,7 @@ def _corpus_to_dict(c: Corpus) -> dict:
 def _copytree(src: Path, dst: Path) -> None:
     import shutil
 
-    shutil.copytree(src, dst, dirs_exist_ok=True)
+    shutil.copytree(src, dst, dirs_exist_ok=False)
 
 
 # Relative time sugar: after:7d, before:24h, after:2w, date:today/yesterday.

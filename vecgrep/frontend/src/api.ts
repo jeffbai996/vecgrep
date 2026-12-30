@@ -92,24 +92,70 @@ function _authHeaders(): Record<string, string> {
   }
 }
 
+function _extractErrorDetail(raw: string, status: number, statusText: string): string {
+  const trimmed = raw.trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as { detail?: unknown; error?: unknown; reason?: unknown };
+      if (parsed && typeof parsed === "object") {
+        const detail = parsed.detail;
+        if (typeof detail === "string" && detail.trim()) {
+          return detail.trim();
+        }
+        if (Array.isArray(detail) && detail.length > 0) {
+          const msgs = detail
+            .map((item) => {
+              if (typeof item === "string") return item;
+              if (item && typeof item === "object") {
+                const entry = item as { loc?: unknown; msg?: unknown };
+                const loc = Array.isArray(entry.loc)
+                  ? entry.loc.slice(1).filter((p) => p !== undefined && p !== null).join(".")
+                  : "";
+                const msg = typeof entry.msg === "string" ? entry.msg : JSON.stringify(item);
+                return loc ? `${loc}: ${msg}` : msg;
+              }
+              return String(item);
+            })
+            .filter(Boolean);
+          if (msgs.length > 0) return msgs.join("; ");
+        }
+        if (detail && typeof detail === "object") {
+          const obj = detail as { reason?: unknown; error?: unknown; message?: unknown };
+          if (typeof obj.reason === "string" && obj.reason.trim()) return obj.reason.trim();
+          if (typeof obj.message === "string" && obj.message.trim()) return obj.message.trim();
+          if (typeof obj.error === "string" && obj.error.trim()) return obj.error.trim();
+          return JSON.stringify(detail);
+        }
+        if (typeof parsed.reason === "string" && parsed.reason.trim()) return parsed.reason.trim();
+        if (typeof parsed.error === "string" && parsed.error.trim()) return parsed.error.trim();
+      }
+    } catch {
+      /* not JSON — fall through to plain text */
+    }
+    return trimmed;
+  }
+  return statusText || `HTTP ${status}`;
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const callerHeaders = (init.headers as Record<string, string>) || {};
+  const hasContentType = Object.keys(callerHeaders).some(
+    (k) => k.toLowerCase() === "content-type"
+  );
+  const headers: Record<string, string> = {
+    ...(init.body !== undefined && !hasContentType
+      ? { "Content-Type": "application/json" }
+      : {}),
+    ..._authHeaders(),
+    ...callerHeaders,
+  };
   const res = await fetch(path, {
     ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ..._authHeaders(),
-      ...((init.headers as Record<string, string>) || {}),
-    },
+    headers,
   });
   if (!res.ok) {
-    let detail = res.statusText;
-    try {
-      const j = await res.json();
-      if (j.detail) detail = j.detail;
-    } catch {
-      /* ignore */
-    }
-    throw new Error(detail);
+    const raw = await res.text().catch(() => "");
+    throw new Error(_extractErrorDetail(raw, res.status, res.statusText));
   }
   return res.json();
 }

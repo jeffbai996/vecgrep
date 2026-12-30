@@ -82,6 +82,7 @@ def test_a_down_remote_is_skipped_for_the_cooldown(monkeypatch):
 def test_a_down_remote_without_a_local_model_raises_so_search_keeps_fusion_order(monkeypatch):
     monkeypatch.setattr(R, "_post_remote_rerank", _unreachable([]))
     monkeypatch.setattr(R, "ensure_warm", lambda *a, **kw: None)
+    monkeypatch.setattr(R, "_ensure_local_warm", lambda *a, **kw: None)
     with pytest.raises(R.RerankerError):
         R.rerank("q", [("t", "a")], MODEL)
 
@@ -353,3 +354,86 @@ def test_remote_409_triggers_local_warm_directly(monkeypatch):
     with pytest.raises(R.RerankerError):
         R._predict_scores("q", ["t"], "other-model")
     assert warmed == ["other-model"]
+
+
+def test_server_hardening_guards_token_nan_unloaded_and_length(monkeypatch):
+    import inspect
+
+    monkeypatch.setenv("VECGREP_RERANK_TOKEN", "  secret-tok\n")
+    monkeypatch.setattr(R, "_construct_model", lambda _name: _FakeModel())
+    app = rerank_server.create_app(MODEL)
+
+    # /health must be async def.
+    health_route = next(r for r in app.routes if getattr(r, "path", None) == "/health")
+    assert inspect.iscoroutinefunction(health_route.endpoint)
+
+    # Before lifespan loads model, /rerank returns 503.
+    unloaded = TestClient(app)
+    assert unloaded.get("/health").json() == {"model": MODEL, "ready": False}
+    r_unloaded = unloaded.post(
+        "/rerank",
+        json={"model": MODEL, "query": "q", "texts": ["t"]},
+        headers={"Authorization": "Bearer secret-tok"},
+    )
+    assert r_unloaded.status_code == 503
+
+    with TestClient(app) as c:
+        headers = {"Authorization": "Bearer secret-tok"}
+        # Oversized query and text item rejected with 422.
+        assert c.post(
+            "/rerank",
+            json={"model": MODEL, "query": "x" * (rerank_server.MAX_QUERY_CHARS + 1), "texts": ["t"]},
+            headers=headers,
+        ).status_code == 422
+        assert c.post(
+            "/rerank",
+            json={"model": MODEL, "query": "q", "texts": ["x" * (rerank_server.MAX_TEXT_CHARS + 1)]},
+            headers=headers,
+        ).status_code == 422
+
+        # Wrong token returns 401.
+        assert c.post(
+            "/rerank",
+            json={"model": MODEL, "query": "q", "texts": ["t"]},
+            headers={"Authorization": "Bearer wrong"},
+        ).status_code == 401
+
+        # Non-finite scores rejected with 502 instead of 200 [null].
+        monkeypatch.setattr(R, "_predict_length_grouped", lambda *_a, **_k: [float("nan")])
+        r_nan = c.post(
+            "/rerank",
+            json={"model": MODEL, "query": "q", "texts": ["t"]},
+            headers=headers,
+        )
+        assert r_nan.status_code == 502
+
+
+def test_server_returns_503_when_gpu_lock_busy(monkeypatch):
+    import threading
+    import time
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _SlowModel:
+        def predict(self, pairs, batch_size=8):
+            entered.set()
+            assert release.wait(5)
+            return [1.0] * len(pairs)
+
+    monkeypatch.setenv("VECGREP_RERANK_QUEUE_WAIT_S", "0.05")
+    monkeypatch.delenv("VECGREP_RERANK_TOKEN", raising=False)
+    monkeypatch.setattr(R, "_construct_model", lambda _name: _SlowModel())
+    with TestClient(rerank_server.create_app(MODEL)) as c:
+        t = threading.Thread(
+            target=lambda: c.post("/rerank", json={"model": MODEL, "query": "q", "texts": ["a"]})
+        )
+        t.start()
+        try:
+            assert entered.wait(5)
+            busy = c.post("/rerank", json={"model": MODEL, "query": "q", "texts": ["a"]})
+            assert busy.status_code == 503
+        finally:
+            release.set()
+            t.join(5)
+        time.sleep(0.01)

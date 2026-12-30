@@ -378,3 +378,56 @@ def test_build_side_by_side_rejects_unknown_decay_sentinel(svc, make_doc) -> Non
         build_side_by_side(
             svc, "live", "eval-bad-decay", decay_half_life_days=cast(Any, "none")
         )
+
+
+def test_eval_corpus_bytes_forbid_normalization_and_restore_on_error(svc, make_doc, tmp_path, monkeypatch):
+    from vecgrep.eval.gold import load_gold
+    from vecgrep.eval.harness import RunConfig, corpus_bytes, run_config
+    from vecgrep.eval.metrics import score_case, summarize
+
+    gold_path = tmp_path / "gold.json"
+    gold_path.write_text(
+        json.dumps({
+            "cases": [
+                {"id": "neg1", "corpus": "c1", "query": "nope", "negative": True, "forbid": [42]},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    cases = load_gold(gold_path)
+    assert "memory-42" in cases[0].forbid and "journal-42" in cases[0].forbid
+    cr = score_case(cases[0], [{"source_id": "notes/memory-42.md", "similarity_pct": 80.0}], 0.01)
+    assert summarize([cr])["forbid_leaks"] == 1
+
+    # corpus_bytes includes .db and WAL/SHM sidecars.
+    bm25_dir = svc.settings.home / "bm25"
+    bm25_dir.mkdir(parents=True, exist_ok=True)
+    for suffix in (".db", ".db-wal", ".db-shm"):
+        (bm25_dir / f"sqlitec{suffix}").write_bytes(b"x" * 4096)
+    _q, b = corpus_bytes(svc, "sqlitec")
+    assert b > 0
+
+    # run_config restores first corpus decay even if second corpus mutation raises.
+    svc.index(str(make_doc("a.md", "alpha")), "c1")
+    svc.index(str(make_doc("b.md", "beta")), "c2")
+    svc.set_decay("c1", 10.0)
+    svc.set_decay("c2", 20.0)
+    orig_set_decay = svc.set_decay
+    calls = {"n": 0}
+
+    def fail_second(name, val):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("boom on second corpus")
+        return orig_set_decay(name, val)
+
+    monkeypatch.setattr(svc, "set_decay", fail_second)
+    cfg = RunConfig(name="t", corpora={"c1": "c1", "c2": "c2"}, decay_half_life_days=5.0)
+    g2 = tmp_path / "gold2.json"
+    g2.write_text(json.dumps({"cases": [
+        {"id": "1", "corpus": "c1", "query": "a", "want": ["a.md"]},
+        {"id": "2", "corpus": "c2", "query": "b", "want": ["b.md"]},
+    ]}))
+    with __import__("pytest").raises(RuntimeError, match="boom on second corpus"):
+        run_config(svc, cfg, load_gold(g2), warmup=False)
+    assert svc.registry.get("c1").decay_half_life_days == 10.0

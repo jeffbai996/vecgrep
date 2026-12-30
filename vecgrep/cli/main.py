@@ -25,6 +25,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import click
 import httpx
@@ -194,23 +195,30 @@ def _require_safe_serve_bind(host: str, api_token: str | None) -> None:
 def init_config(ollama_url: str | None, model: str | None, pull_model: bool, yes: bool) -> None:
     """Create or update the local vecgrep configuration."""
     settings = get_settings()
-    values = {
-        "ollama_url": ollama_url or settings.ollama_url,
-        "embed_model": model or settings.embed_model,
-    }
-    if not yes and not click.confirm(
-        f"Write {settings.config_file} using {values['embed_model']} at {values['ollama_url']}?"
-    ):
-        raise click.Abort()
-    try:
-        update_config(values)
-    except ConfigError as exc:
-        raise click.ClickException(str(exc)) from exc
+    values: dict[str, Any] = {}
+    if ollama_url is not None:
+        values["ollama_url"] = ollama_url
+    if model is not None:
+        values["embed_model"] = model
+    effective_url = values.get("ollama_url", settings.ollama_url)
+    effective_model = values.get("embed_model", settings.embed_model)
+    if not values and not pull_model:
+        click.echo(f"no changes requested for {settings.config_file}")
+        return
+    if values:
+        if not yes and not click.confirm(
+            f"Write {settings.config_file} using {effective_model} at {effective_url}?"
+        ):
+            raise click.Abort()
+        try:
+            update_config(values)
+        except ConfigError as exc:
+            raise click.ClickException(str(exc)) from exc
     if pull_model:
         try:
             response = httpx.post(
-                f"{values['ollama_url'].rstrip('/')}/api/pull",
-                json={"name": values["embed_model"], "stream": False},
+                f"{effective_url.rstrip('/')}/api/pull",
+                json={"name": effective_model, "stream": False},
                 timeout=1800.0,
             )
             response.raise_for_status()
@@ -1169,8 +1177,8 @@ def watch(path: str, corpus: str, chunker: str, debounce: float,
                 f"  error: initial pass incomplete for {target} "
                 f"({type(e).__name__}: {e}) — watching anyway", err=True)
 
-    def _index_one(p: str) -> None:
-        _watch_index_resilient(p, corpus, chunker, include)
+    def _index_one(p: str) -> bool:
+        return _watch_index_resilient(p, corpus, chunker, include)
 
     # No filesystem event fires after a session stops writing, so the sweep
     # cannot ride on events alone — wake up at least this often to check
@@ -1218,7 +1226,8 @@ def watch(path: str, corpus: str, chunker: str, debounce: float,
                     _index_one(p)
             for p in _watch_due_pending(quiet_period):
                 click.echo(f"  ~ quiet now, indexing: {p}")
-                _index_one(p)
+                if not _index_one(p):
+                    _WATCH_PENDING.add(p)
     except KeyboardInterrupt:
         click.echo("\nstopped.")
 
@@ -1321,7 +1330,7 @@ def _watch_should_index(path: str) -> bool:
 
 def _do_delete_source(source: str, corpus: str) -> None:
     if _api_alive():
-        _delete(f"/api/corpora/{corpus}/source/{source}")
+        _delete(f"/api/corpora/{quote(corpus, safe='')}/source/{quote(source, safe='')}")
         click.echo(f"  deleted {source}")
         return
     svc = VecgrepService(ephemeral=False)
@@ -1712,7 +1721,7 @@ def doctor(
     svc = VecgrepService(embed_cache_read_only=fix)
     selected = set(corpora) or None
     if selected:
-        known = {corpus.name for corpus in svc.list_corpora()}
+        known = {corpus.name for corpus in svc.corpus_summaries()}
         unknown = sorted(selected - known)
         if unknown:
             raise click.ClickException(f"unknown corpus: {', '.join(unknown)}")
@@ -1807,9 +1816,14 @@ def _do_write(corpus: str, content: str, edit_id: str | None,
     is 'human' for the same reason."""
     import getpass
 
+    from ..backend.store.corpora import CorpusRegistry
     from ..backend.write import confirm as _C
     from ..backend.write import proposal as _P
 
+    try:
+        CorpusRegistry.validate_user_name(corpus)
+    except CorpusError as e:
+        raise click.ClickException(str(e))
     corpus_dir = _write_dir(corpus)
     corpus_dir.mkdir(parents=True, exist_ok=True)
     meta: dict[str, Any] = {"origin": "human"}
@@ -1835,6 +1849,7 @@ def _do_write(corpus: str, content: str, edit_id: str | None,
     click.echo(f"{status} {pr.doc_id} → {res.path}")
     if not res.ok:
         click.echo(f"  {res.message}")
+        raise click.exceptions.Exit(1)
 
 
 @cli.command()

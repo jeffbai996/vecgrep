@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import os
+import posixpath
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -106,7 +107,7 @@ class _Directory:
                 group.append(row)
                 timestamp = entry.doc_timestamp
                 latest = self.latest[child]
-                if timestamp is not None and (not latest or timestamp > latest):
+                if timestamp is not None and (latest is None or timestamp > latest):
                     self.latest[child] = timestamp
 
         self.kinds = dict(sorted(kinds.items()))
@@ -349,9 +350,6 @@ def _display_home(
     file_name = _file_name(raw_path) or raw_path or "Untitled"
     if scheme in {"channels", "sessions", "conversations"}:
         date_parts = _date_parts(timestamp, dates)
-    elif timestamp is not None and not 0 <= timestamp <= 2**31 - 1:
-        # Outside the portable Unix timestamp range, preserve conversion errors.
-        datetime.fromtimestamp(timestamp, timezone.utc)
 
     if scheme == "kinds":
         kind = str(metadata.get("source_kind") or "record").strip().casefold()
@@ -420,26 +418,27 @@ def _common_file_root(records: list[dict]) -> Path | None:
 
 
 def _file_parts(raw_path: str, common_root: Path | None) -> list[str]:
-    # Split ordinary POSIX paths directly, preserving literal '..' components.
     if os.sep == "/" and not raw_path.startswith("//"):
+        norm = posixpath.normpath(raw_path)
         if not raw_path.startswith("/"):
-            return [p for p in raw_path.split("/") if p and p != "."]
+            return [p for p in norm.split("/") if p and p not in {".", ".."}]
         if common_root is not None:
-            prefix = str(common_root).rstrip("/") + "/"
-            if raw_path.startswith(prefix):
-                return [p for p in raw_path[len(prefix):].split("/") if p and p != "."]
+            prefix = posixpath.normpath(str(common_root)).rstrip("/") + "/"
+            if norm.startswith(prefix):
+                return [p for p in norm[len(prefix):].split("/") if p and p not in {".", ".."}]
+        raw_path = norm
     path = Path(raw_path)
     if common_root is not None:
         try:
-            return list(path.relative_to(common_root).parts)
+            return [p for p in path.relative_to(common_root).parts if p and p not in {".", ".."}]
         except ValueError:
             pass
     if path.is_absolute():
         try:
-            return list(path.relative_to(Path.home()).parts)
+            return [p for p in path.relative_to(Path.home()).parts if p and p not in {".", ".."}]
         except ValueError:
-            return list(path.parts[-3:])
-    return list(path.parts)
+            return [p for p in path.parts[-3:] if p and p not in {".", ".."}]
+    return [p for p in path.parts if p and p not in {".", ".."}]
 
 
 def _date_parts(timestamp: float | None, dates: dict[int, tuple[str, ...]]) -> tuple[str, ...]:
@@ -536,13 +535,21 @@ def _metadata(record: dict) -> dict:
 
 
 def _timestamp(value: object) -> float | None:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float, str, bytes)):
         try:
-            return float(value)
+            ts = float(value)
         except (TypeError, ValueError):
             return None
+        if not math.isfinite(ts):
+            return None
+        if not 0 <= ts <= 2**31 - 1:
+            try:
+                datetime.fromtimestamp(ts, timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                return None
+        return ts
     return None
 
 

@@ -18,9 +18,11 @@ from ..service import VecgrepService
 from ..store import CorpusError
 from ..store.qdrant_store import SearchBackendError
 from .schemas import (
+    Bm25WeightRequest,
     BrowseRequest,
     Calibration,
     ChunkWindow,
+    CompareRequest,
     ConfigOut,
     CorpusContextRequest,
     CorpusOut,
@@ -166,13 +168,19 @@ def corpus_filters(name: str) -> dict:
         raise HTTPException(status_code=503, detail={"error": "search_unavailable", "reason": str(exc)})
 
 
+def _corpus_error_status(exc: CorpusError) -> int:
+    return 404 if str(exc).startswith("No such corpus:") else 400
+
+
 @router.post("/corpora/{name}/decay", response_model=CorpusOut)
 def set_decay(name: str, req: DecayRequest) -> CorpusOut:
     svc = _service()
     try:
         corpus = svc.set_decay(name, req.half_life_days)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except CorpusError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=_corpus_error_status(e), detail=str(e))
     return CorpusOut(**asdict(svc.discovery_corpus(corpus.name)))
 
 
@@ -181,18 +189,22 @@ def set_rank_weight(name: str, req: WeightRequest) -> CorpusOut:
     svc = _service()
     try:
         corpus = svc.set_rank_weight(name, req.weight)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except CorpusError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=_corpus_error_status(e), detail=str(e))
     return CorpusOut(**asdict(svc.discovery_corpus(corpus.name)))
 
 
 @router.post("/corpora/{name}/bm25-weight", response_model=CorpusOut)
-def set_bm25_weight(name: str, req: WeightRequest) -> CorpusOut:
+def set_bm25_weight(name: str, req: Bm25WeightRequest) -> CorpusOut:
     svc = _service()
     try:
         corpus = svc.set_bm25_weight(name, req.weight)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except CorpusError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=_corpus_error_status(e), detail=str(e))
     return CorpusOut(**asdict(svc.discovery_corpus(corpus.name)))
 
 
@@ -204,7 +216,7 @@ def set_corpus_context(name: str, req: CorpusContextRequest) -> CorpusOut:
             name, req.description, req.use_for, req.avoid_for
         )
     except CorpusError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=_corpus_error_status(e), detail=str(e))
     return CorpusOut(**asdict(svc.discovery_corpus(corpus.name)))
 
 
@@ -524,7 +536,7 @@ def oauth_revoke_client(req: dict) -> dict:
 
 
 @router.get("/related/{corpus}/{chunk_id}")
-def related(corpus: str, chunk_id: str, top_k: int = 8) -> dict:
+def related(corpus: str, chunk_id: str, top_k: int = Query(default=8, ge=1, le=100)) -> dict:
     """Nearest neighbours of an existing chunk (query-by-example)."""
     svc = _service()
     try:
@@ -537,26 +549,22 @@ def related(corpus: str, chunk_id: str, top_k: int = 8) -> dict:
 
 
 @router.post("/compare")
-def compare(req: dict) -> dict:
+def compare(req: CompareRequest) -> dict:
     """Temporal diff: {query, corpus, a_after?, a_before?, b_after?,
-    b_before?, top_k?}. Same window grammar as after:/before: filters."""
+    b_before?, top_k?, mode?}. Same window grammar as after:/before: filters."""
+    if req.mode not in ("hybrid", "vector", "bm25"):
+        raise HTTPException(status_code=400, detail=f"Unknown search mode: {req.mode}")
     try:
-        if not isinstance(req.get("query"), str) or not isinstance(req.get("corpus"), str):
-            raise TypeError("query and corpus must be strings")
-        if int(req.get("top_k", 8)) <= 0:
-            raise ValueError("top_k must be positive")
         out = _service().compare(
-            req["query"], req["corpus"],
-            a_after=req.get("a_after"), a_before=req.get("a_before"),
-            b_after=req.get("b_after"), b_before=req.get("b_before"),
-            top_k=int(req.get("top_k") or 8), mode=req.get("mode", "hybrid"),
+            req.query, req.corpus,
+            a_after=req.a_after, a_before=req.a_before,
+            b_after=req.b_after, b_before=req.b_before,
+            top_k=req.top_k, mode=req.mode,
         )
     except _SEARCH_UNAVAILABLE_ERRORS as exc:
         raise HTTPException(status_code=503, detail={"error": "search_unavailable", "reason": str(exc)})
     except (ValueError, TypeError):
         raise HTTPException(status_code=422, detail="Invalid comparison parameters.")
-    except KeyError as e:
-        raise HTTPException(status_code=400, detail=f"missing field: {e}")
     except CorpusError as e:
         raise HTTPException(status_code=404, detail=str(e))
     for side in ("a", "b"):
@@ -710,7 +718,7 @@ def corpus_stats(corpus: str) -> dict:
 
 @router.get("/summarize/{corpus}")
 def summarize_corpus(corpus: str, after: str = "", before: str = "",
-                     sample: int = 40) -> dict:
+                     sample: int = Query(default=40, ge=0, le=500)) -> dict:
     """Rollup: speakers, span, top sources, sampled chunks (explicit flag)."""
     try:
         return _service().summarize_corpus(

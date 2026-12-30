@@ -656,3 +656,77 @@ def test_listing_corpora_while_one_is_busy_answers_unavailable(monkeypatch):
         routes.list_corpora()
     assert caught.value.status_code == 503
     assert caught.value.detail["error"] == "search_unavailable"
+
+
+def test_route_and_schema_validation_bounds_and_status_codes(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from vecgrep.backend.api.schemas import (
+        Bm25WeightRequest,
+        CompareRequest,
+        DecayRequest,
+        IndexRequest,
+        TimelineRequest,
+        WeightRequest,
+    )
+    from vecgrep.backend.main import create_app
+    from vecgrep.backend.store import CorpusError
+
+    with pytest.raises(ValidationError):
+        IndexRequest(source="/tmp/x", corpus="../escape")
+    with pytest.raises(ValidationError):
+        WeightRequest(weight=float("nan"))
+    with pytest.raises(ValidationError):
+        WeightRequest(weight=0.0)
+    with pytest.raises(ValidationError):
+        Bm25WeightRequest(weight=float("inf"))
+    with pytest.raises(ValidationError):
+        Bm25WeightRequest(weight=-0.1)
+    with pytest.raises(ValidationError):
+        DecayRequest(half_life_days=float("nan"))
+    with pytest.raises(ValidationError):
+        SearchRequest(query="q", top_k=501)
+    with pytest.raises(ValidationError):
+        TimelineRequest(query="q", top_k=101)
+    with pytest.raises(ValidationError):
+        CompareRequest(query="q", corpus="c", top_k=101)
+
+    class _ErrSvc:
+        def set_decay(self, name, val):
+            if name == "missing":
+                raise CorpusError("No such corpus: missing")
+            raise ValueError("non-finite")
+
+        def set_rank_weight(self, name, val):
+            if name == "missing":
+                raise CorpusError("No such corpus: missing")
+            raise CorpusError("rank weight must be positive")
+
+        def set_bm25_weight(self, name, val):
+            raise CorpusError("No such corpus: missing")
+
+        def set_corpus_context(self, name, *_a):
+            raise CorpusError("No such corpus: missing")
+
+        def delete_source(self, name, source_id):
+            return {"deleted": source_id}
+
+    monkeypatch.setattr(routes, "_service", lambda: _ErrSvc())
+    monkeypatch.setenv("VECGREP_API_TOKEN", "test-tok")
+    from vecgrep.backend import config as cfg_mod
+
+    monkeypatch.setattr(cfg_mod, "_settings", None)
+    monkeypatch.setattr(routes, "get_settings", lambda: _Settings("test-tok"))
+    client = TestClient(create_app(), base_url="http://127.0.0.1")
+    h = {"Authorization": "Bearer test-tok"}
+
+    assert client.post("/api/corpora/missing/decay", json={"half_life_days": 10}, headers=h).status_code == 404
+    assert client.post("/api/corpora/missing/weight", json={"weight": 1.5}, headers=h).status_code == 404
+    assert client.post("/api/corpora/missing/bm25-weight", json={"weight": 0.0}, headers=h).status_code == 404
+    assert client.post("/api/corpora/missing/context", json={"description": "hi"}, headers=h).status_code == 404
+    assert client.post("/api/corpora/c/weight", json={"weight": -1.0}, headers=h).status_code == 422
+    assert client.post("/api/corpora/c/decay", json={"half_life_days": 0}, headers=h).status_code == 422
+    assert client.get("/api/related/c/id?top_k=101", headers=h).status_code == 422
+    assert client.get("/api/summarize/c?sample=501", headers=h).status_code == 422
+    assert client.post("/api/compare", json={"query": "q", "corpus": "c", "mode": "bogus"}, headers=h).status_code == 400
+    assert client.delete("/api/corpora/c/source/a%2Fb%20c.md", headers=h).status_code == 200

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, CompareResponse, SearchHit } from "../api";
 
 type Props = { corpus: string | null };
@@ -12,24 +12,43 @@ export default function ComparePanel({ corpus }: Props) {
   const [result, setResult] = useState<CompareResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const reqIdRef = useRef(0);
+  const corpusRef = useRef(corpus);
+  corpusRef.current = corpus;
+
+  useEffect(() => {
+    reqIdRef.current += 1;
+    setResult(null);
+    setError(null);
+    setBusy(false);
+  }, [corpus]);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!corpus || !query.trim()) return;
+    const reqId = ++reqIdRef.current;
+    const activeCorpus = corpus;
     setBusy(true);
     setError(null);
     try {
-      setResult(await api.compare(query.trim(), corpus, {
+      const next = await api.compare(query.trim(), activeCorpus, {
         a_after: aAfter || undefined,
         a_before: aBefore || undefined,
         b_after: bAfter || undefined,
         b_before: bBefore || undefined,
-      }, 12));
+      }, 12);
+      if (reqId === reqIdRef.current && activeCorpus === corpusRef.current) {
+        setResult(next);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      setResult(null);
+      if (reqId === reqIdRef.current && activeCorpus === corpusRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+        setResult(null);
+      }
     } finally {
-      setBusy(false);
+      if (reqId === reqIdRef.current && activeCorpus === corpusRef.current) {
+        setBusy(false);
+      }
     }
   }
 
