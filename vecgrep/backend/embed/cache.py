@@ -62,18 +62,25 @@ EMBED_CACHE_JOURNAL_SIZE_LIMIT_BYTES = max(
 )
 _SWEEP_COMMIT_EVERY = 5000
 _SWEEP_BATCH = 500
-_INSERT_BATCH = 128  # Two shared parameters and two per row, below SQLite's 999 limit.
+_SWEEP_DELETE_MAX_BATCH = 998  # 1 identity + 998 shas <= SQLite's 999 limit.
+_INSERT_BATCH = 249  # 4 params per row = 996 <= SQLite's 999 limit.
 
 
-@lru_cache(maxsize=_INSERT_BATCH)
+@lru_cache(maxsize=_INSERT_BATCH + 1)
 def _insert_sql(size: int) -> str:
     # Pure qmark placeholders avoid Python 3.12+ named/positional warnings
-    # while preserving input order (the LRU tie-breaker) below SQLite's 999 limit.
+    # (and Python 3.14 ProgrammingError) while preserving input order (the
+    # LRU tie-breaker) below SQLite's 999-parameter limit.
     values = ",".join(["(?,?,?,?)"] * size)
     return (
         "INSERT OR REPLACE INTO embed_cache "
         f"(identity, last_used, text_sha, vector) VALUES {values}"
     )
+
+
+@lru_cache(maxsize=64)
+def _qmarks(size: int) -> str:
+    return ",".join("?" * size)
 
 
 _SCHEMA = """
@@ -140,19 +147,38 @@ def _encode(vec: list[float]) -> bytes:
     return a.tobytes()
 
 
+_FLOAT_TYPE = frozenset((float,))
+
+
+def _is_finite_number(x: object) -> bool:
+    if not isinstance(x, (int, float)) or isinstance(x, bool):
+        return False
+    try:
+        return math.isfinite(x)
+    except OverflowError:
+        return False
+
+
 def _is_valid_vector(vec: object, dim: int | None) -> bool:
-    if not (isinstance(vec, list) and bool(vec)):
+    if not isinstance(vec, list) or not vec:
         return False
     if dim is not None and len(vec) != dim:
         return False
-    return all(
-        isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
-        for x in vec
-    )
+    # Fast C-level check for the common exact-float path. Restricting to float
+    # avoids exact-int cancellation hiding OverflowError values like
+    # [10**400, -10**400] behind sum(vec) == 0.
+    if set(map(type, vec)) == _FLOAT_TYPE:
+        if math.isfinite(sum(vec)):
+            return True
+        return all(math.isfinite(x) for x in vec)
+    return all(_is_finite_number(x) for x in vec)
 
 
 def _decode(raw) -> list[float]:
     if isinstance(raw, (bytes, memoryview)):
+        nbytes = raw.nbytes if isinstance(raw, memoryview) else len(raw)
+        if sys.byteorder == "little" and (nbytes & 3) == 0:
+            return list(_vector_struct(nbytes >> 2).unpack(raw))
         a = array("f")
         a.frombytes(raw)
         if sys.byteorder != "little":
@@ -301,13 +327,14 @@ class EmbedCache:
             else [self._sha(t) for t in texts]
         )
         out: dict[str, list[float]] = {}
+        unique_shas = list(dict.fromkeys(shas))
         # Chunk in groups of 500 to keep the SQL parameter count safe.
         with self._lock:
             hot_ok = self._validate_hot_locked()
             missing: list[str]
             if hot_ok and self._hot:
                 missing = []
-                for sha in shas:
+                for sha in unique_shas:
                     hk = (identity, sha)
                     cached_vec = self._hot.get(hk)
                     if cached_vec is not None:
@@ -316,14 +343,14 @@ class EmbedCache:
                     else:
                         missing.append(sha)
             else:
-                missing = shas
+                missing = unique_shas
             if missing:
                 # Admit reusable batches that fit. A larger sequential scan
                 # can still use existing hits without displacing the hot set.
                 cache_in_hot = hot_ok and len(shas) <= self._HOT_MAX_ENTRIES
                 for i in range(0, len(missing), 500):
                     batch = missing[i : i + 500]
-                    placeholders = ",".join("?" * len(batch))
+                    placeholders = _qmarks(len(batch))
                     cur = self._conn.execute(
                         f"SELECT text_sha, vector FROM embed_cache "
                         f"WHERE identity = ? AND text_sha IN ({placeholders})",
@@ -348,8 +375,10 @@ class EmbedCache:
                 now = self._now()
                 for sha in out:
                     key = (identity, sha)
+                    existed = key in self._pending_touch
                     self._pending_touch[key] = now
-                    self._pending_touch.move_to_end(key)
+                    if existed:
+                        self._pending_touch.move_to_end(key)
                 self._maybe_flush_touches_locked()
         return out
 
@@ -454,7 +483,7 @@ class EmbedCache:
         now = self._now() if now is None else now
         for i in range(0, len(shas), 500):
             batch = shas[i : i + 500]
-            placeholders = ",".join("?" * len(batch))
+            placeholders = _qmarks(len(batch))
             self._conn.execute(
                 f"UPDATE embed_cache SET last_used = ? "
                 f"WHERE identity = ? AND text_sha IN ({placeholders})",
@@ -465,14 +494,13 @@ class EmbedCache:
         existing = 0
         for i in range(0, len(unique_shas), 500):
             batch = unique_shas[i : i + 500]
-            placeholders = ",".join("?" * len(batch))
-            existing += len(
-                self._conn.execute(
-                    f"SELECT text_sha FROM embed_cache "
-                    f"WHERE identity = ? AND text_sha IN ({placeholders})",
-                    [identity, *batch],
-                ).fetchall()
-            )
+            placeholders = _qmarks(len(batch))
+            row = self._conn.execute(
+                f"SELECT COUNT(1) FROM embed_cache "
+                f"WHERE identity = ? AND text_sha IN ({placeholders})",
+                [identity, *batch],
+            ).fetchone()
+            existing += int(row[0]) if row is not None else 0
         return existing
 
     def put_many(
@@ -488,21 +516,29 @@ class EmbedCache:
             return
         if self._read_only:
             return
+        deduped: dict[str, list[float]] = {}
         if hashes is not None and len(hashes) == len(texts):
-            valid_pairs = [
-                (h, v) for _t, h, v in zip(texts, hashes, vectors)
-                if _is_valid_vector(v, dim) and any(v)
-            ]
+            pairs_iter = zip(hashes, vectors)
         else:
-            valid_pairs = [
-                (self._sha(t), v) for t, v in zip(texts, vectors)
-                if _is_valid_vector(v, dim) and any(v)
-            ]
-        if not valid_pairs:
+            sha_by_text: dict[str, str] = {}
+            pairs_list: list[tuple[str, list[float]]] = []
+            for t, v in zip(texts, vectors):
+                sha = sha_by_text.get(t)
+                if sha is None:
+                    sha = self._sha(t)
+                    sha_by_text[t] = sha
+                pairs_list.append((sha, v))
+            pairs_iter = pairs_list
+        for h, v in pairs_iter:
+            if _is_valid_vector(v, dim) and any(v):
+                deduped.pop(h, None)
+                deduped[h] = v
+        if not deduped:
             return
+        valid_pairs = list(deduped.items())
         now = self._now()
         # Keep the one-row statement for small puts. For bulk writes, bind
-        # a flat batch at a time and do all packing before taking the lock.
+        # a flat batch at a time and pack all blobs before taking the lock.
         size = min(len(valid_pairs), _INSERT_BATCH) if len(valid_pairs) >= 8 else 1
         rows: list[tuple[str | int | bytes, ...]]
         if size == 1:
@@ -516,7 +552,7 @@ class EmbedCache:
                 rows.append(tuple(params))
         tail = len(valid_pairs) % size
         remainder = rows.pop() if tail else None
-        unique_shas = list(dict.fromkeys(h for h, _ in valid_pairs))
+        unique_shas = list(deduped)
         skip_keys = {(identity, h) for h in unique_shas}
         with self._lock:
             # Flush deferred LRU stamps before opening the write transaction so
@@ -746,7 +782,7 @@ class EmbedCache:
         if self._read_only and not dry_run:
             raise RuntimeError("embed cache is read-only")
         out: dict[str, int] = {}
-        victims_by_ident: dict[str, list[str]] = {}
+        victims_by_ident: dict[str, list[str] | None] = {}
         with self._lock:
             present = [r[0] for r in self._conn.execute(
                 "SELECT DISTINCT identity FROM embed_cache").fetchall()]
@@ -755,15 +791,21 @@ class EmbedCache:
                 if identities is not None and ident not in identities:
                     continue
                 keep_shas = keep.get(ident, set())
+                if not keep_shas:
+                    out[ident] = self._conn.execute(
+                        "SELECT COUNT(*) FROM embed_cache WHERE identity = ?", (ident,)
+                    ).fetchone()[0]
+                    if not dry_run:
+                        scoped_rows += out[ident]
+                        victims_by_ident[ident] = None
+                    continue
                 if dry_run:
-                    if not keep_shas:
-                        out[ident] = self._conn.execute(
-                            "SELECT COUNT(*) FROM embed_cache WHERE identity = ?", (ident,)
-                        ).fetchone()[0]
-                    else:
-                        cur = self._conn.execute(
-                            "SELECT text_sha FROM embed_cache WHERE identity = ?", (ident,))
-                        out[ident] = sum(sha not in keep_shas for (sha,) in cur)
+                    cur = self._conn.execute(
+                        "SELECT text_sha FROM embed_cache WHERE identity = ?", (ident,))
+                    out[ident] = sum(
+                        sum(1 for (sha,) in batch if sha not in keep_shas)
+                        for batch in iter(lambda: cur.fetchmany(8192), [])
+                    )
                     continue
                 # The covering index already contains the rowid. Group nearby
                 # victims in the same commit so we don't rewrite the same
@@ -774,10 +816,11 @@ class EmbedCache:
                 # Bucket by row range instead of retaining and sorting one
                 # (rowid, sha) pair per victim in a multi-million-row cache.
                 groups: dict[int, list[str]] = defaultdict(list)
-                for rowid, sha in cur:
-                    scoped_rows += 1
-                    if sha not in keep_shas:
-                        groups[rowid // _SWEEP_BATCH].append(sha)
+                while batch := cur.fetchmany(8192):
+                    scoped_rows += len(batch)
+                    for rowid, sha in batch:
+                        if sha not in keep_shas:
+                            groups[rowid // _SWEEP_BATCH].append(sha)
                 victims = [sha for group in sorted(groups) for sha in groups[group]]
                 groups.clear()
                 out[ident] = len(victims)
@@ -798,20 +841,40 @@ class EmbedCache:
                 )
             if not dry_run:
                 removed = 0
+                commit_every = max(1, _SWEEP_COMMIT_EVERY)
+                delete_batch = min(_SWEEP_DELETE_MAX_BATCH, commit_every)
                 for ident, victims in victims_by_ident.items():
+                    if victims is None:
+                        remaining = out[ident]
+                        while remaining > 0:
+                            limit = min(commit_every, remaining)
+                            cur = self._conn.execute(
+                                "DELETE FROM embed_cache WHERE rowid IN ("
+                                "SELECT rowid FROM embed_cache WHERE identity = ? LIMIT ?)",
+                                (ident, limit),
+                            )
+                            n_del = max(0, cur.rowcount)
+                            if not n_del:
+                                break
+                            self._conn.commit()
+                            removed += n_del
+                            remaining -= n_del
+                            if n_del < limit:
+                                break
+                        continue
                     if not victims:
                         continue
                     since_commit = 0
-                    for i in range(0, len(victims), _SWEEP_BATCH):
-                        part = victims[i:i + _SWEEP_BATCH]
+                    for i in range(0, len(victims), delete_batch):
+                        part = victims[i:i + delete_batch]
                         self._conn.execute(
                             f"DELETE FROM embed_cache WHERE identity = ? AND text_sha IN "
-                            f"({','.join('?' * len(part))})",
+                            f"({_qmarks(len(part))})",
                             [ident, *part],
                         )
                         since_commit += len(part)
                         removed += len(part)
-                        if since_commit >= _SWEEP_COMMIT_EVERY:
+                        if since_commit >= commit_every:
                             self._conn.commit()
                             since_commit = 0
                     if since_commit:
@@ -890,7 +953,14 @@ class CachedBackend(EmbedBackend):
         if not texts:
             return []
         identity = self._identity
-        shas = [EmbedCache._sha(t) for t in texts]
+        sha_by_text: dict[str, str] = {}
+        shas: list[str] = []
+        for t in texts:
+            sha = sha_by_text.get(t)
+            if sha is None:
+                sha = EmbedCache._sha(t)
+                sha_by_text[t] = sha
+            shas.append(sha)
         if self.bypass:
             # Refresh: re-embed everything, overwrite cache entries.
             vectors = self._inner.embed(texts)

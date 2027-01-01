@@ -1118,3 +1118,103 @@ def test_put_many_and_cached_backend_enforce_dim_finiteness_count_and_close(tmp_
         assert cache.get_many("fake:fake-1", ["good"])
     finally:
         cache.close()
+
+
+def test_rsi_c40af4_regressions_qmark_vectors_and_sweep_budget(tmp_path, monkeypatch):
+    import warnings
+    from array import array
+
+    from vecgrep.backend.embed import cache as cache_mod
+
+    # 1. Pure qmark placeholders: no Python 3.12+ named-param DeprecationWarning,
+    #    within SQLite's 999 parameter limit, and preserving duplicate last-winner
+    #    and LRU rowid order across batch boundaries.
+    assert cache_mod._INSERT_BATCH * 4 <= 999
+    cache = EmbedCache(tmp_path / "qmark.db")
+    try:
+        n = cache_mod._INSERT_BATCH + 12
+        texts = [f"t-{i}" for i in range(n)]
+        vecs = [[float(i + 1), 0.5, 0.25, 0.125] for i in range(n)]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            cache.put_many("m:1", texts, vecs, dim=4)
+        assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        assert cache.stats() == {"m:1": n}
+        # Verify duplicate last-winner order (h0 overwritten after h1 -> rowid(h1) < rowid(h0)).
+        cache.put_many(
+            "m:dup",
+            ["k0", "k1", "k0"],
+            [[1.0, 0.0], [2.0, 0.0], [3.0, 0.0]],
+            dim=2,
+        )
+        rows = cache._conn.execute(
+            "SELECT text_sha, vector FROM embed_cache WHERE identity = 'm:dup' ORDER BY rowid"
+        ).fetchall()
+        assert [r[0] for r in rows] == [EmbedCache._sha("k1"), EmbedCache._sha("k0")]
+        assert cache_mod._decode(rows[1][1]) == [3.0, 0.0]
+        # Typed memoryview decodes using nbytes rather than element length.
+        mv = memoryview(array("f", [1.5, -2.5, 3.0, 4.25]))
+        assert cache_mod._decode(mv) == pytest.approx([1.5, -2.5, 3.0, 4.25])
+    finally:
+        cache.close()
+
+    # 2. _is_valid_vector rejects huge ints that cancel in sum() and avoids OverflowError.
+    assert cache_mod._is_valid_vector([10**400, -10**400], 2) is False
+    assert cache_mod._is_valid_vector([10**400, 1.0], 2) is False
+    assert cache_mod._is_valid_vector([10**400], 1) is False
+    assert cache_mod._is_valid_vector([True, 1.0], 2) is False
+    assert cache_mod._is_valid_vector([float("nan"), 1.0], 2) is False
+    assert cache_mod._is_valid_vector([float("inf"), -float("inf")], 2) is False
+    assert cache_mod._is_valid_vector([1e308, 1e308], 2) is True
+    assert cache_mod._is_valid_vector([1e308, -1e308], 2) is True
+    assert cache_mod._is_valid_vector([1, 2.0], 2) is True
+
+    # 3. CachedBackend.embed hashes each distinct text only once.
+    sha_calls: list[str] = []
+    real_sha = EmbedCache._sha
+
+    def _counting_sha(text: str) -> str:
+        sha_calls.append(text)
+        return real_sha(text)
+
+    cache2 = EmbedCache(tmp_path / "sha_dedup.db")
+    try:
+        monkeypatch.setattr(EmbedCache, "_sha", staticmethod(_counting_sha))
+        cb = CachedBackend(_Counting(), cache2)
+        out = cb.embed(["dup", "uniq", "dup", "dup"])
+        assert len(out) == 4
+        assert sha_calls == ["dup", "uniq"]
+    finally:
+        cache2.close()
+
+    # 4. sweep() with empty keep set deletes at most the snapshot count even if
+    #    another connection inserts rows concurrently between scan and delete.
+    db_path = tmp_path / "sweep_budget.db"
+    cache3 = EmbedCache(db_path)
+    other = EmbedCache(db_path)
+    try:
+        ident = "orphan:1"
+        cache3.put_many(ident, [f"r-{i}" for i in range(6)], [[float(i + 1), 0.0] for i in range(6)])
+        real_conn = cache3._conn
+        injected = False
+
+        class _InjectOnceProxy:
+            def commit(self):
+                nonlocal injected
+                real_conn.commit()
+                if not injected:
+                    injected = True
+                    other.put_many(ident, ["late-0", "late-1"], [[9.0, 0.0], [10.0, 0.0]])
+
+            def __getattr__(self, name):
+                return getattr(real_conn, name)
+
+        monkeypatch.setattr(cache_mod, "_SWEEP_COMMIT_EVERY", 2)
+        monkeypatch.setattr(cache3, "_conn", _InjectOnceProxy())
+        deleted = cache3.sweep({}, identities=[ident])
+        assert deleted == {ident: 6}
+        # Only the 6 budgeted rows were deleted; the 2 concurrent late rows survived.
+        assert cache3.stats() == {ident: 2}
+    finally:
+        other.close()
+        cache3.close()

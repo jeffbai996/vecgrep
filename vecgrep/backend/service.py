@@ -1974,11 +1974,36 @@ class VecgrepService:
                     and not use_bypass
                     and isinstance(backend, CachedBackend)
                 )
-                for doc in docs:
+                doc_hashes = [hashlib.sha256(d.text.encode("utf-8")).hexdigest() for d in docs]
+                # One unfiltered iter_payloads() pass replaces M full-collection
+                # source_payloads() scans on local Qdrant (O(N) vs O(M*N)).
+                prefetched_payloads: dict[str, list[dict]] | None = None
+                if (
+                    replace_existing and not force and not collection_empty_at_start
+                    and resume_source_counts is None
+                    and self.settings.qdrant_url is None
+                    and getattr(self.store, "_url", None) is None
+                    and hasattr(self.store, "iter_payloads")
+                    and hasattr(self.store, "source_payloads")
+                    and hasattr(self.store, "get_records")
+                ):
+                    dirty_sids = {
+                        d.source_id for d, h in zip(docs, doc_hashes)
+                        if refresh or corpus.source_hashes.get(d.source_id) != h
+                    }
+                    if len(dirty_sids) >= 2:
+                        prefetched_payloads = {sid: [] for sid in dirty_sids}
+                        for pid, pl in self.store.iter_payloads(
+                            collection, exclude_payload_fields={"source_text"}
+                        ):
+                            sid = pl.get("source_id")
+                            if isinstance(sid, str) and sid in prefetched_payloads:
+                                prefetched_payloads[sid].append({"id": pid, "payload": pl})
+                bm25_is_sqlite = isinstance(self.bm25, BM25SqliteStore)
+                for doc, doc_hash in zip(docs, doc_hashes):
                     if doc.metadata.get("visual_state") in {"pending", "running", "done"}:
                         from .ingestion.visual_queue import VisualQueue
                         VisualQueue.default().target(Path(doc.source_id), corpus_name, chunker_name)
-                    doc_hash = hashlib.sha256(doc.text.encode("utf-8")).hexdigest()
                     matches_recorded_source = corpus.source_hashes.get(doc.source_id) == doc_hash
                     # Recovery still needs the chunk count below to verify that a
                     # partially restored source is complete. Ordinary unchanged
@@ -2047,7 +2072,7 @@ class VecgrepService:
                         and not (resume_source_counts is not None and matches_recorded_source)
                     )
 
-                    newline_offsets = _newline_offsets(doc.text)
+                    newline_offsets = _newline_offsets(doc.text) if len(chunks) > 1 else None
                     header_spans = _speaker_header_spans(doc.text)
                     ids = [_chunk_id(corpus_name, doc.source_id, c.index) for c in chunks]
                     payloads = [
@@ -2114,8 +2139,17 @@ class VecgrepService:
                         and hasattr(self.store, "get_records")
                     )
                     if use_delta_probe:
-                        old_metas = self.store.source_payloads(
-                            collection, doc.source_id, exclude_fields=("source_text",)
+                        prefetched = (
+                            prefetched_payloads.pop(doc.source_id, None)
+                            if prefetched_payloads is not None
+                            else None
+                        )
+                        old_metas = (
+                            prefetched
+                            if prefetched is not None
+                            else self.store.source_payloads(
+                                collection, doc.source_id, exclude_fields=("source_text",)
+                            )
                         )
                         old_count = len(old_metas)
                         old_payload_by_id = {
@@ -2406,14 +2440,21 @@ class VecgrepService:
                                     [bm25_payloads[i] for i in bm25_indices],
                                 )
                         else:
-                            if not (bm25_empty_at_start and doc.source_id not in seen_sources_in_run):
-                                self.bm25.delete_by_source(corpus_name, doc.source_id)
-                            self.bm25.upsert(
-                                corpus_name,
-                                ids,
-                                [c.search_text or c.text for c in chunks],
-                                bm25_payloads,
+                            need_del = not (bm25_empty_at_start and doc.source_id not in seen_sources_in_run)
+                            bm25_tx = (
+                                self.bm25.bulk(corpus_name, checkpoint=False)
+                                if bm25_is_sqlite and need_del
+                                else contextlib.nullcontext()
                             )
+                            with bm25_tx:
+                                if need_del:
+                                    self.bm25.delete_by_source(corpus_name, doc.source_id)
+                                self.bm25.upsert(
+                                    corpus_name,
+                                    ids,
+                                    [c.search_text or c.text for c in chunks],
+                                    bm25_payloads,
+                                )
                         # Browse metadata lands once per pass (see the flush after
                         # the loop): a commit per source rewrote the catalog for
                         # every document of every incremental pass.
@@ -7016,11 +7057,14 @@ def _newline_offsets(text: str) -> list[int]:
 
 def _speaker_header_spans(text: str) -> list[tuple[int, str]]:
     """Sorted (char_offset, speaker_name) for every transcript turn header in text."""
-    return [
-        (m.start(), m.group("speaker").strip())
-        for m in _EVENT_HEADER.finditer(text)
-        if m.group("speaker").strip()
-    ]
+    if "**" not in text:
+        return []
+    spans: list[tuple[int, str]] = []
+    for m in _EVENT_HEADER.finditer(text):
+        speaker = m.group("speaker").strip()
+        if speaker:
+            spans.append((m.start(), speaker))
+    return spans
 
 
 def _active_speaker_at(headers: list[tuple[int, str]], offset: int) -> str | None:

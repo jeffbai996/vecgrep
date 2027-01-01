@@ -1420,3 +1420,60 @@ def test_export_corpus_refuses_qdrant_server_mode(svc, make_doc, tmp_path):
     finally:
         svc.ephemeral = True
         svc.settings.qdrant_url = None
+
+
+def test_prefetch_skipped_for_remote_store_url_and_bm25_replace_is_atomic(
+    svc, make_doc, monkeypatch
+):
+    from vecgrep.backend.service import _speaker_header_spans
+    from vecgrep.backend.store.bm25_sqlite import BM25SqliteStore
+
+    # _speaker_header_spans fast-skip preserves output.
+    assert _speaker_header_spans("plain text with no headers") == []
+    assert _speaker_header_spans("**Alice** · 09:15\n> hi\n") == [(0, "Alice")]
+
+    # Prefetch must not call iter_payloads() when store._url indicates remote mode,
+    # even if settings.qdrant_url is None.
+    d1 = make_doc("d1.md", "first doc alpha beta")
+    d2 = make_doc("d2.md", "second doc gamma delta")
+    svc.index(str(d1.parent), "notes")
+    iter_calls = 0
+    orig_iter = svc.store.iter_payloads
+
+    def _counting_iter(*args, **kwargs):
+        nonlocal iter_calls
+        iter_calls += 1
+        return orig_iter(*args, **kwargs)
+
+    monkeypatch.setattr(svc.store, "iter_payloads", _counting_iter)
+    svc.store._url = "http://127.0.0.1:6333"
+    try:
+        svc.index(str(d1.parent), "notes", refresh=True)
+        assert iter_calls == 0
+    finally:
+        svc.store._url = None
+
+    # Local mode with two dirty docs prefetches once via iter_payloads().
+    svc.index(str(d1.parent), "notes", refresh=True)
+    assert iter_calls == 1
+
+    # Replacing a source with BM25SqliteStore rolls back delete_by_source when upsert fails.
+    sqlite_bm25 = BM25SqliteStore(None)
+    orig_bm25 = svc.bm25
+    svc.bm25 = sqlite_bm25
+    try:
+        svc.index(str(d1), "sqlite_c")
+        before = sqlite_bm25.count("sqlite_c")
+        assert before >= 1
+        d1.write_text("completely different replacement body text for rollback test", encoding="utf-8")
+
+        def _boom(*_args, **_kwargs):
+            raise RuntimeError("simulated bm25 upsert failure")
+
+        monkeypatch.setattr(sqlite_bm25, "upsert", _boom)
+        with pytest.raises(RuntimeError, match="simulated bm25 upsert failure"):
+            svc.index(str(d1), "sqlite_c", force=True)
+        assert sqlite_bm25.count("sqlite_c") == before
+    finally:
+        sqlite_bm25.close_all()
+        svc.bm25 = orig_bm25
