@@ -30,6 +30,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Generic, TypeVar
 
+try:
+    from _collections import _count_elements
+except ImportError:  # pragma: no cover - non-CPython fallback
+    _count_elements = None
+
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard (service imports us)
     from .service import SearchResult
 
@@ -163,6 +168,22 @@ def _words(r: SearchResult) -> list[str]:
     return cached
 
 
+def _digest(
+    r: SearchResult, norm: str, digests: dict[str, bytes] | None = None
+) -> bytes:
+    """SHA-256 digest of normalized chunk text, cached on the result."""
+    cached = r._asm_digest
+    if cached is None:
+        if digests is not None:
+            cached = digests.get(norm)
+        if cached is None:
+            cached = hashlib.sha256(norm.encode("utf-8", "surrogatepass")).digest()
+            if digests is not None:
+                digests[norm] = cached
+        r._asm_digest = cached
+    return cached
+
+
 def _shingles(
     r: SearchResult, shared: dict[str, frozenset] | None = None
 ) -> frozenset:
@@ -209,19 +230,27 @@ def _word_counts(r: SearchResult) -> dict[str, int]:
     return cached
 
 
+def _count_chars(text: str) -> dict[str, int]:
+    if _count_elements is not None:
+        counts: dict[str, int] = {}
+        _count_elements(counts, text)
+        return counts
+    return Counter(text)
+
+
 def _char_counts(
-    r: SearchResult, counts: dict[str, Counter[str]] | None = None
+    r: SearchResult, counts: dict[str, dict[str, int]] | None = None
 ) -> dict[str, int]:
     cached = r._asm_char_counts
     if cached is None:
         text = _normalized(r)
         if counts is None:
-            cached = Counter(text)
+            cached = _count_chars(text)
         elif text in counts:
-            # Each result owns its mutable Counter even for identical text.
+            # Each result owns its mutable count map even for identical text.
             cached = counts[text].copy()
         else:
-            cached = counts[text] = Counter(text)
+            cached = counts[text] = _count_chars(text)
         r._asm_char_counts = cached
     return cached
 
@@ -240,8 +269,9 @@ def _multiset_quick_ratio(
     # possible intersection, even if all remaining elements match.
     possible = la
     target = threshold * total * 0.5
+    cb_get = cb.get
     for k, va in ca.items():
-        vb = cb.get(k, 0)
+        vb = cb_get(k, 0)
         if va > vb:
             possible -= va - vb
             # Recheck with the original division to preserve rounded ties.
@@ -264,7 +294,7 @@ def span_overlap_ratio(a: SearchResult, b: SearchResult) -> float:
     return (hi - lo) / shorter
 
 
-_Score = TypeVar("_Score", float, tuple[int, int, float], str)
+_Score = TypeVar("_Score", float, tuple[int, int, float], tuple[float | None, float], bool, str)
 
 
 class TextScoreCache(Generic[_Score]):
@@ -290,6 +320,13 @@ class TextScoreCache(Generic[_Score]):
 
 
 _similarity_scores = TextScoreCache[float]()
+# (exact_ratio_or_None, quick_ratio_upper_bound) keyed by sha256(a) + sha256(b).
+# When exact_ratio is not None, quick_ratio_upper_bound is the exact multiset
+# quick_ratio. When exact_ratio is None, quick_ratio_upper_bound is a valid
+# upper bound strictly below the min_ratio that triggered the bail-out.
+_pair_text_scores = TextScoreCache[tuple[float | None, float]]()
+# Symmetric boolean shingle-overlap keyed by min(da, db) + max(da, db).
+_shingle_overlaps = TextScoreCache[bool]()
 
 
 def _cached_matching_ratio(a: str, b: str, counts: dict[str, int]) -> float:
@@ -386,13 +423,15 @@ def _text_similarity(
     b: SearchResult,
     min_ratio: float = 0.5,
     norms: dict[str, str] | None = None,
-    ratios: dict[tuple[str, str], float] | None = None,
-    counts: dict[str, Counter[str]] | None = None,
+    ratios: dict[bytes, tuple[float | None, float]] | None = None,
+    counts: dict[str, dict[str, int]] | None = None,
+    digests: dict[str, bytes] | None = None,
 ) -> float:
     """difflib ratio on normalized text; 0.0 when either side is too short to
     judge. quick_ratio bounds the real ratio from above, so use it as a cheap
     bail-out before the quadratic comparison."""
-    na, nb = _normalized(a, norms), _normalized(b, norms)
+    na = a._asm_norm if a._asm_norm is not None else _normalized(a, norms)
+    nb = b._asm_norm if b._asm_norm is not None else _normalized(b, norms)
     la, lb = len(na), len(nb)
     if la < MIN_CLONE_CHARS or lb < MIN_CLONE_CHARS:
         return 0.0
@@ -402,35 +441,42 @@ def _text_similarity(
     if length_ratio < min_ratio:
         return 0.0
     # A complete prefix attains the length bound. The earliest longest
-    # match aligns on both sides, even with autojunk. Populate both
-    # counters as usual, counting only the suffix of the longer result.
+    # match aligns on both sides, even with autojunk.
     if la != lb:
         if la < lb:
             short, long, prefix, text = a, b, na, nb
         else:
             short, long, prefix, text = b, a, nb, na
         if text.startswith(prefix):
-            base = _char_counts(short, counts)
-            if long._asm_char_counts is None:
-                extended = Counter(base)
-                extended.update(text[len(prefix):])
-                long._asm_char_counts = extended
-                if counts is not None:
-                    counts[text] = extended
             return length_ratio
+    da = a._asm_digest if a._asm_digest is not None else _digest(a, na, digests)
+    db = b._asm_digest if b._asm_digest is not None else _digest(b, nb, digests)
+    pair_key = da + db
+    entry = ratios.get(pair_key) if ratios is not None else None
+    if entry is None:
+        entry = _pair_text_scores.get(pair_key)
+        if entry is not None and ratios is not None and len(ratios) < 4096:
+            ratios[pair_key] = entry
+    if entry is not None:
+        cached_ratio, cached_quick = entry
+        if cached_quick < min_ratio:
+            return 0.0
+        if cached_ratio is not None:
+            return cached_ratio
     ca, cb = _char_counts(a, counts), _char_counts(b, counts)
-    if _multiset_quick_ratio(ca, la, cb, lb, min_ratio) < min_ratio:
+    qr = _multiset_quick_ratio(ca, la, cb, lb, min_ratio)
+    if qr < min_ratio:
+        if entry is None or qr < entry[1]:
+            new_entry = (None, qr)
+            _pair_text_scores.put(pair_key, new_entry)
+            if ratios is not None and len(ratios) < 4096:
+                ratios[pair_key] = new_entry
         return 0.0
-    # Cache only the final, directional ratio. The gates above depend on
-    # the current floor and populate the individual results' lazy fields.
-    if ratios is None:
-        return _cached_matching_ratio(na, nb, cb)
-    pair = (na, nb)
-    ratio = ratios.get(pair)
-    if ratio is None:
-        ratio = _cached_matching_ratio(na, nb, cb)
-        if len(ratios) < 4096:
-            ratios[pair] = ratio
+    ratio = _matching_ratio(na, nb, cb)
+    new_entry = (ratio, qr)
+    _pair_text_scores.put(pair_key, new_entry)
+    if ratios is not None and len(ratios) < 4096:
+        ratios[pair_key] = new_entry
     return ratio
 
 
@@ -438,18 +484,36 @@ def _pair_similarity_above(
     a: SearchResult,
     b: SearchResult,
     floor: float,
-    ratios: dict[tuple[str, str], float] | None = None,
-    shingles: dict[str, frozenset[str]] | None = None,
+    ratios: dict[bytes, tuple[float | None, float]] | None = None,
+    shingles: dict[str, frozenset] | None = None,
+    digests: dict[str, bytes] | None = None,
+    shingle_pairs: dict[bytes, bool] | None = None,
 ) -> float:
     """Same-source similarity, skipping _text_similarity work that cannot exceed `floor`."""
     sim = span_overlap_ratio(a, b)
-    if sim < SHINGLE_SIM and not _shingles(a, shingles).isdisjoint(
-        _shingles(b, shingles)
-    ):
-        sim = max(sim, SHINGLE_SIM)
+    if max(floor, sim) < SHINGLE_SIM:
+        na = a._asm_norm if a._asm_norm is not None else _normalized(a)
+        nb = b._asm_norm if b._asm_norm is not None else _normalized(b)
+        if na == nb:
+            if len(na) >= MIN_CLONE_CHARS:
+                return 1.0
+        elif len(na) >= MIN_CLONE_CHARS and len(nb) >= MIN_CLONE_CHARS:
+            da = a._asm_digest if a._asm_digest is not None else _digest(a, na, digests)
+            db = b._asm_digest if b._asm_digest is not None else _digest(b, nb, digests)
+            skey = (da + db) if da <= db else (db + da)
+            overlap = shingle_pairs.get(skey) if shingle_pairs is not None else None
+            if overlap is None:
+                overlap = _shingle_overlaps.get(skey)
+                if overlap is None:
+                    overlap = not _shingles(a, shingles).isdisjoint(_shingles(b, shingles))
+                    _shingle_overlaps.put(skey, overlap)
+                if shingle_pairs is not None and len(shingle_pairs) < 4096:
+                    shingle_pairs[skey] = overlap
+            if overlap:
+                sim = max(sim, SHINGLE_SIM)
     best = max(floor, sim)
     if best < 1.0:
-        text_sim = _text_similarity(a, b, min_ratio=max(0.5, best), ratios=ratios)
+        text_sim = _text_similarity(a, b, min_ratio=max(0.5, best), ratios=ratios, digests=digests)
         sim = max(sim, text_sim)
     return sim
 
@@ -478,7 +542,9 @@ def dedup_near_duplicates(
     """
     kept: list[SearchResult] = []
     norms: dict[str, str] = {}
-    counts: dict[str, Counter[str]] = {}
+    counts: dict[str, dict[str, int]] = {}
+    ratios: dict[bytes, tuple[float | None, float]] = {}
+    digests: dict[str, bytes] = {}
     by_source: dict[tuple[str, str], list[int]] = {}
     for r in results:
         src_key = (r.corpus, r.source_id)
@@ -490,7 +556,9 @@ def dedup_near_duplicates(
                 if span_overlap_ratio(k, r) >= min_overlap:
                     dup_idx = i
                     break
-                sim = _text_similarity(k, r, clone_threshold, norms, counts=counts)
+                sim = _text_similarity(
+                    k, r, clone_threshold, norms, ratios=ratios, counts=counts, digests=digests
+                )
                 if sim >= clone_threshold:
                     dup_idx = i
                     break
@@ -534,8 +602,10 @@ def mmr_select(
     remaining = list(range(n))
     max_sim = [0.0] * n
     checked = [0] * n
-    ratios: dict[tuple[str, str], float] = {}
-    shingles: dict[str, frozenset[str]] = {}
+    ratios: dict[bytes, tuple[float | None, float]] = {}
+    shingles: dict[str, frozenset] = {}
+    digests: dict[str, bytes] = {}
+    shingle_pairs: dict[bytes, bool] = {}
     sel_by_source: dict[tuple[str, str], list[SearchResult]] = {}
     src_keys = [(r.corpus, r.source_id) for r in results]
 
@@ -580,7 +650,9 @@ def mmr_select(
                 n_sel = len(src_sel)
                 while c < n_sel:
                     if cur < 1.0:
-                        sim = _pair_similarity_above(src_sel[c], r, cur, ratios, shingles)
+                        sim = _pair_similarity_above(
+                            src_sel[c], r, cur, ratios, shingles, digests, shingle_pairs
+                        )
                         cur = max(cur, sim)
                     c += 1
                     if can_bound:

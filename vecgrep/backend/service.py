@@ -915,6 +915,7 @@ class SearchResult:
     # Lazily computed text features for near-duplicate detection; see
     # assembly.py. Excluded from __init__, repr and equality.
     _asm_norm: str | None = field(default=None, init=False, repr=False, compare=False)
+    _asm_digest: bytes | None = field(default=None, init=False, repr=False, compare=False)
     _asm_words: list[str] | None = field(default=None, init=False, repr=False, compare=False)
     _asm_shingles: frozenset[str] | None = field(
         default=None, init=False, repr=False, compare=False)
@@ -2729,7 +2730,7 @@ class VecgrepService:
         timer.compiled_filter = _compile_payload_filter(
             effective_filters, default_active=True, now=filter_now
         )
-        if not has_source_filter:
+        if not has_source_filter and mode != "bm25":
             timer.base_qdrant_filter, timer.base_has_unpushed = _build_qdrant_filter(
                 effective_filters, allowed_sources=None, now=filter_now
             )
@@ -4237,7 +4238,9 @@ class VecgrepService:
             if allowed_sources is not None and not allowed_sources:
                 return []
         filter_now = timer.filter_now if timer.filter_now is not None else time.time()
-        if allowed_sources is None and timer.base_has_unpushed is not None:
+        if mode == "bm25":
+            pass
+        elif allowed_sources is None and timer.base_has_unpushed is not None:
             qdrant_filter = timer.base_qdrant_filter
             has_unpushed = timer.base_has_unpushed
         else:
@@ -4274,14 +4277,13 @@ class VecgrepService:
 
         def _payload_visible(payload: dict, fallback_id: str = "") -> bool:
             meta = payload.get("metadata") or {}
-            sid = str(payload.get("source_id") or fallback_id)
             if is_expired(meta):
-                timer.record_expired(corpus.name, sid)
+                timer.record_expired(corpus.name, str(payload.get("source_id") or fallback_id))
                 return False
             if opt_in_withheld(meta):
                 return False
             if is_retired(meta) and not allow_retired:
-                timer.record_retired(corpus.name, sid)
+                timer.record_retired(corpus.name, str(payload.get("source_id") or fallback_id))
                 return False
             return True
 
@@ -4323,6 +4325,7 @@ class VecgrepService:
         query_digest = hashlib.sha256(
             json.dumps((q_toks, structured_codes)).encode()
         ).digest()
+        query_hasher = hashlib.sha256(query_digest)
         word_sources: dict[str, tuple[str, bytes]] = {}
         chunk_words: dict[str, list[str]] = {}
         coverage_local: dict[str, tuple[int, int, float]] = {}
@@ -4332,10 +4335,9 @@ class VecgrepService:
             source = word_sources.get(cid)
             if source is None:
                 text = _lexical_text(payload)
-                key = hashlib.sha256(
-                    query_digest + text.encode("utf-8", "surrogatepass")
-                )
-                source = word_sources[cid] = (text, key.digest())
+                h = query_hasher.copy()
+                h.update(text.encode("utf-8", "surrogatepass"))
+                source = word_sources[cid] = (text, h.digest())
             return source
 
         def _chunk_words(cid: str, payload: dict) -> list[str]:
@@ -4366,14 +4368,19 @@ class VecgrepService:
             local_boost = prox_local.get(cid)
             if local_boost is not None:
                 return local_boost
-            text = _lexical_text(payload)
-            # A vector hit may supply different raw text for the same ID.
-            # Preserve BM25's token source even when coverage was a cache hit.
-            word_text, key = _word_source(cid, payload)
-            if text != word_text:
-                key += hashlib.sha256(
-                    text.encode("utf-8", "surrogatepass")
-                ).digest()
+            existing = word_sources.get(cid)
+            if existing is None:
+                word_text, key = _word_source(cid, payload)
+                text = word_text
+            else:
+                word_text, key = existing
+                text = _lexical_text(payload)
+                # A vector hit may supply different raw text for the same ID.
+                # Preserve BM25's token source even when coverage was a cache hit.
+                if text != word_text:
+                    key += hashlib.sha256(
+                        text.encode("utf-8", "surrogatepass")
+                    ).digest()
             cached = _proximity_scores.get(key)
             if cached is not None:
                 prox_local[cid] = cached
@@ -4525,13 +4532,14 @@ class VecgrepService:
                 visible_vec: list[StoredHit] = []
                 for h in hits_local:
                     meta = h.metadata or {}
-                    sid = str(getattr(h, "source_id", "") or _hit_payload(h).get("source_id") or "")
                     if is_expired(meta):
+                        sid = str(getattr(h, "source_id", "") or _hit_payload(h).get("source_id") or "")
                         timer.record_expired(corpus.name, sid)
                         continue
                     if opt_in_withheld(meta):
                         continue
                     if is_retired(meta) and not allow_retired:
+                        sid = str(getattr(h, "source_id", "") or _hit_payload(h).get("source_id") or "")
                         timer.record_retired(corpus.name, sid)
                         continue
                     visible_vec.append(h)
@@ -4639,7 +4647,7 @@ class VecgrepService:
                 cid for _, _, _, cid, _, payload in selected
                 if "context_before" not in payload
             ]
-            hydrated = self.store.get_many_by_id(collection, missing)
+            hydrated = self.store.get_many_by_id(collection, missing) if missing else {}
             for weighted, _dboost, rank, cid, score, payload in selected:
                 if "context_before" not in payload:
                     payload = hydrated.get(cid) or payload
@@ -4671,10 +4679,12 @@ class VecgrepService:
         max_vec_logit = -60.0
         vec_pct_by_id: dict[str, float] = {}
         vec_logit_by_id: dict[str, float] = {}
+        vec_cids: list[str] = []
         for rank, hit in enumerate(vector_hits):
             cid = _id_for(hit)
             if not cid:
                 continue
+            vec_cids.append(cid)
             cos_clamped = max(-1.0, min(1.0, float(hit.score)))
             vec_logit = cal_slope * (cos_clamped - cal_center)
             vec_pct = _cosine_to_pct(hit.score, center=cal_center, slope=cal_slope)
@@ -4746,9 +4756,8 @@ class VecgrepService:
             bm25_eff_cov_by_id[cid] = eff_cov
 
         if not vector_failed and (not has_joint_evidence or not has_lexical_evidence):
-            for hit in vector_hits:
-                cid = _id_for(hit)
-                if not cid or cid in bm25_score_by_id:
+            for cid in vec_cids:
+                if cid in bm25_score_by_id:
                     continue
                 if vec_pct_by_id.get(cid, 0.0) < RELEVANCE_RELATED_PCT:
                     continue
@@ -4914,7 +4923,13 @@ class VecgrepService:
                 # Should not happen — fused candidate must come from at
                 # least one retriever. Defensive fallback at the floor.
                 pct = BM25_DISPLAY_FLOOR
-            r = _payload_to_result(payload, fused_score, pct, matched_by)
+            r = _payload_to_result(
+                payload,
+                fused_score,
+                pct,
+                matched_by,
+                chunk_id=cid if cid in vector_score_by_id else None,
+            )
             # Always emit raw scores so the UI can re-derive display % under
             # user-tuned calibration. `rrf` is the pre-decay fusion score;
             # `decay` is the recency multiplier (1.0 when off); the result's
@@ -7627,13 +7642,18 @@ def _payload_to_result(
     score: float,
     pct: float,
     matched_by: list[str],
+    chunk_id: str | None = None,
 ) -> SearchResult:
     chunk_start = int(payload.get("chunk_start", 0))
     chunk_end = int(payload.get("chunk_end", 0))
     corpus_name = payload.get("corpus", "") or ""
     source_id = payload.get("source_id", "") or ""
     chunk_index = int(payload.get("chunk_index", 0))
-    cid = _chunk_id(corpus_name, source_id, chunk_index) if corpus_name and source_id else ""
+    cid = (
+        chunk_id
+        if chunk_id is not None and corpus_name and source_id
+        else (_chunk_id(corpus_name, source_id, chunk_index) if corpus_name and source_id else "")
+    )
     doc_ts = payload.get("doc_timestamp")
     # Context and line anchors are precomputed at write time (see
     # _chunk_context_fields) so the hot search path never needs the full

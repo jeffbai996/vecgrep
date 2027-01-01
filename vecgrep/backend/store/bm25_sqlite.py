@@ -30,6 +30,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from functools import lru_cache
 from itertools import chain, islice
 from pathlib import Path
 from typing import Any
@@ -117,6 +118,30 @@ _SQL_UNICODE_WS = (
     "char(9,10,11,12,13,28,29,30,31,32,133,160,5760,8192,8193,8194,8195,"
     "8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)"
 )
+# Matches any Unicode whitespace other than ASCII space (' '), keeping the
+# padded-space token match in exact parity with Python str.split().
+_NON_SPACE_WS_RE = re.compile(r"[^\S ]")
+_VERSIONS_SQL = (
+    "SELECT (SELECT * FROM pragma_data_version), "
+    "(SELECT * FROM pragma_schema_version)"
+)
+
+
+@lru_cache(maxsize=256)
+def _batch_insert_sql(n: int) -> tuple[str, str, str]:
+    return (
+        "INSERT INTO chunks(pos, cid, source_id, tokens, payload) VALUES "
+        + ",".join(["(?,?,?,?,?)"] * n),
+        "INSERT INTO chunks_meta(pos, source_id, doc_timestamp, is_active, has_expiry, meta_json) VALUES "
+        + ",".join(["(?,?,?,?,?,?)"] * n),
+        "INSERT INTO chunks_fts(rowid, tokens) VALUES "
+        + ",".join(["(?,?)"] * n),
+    )
+
+
+@lru_cache(maxsize=512)
+def _qmarks(n: int) -> str:
+    return ",".join("?" * n)
 
 
 def _json_set_expr(val: Any) -> tuple[str, tuple[Any, ...]]:
@@ -184,7 +209,7 @@ def _extract_meta_fields(clean_payload: dict) -> tuple[float | None, int, int, s
         is_active = 0 if ("status" in meta and str(meta["status"]) != "active") else 1
         expires_val = meta.get("expires_at")
         has_expiry = 1 if (expires_val is not None and expires_val != "") else 0
-        meta_json = json.dumps(meta)
+        meta_json = json.dumps(meta, separators=(",", ":"))
     else:
         is_active = 1
         has_expiry = 0
@@ -477,7 +502,11 @@ class BM25SqliteStore:
             return lock
 
     def _disk_version(
-        self, corpus: str, conn: sqlite3.Connection | None = None
+        self,
+        corpus: str,
+        conn: sqlite3.Connection | None = None,
+        *,
+        data_ver: int | None = None,
     ) -> tuple[int, int, int, int, int, int] | None:
         p = self._path(corpus)
         if p is None:
@@ -490,12 +519,13 @@ class BM25SqliteStore:
                 wal_mtime, wal_size = wst.st_mtime_ns, wst.st_size
             except OSError:
                 wal_mtime, wal_size = 0, 0
-            c = conn or self._conns.get(corpus)
-            data_ver = (
-                int(c.execute("PRAGMA data_version").fetchone()[0])
-                if c is not None
-                else 0
-            )
+            if data_ver is None:
+                c = conn or self._conns.get(corpus)
+                data_ver = (
+                    int(c.execute("PRAGMA data_version").fetchone()[0])
+                    if c is not None
+                    else 0
+                )
             return (st.st_ino, st.st_mtime_ns, st.st_size, wal_mtime, wal_size, data_ver)
         except OSError:
             return None
@@ -734,9 +764,14 @@ class BM25SqliteStore:
         return corpus in self._conns if p is None else p.exists()
 
     def _corpus_stats_locked(
-        self, corpus: str, conn: sqlite3.Connection
+        self,
+        corpus: str,
+        conn: sqlite3.Connection,
+        *,
+        data_ver: int | None = None,
+        in_read_snapshot: bool = False,
     ) -> tuple[int, bool, bool]:
-        ver = self._disk_version(corpus, conn)
+        ver = self._disk_version(corpus, conn, data_ver=data_ver)
         cached = self._counts.get(corpus)
         if cached is not None and (ver is None or cached[0] == ver):
             # In-memory (:memory:) DBs have ver=None and are only mutated via this store,
@@ -752,7 +787,7 @@ class BM25SqliteStore:
         ).fetchone()
         n = int(total if total is not None else conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
         has_inactive, has_expiry = bool(inactive), bool(expiry)
-        if ver == self._disk_version(corpus, conn):
+        if (in_read_snapshot or not conn.in_transaction) and ver == self._disk_version(corpus, conn):
             self._counts[corpus] = (ver, n, has_inactive, has_expiry)
         return n, has_inactive, has_expiry
 
@@ -897,28 +932,26 @@ class BM25SqliteStore:
         # Six parameters per metadata row keeps each statement below SQLite's
         # historical 999-variable limit, including on older databases.
         while batch := list(islice(iterator, 128)):
-            chunk_rows = []
-            meta_rows = []
-            fts_rows = []
+            chunk_params: list[Any] = []
+            meta_params: list[Any] = []
+            fts_rows: list[tuple[int, str]] = []
             for pos, cid, text, payload in batch:
                 clean = _without_source_text(payload)
                 sid = clean.get("source_id", "") or ""
                 tokens = " ".join(tokenize(text))
-                chunk_rows.append((pos, cid, sid, tokens, json.dumps(clean)))
-                meta_rows.append((pos, sid, *_extract_meta_fields(clean)))
+                chunk_params.extend(
+                    (pos, cid, sid, tokens, json.dumps(clean, separators=(",", ":")))
+                )
+                doc_ts, is_active, has_expiry, meta_json = _extract_meta_fields(clean)
+                meta_params.extend((pos, sid, doc_ts, is_active, has_expiry, meta_json))
                 fts_rows.append((pos, tokens))
             # Existing cids can be updated in arbitrary order. As on delete,
             # feed FTS5 increasing rowids without changing any positions.
             fts_rows.sort()
-            for insert, placeholders, rows in (
-                ("INSERT INTO chunks(pos, cid, source_id, tokens, payload)",
-                 "(?,?,?,?,?)", chunk_rows),
-                ("INSERT INTO chunks_meta(pos, source_id, doc_timestamp, is_active, has_expiry, meta_json)",
-                 "(?,?,?,?,?,?)", meta_rows),
-                ("INSERT INTO chunks_fts(rowid, tokens)", "(?,?)", fts_rows),
-            ):
-                values = ",".join([placeholders] * len(rows))
-                conn.execute(f"{insert} VALUES {values}", tuple(chain.from_iterable(rows)))
+            chunk_sql, meta_sql, fts_sql = _batch_insert_sql(len(batch))
+            conn.execute(chunk_sql, chunk_params)
+            conn.execute(meta_sql, meta_params)
+            conn.execute(fts_sql, tuple(chain.from_iterable(fts_rows)))
             written += len(batch)
         return written
 
@@ -934,9 +967,10 @@ class BM25SqliteStore:
             # Batch lookup of any existing positions for incoming cids.
             old_by_cid: dict[str, int] = {}
             unique_ids = list(dict.fromkeys(ids))
-            for i in range(0, len(unique_ids), 500):
-                batch = unique_ids[i : i + 500]
-                placeholders = ",".join("?" for _ in batch)
+            lookup_ids = () if pos == 0 else unique_ids
+            for i in range(0, len(lookup_ids), 500):
+                batch = lookup_ids[i : i + 500]
+                placeholders = _qmarks(len(batch))
                 for cid_val, old_pos in conn.execute(
                     f"SELECT cid, MIN(pos) FROM chunks WHERE cid IN ({placeholders}) GROUP BY cid",
                     batch,
@@ -958,7 +992,7 @@ class BM25SqliteStore:
             old_cids = list(old_by_cid)
             for i in range(0, len(old_cids), 500):
                 batch = old_cids[i : i + 500]
-                placeholders = ",".join("?" * len(batch))
+                placeholders = _qmarks(len(batch))
                 self._delete_matching(conn, f"cid IN ({placeholders})", batch)
 
             def positioned_records() -> Iterator[tuple[int, str, str, dict]]:
@@ -989,7 +1023,12 @@ class BM25SqliteStore:
 
     def delete_by_source(self, corpus: str, source_id: str) -> None:
         with self.bulk(corpus, checkpoint=False):
-            self._delete_matching(self._conn(corpus), "source_id = ?", [source_id])
+            conn = self._conn(corpus)
+            if conn.execute(
+                "SELECT 1 FROM chunks WHERE source_id = ? LIMIT 1", (source_id,)
+            ).fetchone() is None:
+                return
+            self._delete_matching(conn, "source_id = ?", [source_id])
             self._counts.pop(corpus, None)
 
     def patch_payload(
@@ -1144,7 +1183,10 @@ class BM25SqliteStore:
             return []
         limit = max(_MIN_CANDIDATES, top_k * _OVERFETCH)
         with self._search_snapshot(corpus, top_k, limit) as (conn, cacheable):
-            _, has_inactive, has_expiry = self._corpus_stats_locked(corpus, conn)
+            data_ver, schema_ver = conn.execute(_VERSIONS_SQL).fetchone()
+            _, has_inactive, has_expiry = self._corpus_stats_locked(
+                corpus, conn, data_ver=int(data_ver), in_read_snapshot=cacheable
+            )
             clauses, source_params, all_pushed = _compile_sql_filter_clauses(
                 source_ids=source_ids,
                 filter_clauses=filter_clauses,
@@ -1183,7 +1225,7 @@ class BM25SqliteStore:
                         if len(and_rows) >= top_k:
                             saturated = True
                         for pos, cid, tokens, score in and_rows:
-                            by_pos[int(pos)] = (str(cid), str(tokens), float(score))
+                            by_pos[pos] = (cid, tokens, score)
 
                     or_rows = conn.execute(
                         "SELECT c.pos, c.cid, c.tokens, f.score "
@@ -1196,7 +1238,7 @@ class BM25SqliteStore:
                     if len(or_rows) >= limit:
                         saturated = True
                     for pos, cid, tokens, score in or_rows:
-                        by_pos[int(pos)] = (str(cid), str(tokens), float(score))
+                        by_pos[pos] = (cid, tokens, score)
                     return by_pos, saturated
 
                 # Filter & rank against the compact `chunks_meta` table first so
@@ -1215,7 +1257,7 @@ class BM25SqliteStore:
                     if len(and_rows) >= top_k:
                         saturated = True
                     for pos, cid, tokens, score in and_rows:
-                        by_pos[int(pos)] = (str(cid), str(tokens), float(score))
+                        by_pos[pos] = (cid, tokens, score)
 
                 or_rows = conn.execute(
                     "SELECT c.pos, c.cid, c.tokens, f.score "
@@ -1229,7 +1271,7 @@ class BM25SqliteStore:
                 if len(or_rows) >= limit:
                     saturated = True
                 for pos, cid, tokens, score in or_rows:
-                    by_pos[int(pos)] = (str(cid), str(tokens), float(score))
+                    by_pos[pos] = (cid, tokens, score)
                 return by_pos, saturated
 
             def _coverage_settings() -> tuple[str, float, bool, int]:
@@ -1251,19 +1293,28 @@ class BM25SqliteStore:
                 else:
                     q_set = frozenset(q_tokens)
                     n_q = len(q_set)
+                    padded_q = tuple(f" {t} " for t in q_set) if n_q <= 16 else ()
                     if mode == "penalty":
                         factors = [
                             1.0 if m == n_q else (m / n_q) ** exp
                             for m in range(n_q + 1)
                         ]
                         for pos, (cid, tokens, score) in by_pos.items():
-                            matched = len(q_set.intersection(tokens.split()))
+                            if padded_q and _NON_SPACE_WS_RE.search(tokens) is None:
+                                padded = f" {tokens} "
+                                matched = sum(1 for qt in padded_q if qt in padded)
+                            else:
+                                matched = len(q_set.intersection(tokens.split()))
                             if matched == 0:
                                 continue
                             ranked.append((-float(score) * factors[matched], cid, pos))
                     else:
                         for pos, (cid, tokens, score) in by_pos.items():
-                            matched = len(q_set.intersection(tokens.split()))
+                            if padded_q and _NON_SPACE_WS_RE.search(tokens) is None:
+                                padded = f" {tokens} "
+                                matched = sum(1 for qt in padded_q if qt in padded)
+                            else:
+                                matched = len(q_set.intersection(tokens.split()))
                             if matched == 0 or matched < needed:
                                 continue
                             ranked.append((-float(score), cid, pos))
@@ -1285,35 +1336,38 @@ class BM25SqliteStore:
                     ranked = ranked[:top_k]
                 out: list[tuple[str, float, dict]] = []
                 any_rejected = False
-                batch_size = 64
-                for start in range(0, len(ranked), batch_size):
-                    batch = ranked[start : start + batch_size]
+                start = 0
+                total_ranked = len(ranked)
+                while start < total_ranked:
+                    step = 500 if check is None else min(500, max(16, top_k - len(out)))
+                    batch = ranked[start : start + step]
+                    start += step
                     positions = [pos for _, pos in batch]
-                    placeholders = ",".join("?" for _ in positions)
+                    placeholders = _qmarks(len(positions))
                     # sqlite3 releases and reacquires the GIL on every row.
-                    # Fetch one bounded batch per step so parallel corpora
-                    # don't contend for it on every hit. JSON strings escape
-                    # NUL, so payloads can stay opaque until their turn in rank
-                    # order, including when a filter rejects early winners.
-                    keys, payloads = conn.execute(
+                    # Fetch one bounded batch per step and decode the whole JSON
+                    # array in one C call instead of one json.loads() per row.
+                    row = conn.execute(
                         "SELECT json_group_array(json_array(pos, cid)), "
-                        "group_concat(payload, char(0)) "
+                        "group_concat(payload, ',') "
                         f"FROM chunks WHERE pos IN ({placeholders})",
                         positions,
                     ).fetchone()
-                    if payloads is None:
+                    if row is None or row[1] is None:
                         continue
+                    keys_json, payloads_csv = row
                     by_row = {
-                        pos: (str(cid), raw)
-                        for (pos, cid), raw in zip(
-                            json.loads(keys), payloads.split("\0"), strict=True
+                        pos: (str(cid), payload)
+                        for (pos, cid), payload in zip(
+                            json.loads(keys_json),
+                            json.loads(f"[{payloads_csv}]"),
+                            strict=True,
                         )
                     }
                     for score, pos in batch:
                         if pos not in by_row:
                             continue
-                        cid, raw = by_row[pos]
-                        payload = json.loads(raw)
+                        cid, payload = by_row[pos]
                         if check is not None:
                             if payload is None:
                                 continue
@@ -1342,12 +1396,14 @@ class BM25SqliteStore:
                     # Hash the actual SQL inputs (including resolved relative
                     # dates) so neither query text nor filter values are retained.
                     inputs = (q_tokens, base_clause, source_params, top_k, apply_coverage, settings)
-                    digest = hashlib.sha256(json.dumps(inputs, ensure_ascii=False).encode()).digest()
+                    digest = hashlib.sha256(
+                        json.dumps(inputs, ensure_ascii=False, separators=(",", ":")).encode()
+                    ).digest()
                     key = (
                         conn,
                         conn.total_changes,
-                        conn.execute("PRAGMA data_version").fetchone()[0],
-                        conn.execute("PRAGMA schema_version").fetchone()[0],
+                        data_ver,
+                        schema_ver,
                         digest,
                     )
                     with self._lock:

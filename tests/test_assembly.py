@@ -490,3 +490,20 @@ def test_dedup_collapses_punctuation_split_near_clones_above_threshold() -> None
     b = _hit_mmr("a.md", 5000, 5000 + len(spaced), 0.8, chunk=spaced)
     assert pair_similarity(a, b) == ratio
     assert len(dedup_near_duplicates([a, b])) == 1
+
+
+def test_text_similarity_pair_cache_tightens_and_respects_varying_thresholds() -> None:
+    from difflib import SequenceMatcher
+    from vecgrep.backend.assembly import _text_similarity
+
+    t1 = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu"
+    t2 = "alpha beta gamma delta epsilon zeta eta theta omega sigma tau upsilon phi"
+    exact = SequenceMatcher(None, t1, t2).ratio()
+    assert 0.5 < exact < 0.9
+    a = _hit_mmr("a.md", 0, len(t1), 0.9, chunk=t1)
+    b = _hit_mmr("a.md", 500, 500 + len(t2), 0.8, chunk=t2)
+    # High threshold bails out on quick_ratio upper bound; lower threshold must still compute exact ratio.
+    assert _text_similarity(a, b, min_ratio=0.95) == 0.0
+    assert _text_similarity(a, b, min_ratio=0.5) == exact
+    assert _text_similarity(a, b, min_ratio=0.95) == 0.0
+

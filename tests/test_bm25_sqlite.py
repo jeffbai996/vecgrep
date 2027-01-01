@@ -866,3 +866,26 @@ def test_patch_payload_coerces_non_object_metadata_before_setting_nested_keys(tm
     assert updated == 2
     assert lite.get_by_id("c", "id-null")["metadata"] == {"author": "jeff"}
     assert lite.get_by_id("c", "id-missing")["metadata"] == {"author": "jeff"}
+
+
+def test_bm25_sqlite_batch_json_decode_and_noop_delete(tmp_path) -> None:
+    lite = BM25SqliteStore(tmp_path)
+    # Empty-corpus upsert + punctuation-heavy JSON payload + no-op delete of absent source.
+    lite.upsert(
+        "c",
+        ["id-1", "id-2"],
+        ["alpha\u00a0beta\tgamma delta", "alpha beta epsilon"],
+        [
+            {"source_id": "s1", "metadata": {"status": "active", "raw": 'a,"b":[1,2],{3}'}},
+            {"source_id": "s2", "metadata": {"status": "active", "tags": ["x,y", "z"]}},
+        ],
+    )
+    lite.delete_by_source("c", "does-not-exist")
+    hits = lite.search("c", "alpha beta", 10)
+    by_id = {cid: payload for cid, _, payload in hits}
+    assert set(by_id) == {"id-1", "id-2"}
+    assert by_id["id-1"]["metadata"]["raw"] == 'a,"b":[1,2],{3}'
+    assert by_id["id-2"]["metadata"]["tags"] == ["x,y", "z"]
+    lite.delete_by_source("c", "s1")
+    assert {cid for cid, _, _ in lite.search("c", "alpha beta", 10)} == {"id-2"}
+
