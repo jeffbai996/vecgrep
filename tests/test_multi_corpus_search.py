@@ -557,3 +557,42 @@ def test_filter_corpora_by_name_disables_defer_abstention_for_single_match(
     svc.search("alpha signal", filters=["corpus:alpha"], mode="hybrid", top_k=3)
     assert seen == [(False, False)]
 
+
+def test_multi_corpus_hybrid_runs_bm25_and_vector_in_parallel(
+    svc, make_doc, monkeypatch
+) -> None:
+    _seed(svc, make_doc)
+    monkeypatch.setattr(svc.settings, "search_fanout_workers", 4)
+    # Force a fresh _SearchRuntime with workers=4 if one was cached at another size.
+    svc._search_runtime_instance = None
+
+    # Use a 2-party barrier between BM25 and Vector inside corpus `a` after
+    # query vectors are ready. Serial execution would deadlock the barrier.
+    barrier = threading.Barrier(2, timeout=3.0)
+    real_bm25 = svc.bm25.search
+    real_vec = svc.store.search
+
+    def synced_bm25(corpus_name, *args, **kwargs):
+        if corpus_name == "a":
+            barrier.wait()
+        return real_bm25(corpus_name, *args, **kwargs)
+
+    def synced_vec(collection, *args, **kwargs):
+        if collection == "vecgrep__a":
+            barrier.wait()
+        return real_vec(collection, *args, **kwargs)
+
+    monkeypatch.setattr(svc.bm25, "search", synced_bm25)
+    monkeypatch.setattr(svc.store, "search", synced_vec)
+
+    outcome = svc.search_with_diagnostics(
+        "alpha shared marker",
+        corpus_names=["a", "b"],
+        mode="hybrid",
+        top_k=10,
+    )
+    assert {hit.corpus for hit in outcome.results} == {"a", "b"}
+    assert outcome.timings_ms["bm25"] >= 0
+    assert outcome.timings_ms["vector"] >= 0
+    assert outcome.timings_ms["bm25_queue"] >= 0
+

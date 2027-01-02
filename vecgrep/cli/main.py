@@ -24,7 +24,7 @@ import time
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 import click
@@ -32,11 +32,68 @@ import httpx
 
 from .. import __version__
 from ..backend.config import ConfigError, get_settings, update_config
-from ..backend.embed import EmbedBackendError
-from ..backend.ingestion.adapters import AdapterError
-from ..backend.service import SearchMode, VecgrepService
-from ..backend.store import CorpusError
 from ..backend.write.proposal import SOURCE_KINDS
+
+if TYPE_CHECKING:
+    from ..backend.service import SearchMode
+
+# Lazy-loaded on first in-process fallback or attribute access (PEP 562) so
+# daemon-backed CLI invocations and `--help` do not import qdrant_client, pypdf,
+# or HTML parsers up front, while `cli_main.VecgrepService` and monkeypatching
+# keep working identically.
+def __getattr__(name: str) -> Any:
+    if name == "VecgrepService":
+        from ..backend.service import VecgrepService as _VecgrepService
+
+        return _VecgrepService
+    if name == "AdapterError":
+        from ..backend.ingestion.adapters import AdapterError as _AdapterError
+
+        return _AdapterError
+    if name == "CorpusError":
+        from ..backend.store.corpora import CorpusError as _CorpusError
+
+        return _CorpusError
+    if name == "EmbedBackendError":
+        from ..backend.embed.base import EmbedBackendError as _EmbedBackendError
+
+        return _EmbedBackendError
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _get_service_cls() -> Any:
+    override = globals().get("VecgrepService")
+    if override is not None:
+        return override
+    from ..backend.service import VecgrepService as _VecgrepService
+
+    return _VecgrepService
+
+
+def _corpus_error() -> type[Exception]:
+    from ..backend.store.corpora import CorpusError
+
+    return CorpusError
+
+
+def _embed_error() -> type[Exception]:
+    from ..backend.embed.base import EmbedBackendError
+
+    return EmbedBackendError
+
+
+def _adapter_error() -> type[Exception]:
+    from ..backend.ingestion.adapters import AdapterError
+
+    return AdapterError
+
+
+def _list_corpora_summary(svc: Any) -> list[dict[str, Any]]:
+    try:
+        corpora = svc.list_corpora(include_sources=False)
+    except TypeError:
+        corpora = getattr(svc, "corpus_summaries", svc.list_corpora)()
+    return [asdict(c) for c in corpora]
 
 
 def _api_base() -> str:
@@ -342,11 +399,11 @@ def index(
     if ephemeral:
         # Ephemeral runs don't go through the API server (which has its own
         # persistent state). They're always in-process.
-        svc = VecgrepService(ephemeral=True)
+        svc = _get_service_cls()(ephemeral=True)
         failed: list[str] = []
         try:
             out = svc.index(source, corpus, chunker, force=force, include=include, failed=failed)
-        except (AdapterError, CorpusError, EmbedBackendError) as e:
+        except (_adapter_error(), _corpus_error(), _embed_error()) as e:
             raise click.ClickException(str(e))
         click.echo(_format(out, failed).replace("indexed", "indexed (ephemeral)", 1))
         return
@@ -359,11 +416,11 @@ def index(
         click.echo(_format(out))
         return
 
-    svc = VecgrepService(ephemeral=False)
+    svc = _get_service_cls()(ephemeral=False)
     failed = []
     try:
         out = svc.index(source, corpus, chunker, force=force, include=include, failed=failed)
-    except (AdapterError, CorpusError, EmbedBackendError) as e:
+    except (_adapter_error(), _corpus_error(), _embed_error()) as e:
         raise click.ClickException(str(e))
     click.echo(_format(out, failed))
 
@@ -374,10 +431,10 @@ def index(
 @click.option("--top-k", default=8, show_default=True)
 def related(chunk_id: str, corpus: str, top_k: int) -> None:
     """Nearest neighbours of an existing chunk (query-by-example)."""
-    svc = VecgrepService(ephemeral=False)
+    svc = _get_service_cls()(ephemeral=False)
     try:
         results = svc.related(chunk_id, corpus, top_k=top_k)
-    except (CorpusError, EmbedBackendError) as e:
+    except (_corpus_error(), _embed_error()) as e:
         raise click.ClickException(str(e))
     for r in results:
         click.echo(f"[{r.similarity_pct:5.1f}%] {r.chunk_id}  {r.source_id}")
@@ -395,11 +452,11 @@ def related(chunk_id: str, corpus: str, top_k: int) -> None:
 def compare(query: str, corpus: str, a_after: str | None, a_before: str | None,
             b_after: str | None, b_before: str | None, top_k: int) -> None:
     """Temporal diff: one query, two time windows, source-level delta."""
-    svc = VecgrepService(ephemeral=False)
+    svc = _get_service_cls()(ephemeral=False)
     try:
         out = svc.compare(query, corpus, a_after=a_after, a_before=a_before,
                           b_after=b_after, b_before=b_before, top_k=top_k)
-    except (CorpusError, EmbedBackendError) as e:
+    except (_corpus_error(), _embed_error()) as e:
         raise click.ClickException(str(e))
     for side in ("a", "b"):
         w = out["windows"][side]
@@ -418,10 +475,10 @@ def compare(query: str, corpus: str, a_after: str | None, a_before: str | None,
 def stats(corpus: str) -> None:
     """Corpus health: counts, date coverage, gap days, source sizes."""
     import json as _json
-    svc = VecgrepService(ephemeral=False)
+    svc = _get_service_cls()(ephemeral=False)
     try:
         click.echo(_json.dumps(svc.corpus_stats(corpus), indent=2))
-    except CorpusError as e:
+    except _corpus_error() as e:
         raise click.ClickException(str(e))
 
 
@@ -434,12 +491,12 @@ def summarize(corpus: str, after: str | None, before: str | None,
               sample: int) -> None:
     """Rollup: speakers, span, top sources, sampled chunks."""
     import json as _json
-    svc = VecgrepService(ephemeral=False)
+    svc = _get_service_cls()(ephemeral=False)
     try:
         click.echo(_json.dumps(
             svc.summarize_corpus(corpus, after=after, before=before,
                                  sample=sample), indent=2))
-    except CorpusError as e:
+    except _corpus_error() as e:
         raise click.ClickException(str(e))
 
 
@@ -495,7 +552,7 @@ def _run_budget_search(
         hits, stubs = out["hits"], out.get("stubs", [])
         warnings = out.get("warnings", [])
     else:
-        svc = VecgrepService(ephemeral=False)
+        svc = _get_service_cls()(ephemeral=False)
         try:
             full, stub_objs, warning_objs = svc.search_budgeted_with_diagnostics(
                 query, corpus, full_k=full_k, token_ceiling=token_ceiling,
@@ -503,7 +560,7 @@ def _run_budget_search(
                 mode=mode, rerank=rerank, rerank_model=rerank_model,
                 filters=filter_list or None, explain=explain,
             )
-        except (CorpusError, EmbedBackendError) as e:
+        except (_corpus_error(), _embed_error()) as e:
             raise click.ClickException(str(e))
         hits = [_result_to_cli_dict(r) for r in full]
         stubs = [
@@ -571,13 +628,13 @@ def timeline(
     json_out: bool,
 ) -> None:
     """Reconstruct 'what happened': chronological events grouped by file."""
-    svc = VecgrepService(ephemeral=False)
+    svc = _get_service_cls()(ephemeral=False)
     try:
         groups = svc.timeline(
             query, corpus, top_k=top_k, max_groups=max_groups,
             mode=mode, filters=list(filters) or None,
         )
-    except (CorpusError, EmbedBackendError) as e:
+    except (_corpus_error(), _embed_error()) as e:
         raise click.ClickException(str(e))
     if json_out:
         click.echo(json.dumps(groups, indent=2, ensure_ascii=False))
@@ -609,10 +666,10 @@ def timeline(
 @click.option("--json", "json_out", is_flag=True, help="Emit JSON.")
 def chunk(corpus: str, chunk_id: str, window: int, json_out: bool) -> None:
     """Expand a chunk (e.g. a --budget stub) to its surrounding context."""
-    svc = VecgrepService(ephemeral=False)
+    svc = _get_service_cls()(ephemeral=False)
     try:
         win = svc.get_chunk_window(corpus, chunk_id, window)
-    except CorpusError as e:
+    except _corpus_error() as e:
         raise click.ClickException(str(e))
     if win is None:
         raise click.ClickException(f"chunk not found: {corpus}/{chunk_id}")
@@ -747,7 +804,7 @@ def search(
             )
             _print_search_warnings(out.get("warnings", []))
             return out["hits"]
-        svc = VecgrepService(ephemeral=False)
+        svc = _get_service_cls()(ephemeral=False)
         try:
             outcome = svc.search_with_diagnostics(
                 query, corpus, top_k,
@@ -755,7 +812,7 @@ def search(
                 mode=mode, rerank=rerank, rerank_model=rerank_model,
                 filters=filter_list or None, explain=explain,
             )
-        except (CorpusError, EmbedBackendError) as e:
+        except (_corpus_error(), _embed_error()) as e:
             raise click.ClickException(str(e))
         except Exception as e:
             if rerank:
@@ -817,10 +874,10 @@ def corpora() -> None:
 @click.option("--json", "json_out", is_flag=True, help="Emit JSON.")
 def corpora_list(json_out: bool) -> None:
     if _api_alive():
-        items = _get("/api/corpora")
+        items = _get("/api/corpora?include_sources=false")
     else:
-        svc = VecgrepService()
-        items = [asdict(c) for c in svc.list_corpora()]
+        svc = _get_service_cls()()
+        items = _list_corpora_summary(svc)
     if json_out:
         click.echo(json.dumps(items, indent=2))
         return
@@ -865,10 +922,10 @@ def corpora_context(
     if _api_alive():
         corpus = _post(f"/api/corpora/{name}/context", payload)
     else:
-        svc = VecgrepService()
+        svc = _get_service_cls()()
         try:
             corpus = asdict(svc.set_corpus_context(name, **payload))
-        except CorpusError as e:
+        except _corpus_error() as e:
             raise click.ClickException(str(e))
     if clear:
         click.echo(f"{name}: routing context cleared")
@@ -890,10 +947,10 @@ def corpora_context(
 def corpora_export(name: str, out: str | None) -> None:
     """Export a corpus to a portable .tar.gz."""
     dest = Path(out) if out else Path.cwd() / f"{name}.vecgrep.tar.gz"
-    svc = VecgrepService()
+    svc = _get_service_cls()()
     try:
         path = svc.export_corpus(name, dest)
-    except (CorpusError, EmbedBackendError) as e:
+    except (_corpus_error(), _embed_error()) as e:
         raise click.ClickException(str(e))
     click.echo(f"exported: {path}")
 
@@ -903,10 +960,10 @@ def corpora_export(name: str, out: str | None) -> None:
 @click.option("--rename", default=None, help="Restore under a different corpus name.")
 def corpora_import(archive: str, rename: str | None) -> None:
     """Restore a corpus from a .tar.gz produced by `corpora export`."""
-    svc = VecgrepService()
+    svc = _get_service_cls()()
     try:
         corpus = svc.import_corpus(Path(archive), rename=rename)
-    except CorpusError as e:
+    except _corpus_error() as e:
         raise click.ClickException(str(e))
     click.echo(f"imported: {corpus.name} ({corpus.doc_count} doc(s), {corpus.chunk_count} chunk(s))")
 
@@ -935,10 +992,10 @@ def corpora_migrate(name: str, to_backend: str, to_model: str | None, yes: bool)
             f"migrate corpus '{name}' to {target}? this re-fetches every source.",
             abort=True,
         )
-    svc = VecgrepService()
+    svc = _get_service_cls()()
     try:
         out = svc.migrate_corpus(name, to_backend, to_model)
-    except (CorpusError, EmbedBackendError, AdapterError) as e:
+    except (_corpus_error(), _embed_error(), _adapter_error()) as e:
         raise click.ClickException(str(e))
     click.echo(
         f"migrated: {out.name} -> {out.embed_backend}/{out.embed_model} "
@@ -955,10 +1012,10 @@ def corpora_delete(name: str, yes: bool) -> None:
     if _api_alive():
         _delete(f"/api/corpora/{name}")
     else:
-        svc = VecgrepService()
+        svc = _get_service_cls()()
         try:
             svc.delete_corpus(name)
-        except CorpusError as e:
+        except _corpus_error() as e:
             raise click.ClickException(str(e))
     click.echo(f"deleted: {name}")
 
@@ -968,10 +1025,10 @@ def _update_corpus_setting(
 ):
     if _api_alive():
         return _post(api_path, payload).get(field, default)
-    svc = VecgrepService()
+    svc = _get_service_cls()()
     try:
         corpus = local_setter(svc)
-    except CorpusError as e:
+    except _corpus_error() as e:
         raise click.ClickException(str(e))
     return getattr(corpus, field)
 
@@ -1320,10 +1377,10 @@ def _do_delete_source(source: str, corpus: str) -> None:
         _delete(f"/api/corpora/{quote(corpus, safe='')}/source/{quote(source, safe='')}")
         click.echo(f"  deleted {source}")
         return
-    svc = VecgrepService(ephemeral=False)
+    svc = _get_service_cls()(ephemeral=False)
     try:
         svc.delete_source(corpus, source)
-    except (CorpusError, EmbedBackendError) as e:
+    except (_corpus_error(), _embed_error()) as e:
         raise click.ClickException(str(e))
     click.echo(f"  deleted {source}")
 
@@ -1340,10 +1397,10 @@ def _do_index(source: str, corpus: str, chunker: str, force: bool, include: str 
             msg += f", {out['skipped']} unchanged"
         click.echo(msg)
         return
-    svc = VecgrepService(ephemeral=False)
+    svc = _get_service_cls()(ephemeral=False)
     try:
         docs, chunks, skipped = svc.index(source, corpus, chunker, force=force, include=include)
-    except (AdapterError, CorpusError, EmbedBackendError) as e:
+    except (_adapter_error(), _corpus_error(), _embed_error()) as e:
         raise click.ClickException(str(e))
     msg = f"  indexed {docs} doc(s), {chunks} chunk(s)"
     if skipped:
@@ -1365,7 +1422,7 @@ def bm25_rebuild(corpus: str) -> None:
     pre-tokenized text, so an old sidecar cannot match tokens the new
     tokenizer produces (e.g. CJK bigrams, added 2026-08).
     """
-    svc = VecgrepService()
+    svc = _get_service_cls()()
     t0 = time.time()
     n = svc.rebuild_bm25(corpus)
     click.echo(f"rebuilt BM25 for {corpus}: {n} chunks in {time.time() - t0:.1f}s")
@@ -1388,7 +1445,7 @@ def temp_sweep() -> None:
     if not corpus:
         click.echo("temp corpus is not enabled (set VECGREP_TEMP_CORPUS).")
         return
-    svc = VecgrepService()
+    svc = _get_service_cls()()
     removed = sweep_expired(svc, get_settings().home / "write" / corpus)
     click.echo(f"swept {len(removed)} expired doc(s) from {corpus}")
 
@@ -1410,7 +1467,7 @@ def retired_sweep() -> None:
     if not corpus:
         click.echo("retire is not enabled (set VECGREP_DIRECT_WRITE_CORPUS).")
         return
-    svc = VecgrepService()
+    svc = _get_service_cls()()
     removed = sweep_retired(svc, get_settings().home / "write" / corpus)
     click.echo(f"swept {len(removed)} retired doc(s) from {corpus}")
 
@@ -1494,7 +1551,7 @@ def cache_sweep(
     Run with --dry-run first; follow with `vecgrep cache compact` to give the
     space back to the filesystem.
     """
-    svc = VecgrepService()
+    svc = _get_service_cls()()
     rep = svc.cache_sweep(
         dry_run=dry_run,
         identities=[identity] if identity else None,
@@ -1584,13 +1641,13 @@ def status(json_out: bool) -> None:
     corpora: list[dict[str, Any]] = []
     if daemon_alive:
         try:
-            corpora = _get("/api/corpora")
+            corpora = _get("/api/corpora?include_sources=false")
         except click.ClickException as e:
             corpora_err = e.message
     else:
         try:
-            svc = VecgrepService()
-            corpora = [asdict(c) for c in svc.list_corpora()]
+            svc = _get_service_cls()()
+            corpora = _list_corpora_summary(svc)
         except Exception as e:  # noqa: BLE001 -- Adapter failures become CLI errors while independent watched sources remain active.
             # Most common failure: the qdrant lock file is held by the
             # daemon's process that we just thought was dead — surface
@@ -1697,7 +1754,7 @@ def doctor(
     # A repair only needs to read a warm cache. Keeping that connection
     # read-only prevents LRU touches or cache misses from contending with live
     # serving and watcher writes.
-    svc = VecgrepService(embed_cache_read_only=fix)
+    svc = _get_service_cls()(embed_cache_read_only=fix)
     selected = set(corpora) or None
     if selected:
         known = {corpus.name for corpus in svc.corpus_summaries()}
@@ -1795,7 +1852,7 @@ def _do_write(corpus: str, content: str, edit_id: str | None,
     is 'human' for the same reason."""
     import getpass
 
-    from ..backend.store.corpora import CorpusRegistry
+    from ..backend.store.corpora import CorpusError, CorpusRegistry
     from ..backend.write import confirm as _C
     from ..backend.write import proposal as _P
 
@@ -1817,7 +1874,7 @@ def _do_write(corpus: str, content: str, edit_id: str | None,
 
     store = _C.ProposalStore(get_settings().home / "write" / "_pending")
     store.put(pr)
-    svc = VecgrepService(ephemeral=False)
+    svc = _get_service_cls()(ephemeral=False)
     try:
         res = _C.confirm(pr.proposal_id, store, svc, corpus, corpus_dir,
                          confirmed_by=getpass.getuser(),
@@ -1900,7 +1957,7 @@ def confirm(proposal_id: str, ack: str | None) -> None:
     corpus = pr.corpus
     corpus_dir = get_settings().home / "write" / corpus
     try:
-        res = _C.confirm(proposal_id, store, VecgrepService(ephemeral=False),
+        res = _C.confirm(proposal_id, store, _get_service_cls()(ephemeral=False),
                          corpus, corpus_dir, confirmed_by=getpass.getuser(),
                          protected_ack=ack)
     except _C.ConfirmError as e:

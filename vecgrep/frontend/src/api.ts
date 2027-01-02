@@ -190,7 +190,7 @@ export type InstanceHealth = {
 };
 
 export const api = {
-  listCorpora: () => request<Corpus[]>("/api/corpora"),
+  listCorpora: () => request<Corpus[]>("/api/corpora?include_sources=false"),
   // Not /api/health: that is the public unauthenticated liveness probe.
   health: () => request<InstanceHealth>("/api/health/detail"),
   deleteCorpus: (name: string) =>

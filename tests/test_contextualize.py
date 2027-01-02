@@ -865,3 +865,65 @@ def test_context_store_fails_exhausted_leases_snapshots_done_keys_and_run_once_c
     monkeypatch.setattr(W.httpx, "Client", _TrackingClient)
     W.run_once(store3, [], lambda c, s, ch: True)
     assert closed == [True]
+
+
+def test_rerank_texts_reuses_in_memory_search_text_and_fetches_only_missing(
+    svc, monkeypatch
+):
+    from vecgrep.backend.api.routes import _hit_out
+    from vecgrep.backend.query_filters import _payload_to_result
+    import vecgrep.backend.rerank as rerank_mod
+
+    monkeypatch.setenv("VECGREP_CONTEXT_CORPORA", "chats")
+    bm25_hit = _payload_to_result(
+        {
+            "corpus": "chats",
+            "source_id": "/chat-1.md",
+            "chunk_index": 0,
+            "chunk_start": 0,
+            "chunk_end": 15,
+            "text": "yeah restart it",
+            "context_before": "",
+            "context_after": "",
+            "search_text": "Media PC discussion.\n\nyeah restart it",
+            "metadata": {},
+        },
+        score=0.9,
+        pct=90.0,
+        matched_by=["bm25"],
+        chunk_id="c1",
+    )
+    vec_only_hit = _hit("c2", "chats", "check the logs")
+
+    # Public REST hit schema must not expose internal _search_text.
+    assert "_search_text" not in _hit_out(bm25_hit).model_dump()
+
+    fetches: list[tuple[str, list[str], object]] = []
+    stored = {"c2": {"search_text": "Service outage thread.\n\ncheck the logs"}}
+
+    def get_many(collection, ids, fields=None):
+        fetches.append((collection, list(ids), fields))
+        return {i: stored[i] for i in ids if i in stored}
+
+    monkeypatch.setattr(svc.store, "get_many_by_id", get_many)
+
+    # All candidates already carry _search_text -> zero Qdrant RPCs.
+    assert svc._rerank_texts([bm25_hit]) == {
+        "c1": "Media PC discussion.\n\nyeah restart it"
+    }
+    assert fetches == []
+
+    # Mixed candidates -> Qdrant RPC fetches ONLY the vector-only candidate missing _search_text.
+    seen_texts: list[str] = []
+
+    def fake_rerank(query, pairs, model_name):
+        seen_texts.extend(text for text, _ in pairs)
+        return [(0.7, r) for _, r in pairs]
+
+    monkeypatch.setattr(rerank_mod, "rerank", fake_rerank)
+    svc._apply_rerank("restart", [bm25_hit, vec_only_hit], top_k=2, model_name=None)
+    assert fetches == [(_collection_for("chats"), ["c2"], ("search_text",))]
+    assert seen_texts == [
+        "Media PC discussion.\n\nyeah restart it",
+        "Service outage thread.\n\ncheck the logs",
+    ]

@@ -802,21 +802,27 @@ class _ReadExploreMixin(_ServiceMixinHost):
             }
 
 
-    def discovery_corpus(self, name: str) -> Corpus:
+    def discovery_corpus(self, name: str, *, include_sources: bool = True) -> Corpus:
         with self.locks.read(name, timeout=self._search_admission_timeout()):
-            corpus = self.registry.get(name)
-            entries = self._explorer_catalog_for(name).entries
-            visible = {entry.source_id for entry in entries}
-            corpus.sources = [sid for sid in corpus.sources if sid in visible]
-            corpus.source_hashes = {sid: h for sid, h in corpus.source_hashes.items()
-                                    if sid in visible}
-            if not _service_override("private_audience", private_audience)():
-                corpus.doc_count = len(entries)
-                corpus.chunk_count = sum(entry.chunk_count for entry in entries)
+            corpus = self.registry.get(name, include_sources=include_sources)
+            is_priv = _service_override("private_audience", private_audience)()
+            if include_sources or not is_priv:
+                entries = self._explorer_catalog_for(name).entries
+                if include_sources:
+                    visible = {entry.source_id for entry in entries}
+                    corpus.sources = [sid for sid in corpus.sources if sid in visible]
+                    corpus.source_hashes = {sid: h for sid, h in corpus.source_hashes.items()
+                                            if sid in visible}
+                if not is_priv:
+                    corpus.doc_count = len(entries)
+                    corpus.chunk_count = sum(entry.chunk_count for entry in entries)
             return corpus
 
-    def list_corpora(self) -> list[Corpus]:
-        return [self.discovery_corpus(c.name) for c in self.registry.list(include_sources=False)]
+    def list_corpora(self, *, include_sources: bool = True) -> list[Corpus]:
+        return [
+            self.discovery_corpus(c.name, include_sources=include_sources)
+            for c in self.registry.list(include_sources=False)
+        ]
 
     def corpus_summaries(self) -> list[Corpus]:
         return self.registry.list(include_sources=False)

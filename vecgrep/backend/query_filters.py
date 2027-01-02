@@ -867,7 +867,7 @@ def _payload_to_result(
             line_start, line_end = _line_anchors(legacy, chunk_start, chunk_end)
     before = before or ""
     after = after or ""
-    return SearchResult(
+    result = SearchResult(
         score=score,
         similarity_pct=pct,
         chunk=payload.get("text", ""),
@@ -884,6 +884,10 @@ def _payload_to_result(
         line_start=line_start,
         line_end=line_end,
     )
+    search_text = payload.get("search_text")
+    if isinstance(search_text, str) and search_text:
+        result._search_text = search_text
+    return result
 
 
 def _hit_to_result(h: StoredHit, matched_by: list[str], model: str | None = None) -> SearchResult:

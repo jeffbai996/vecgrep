@@ -132,13 +132,22 @@ def get_config() -> ConfigOut:
 
 
 @router.get("/corpora", response_model=list[CorpusOut])
-def list_corpora(include_hidden: bool = False) -> list[CorpusOut]:
+def list_corpora(
+    include_hidden: bool = False,
+    include_sources: bool = True,
+) -> list[CorpusOut]:
     # An eval-* build is a side-by-side copy of a live corpus, so listing it
     # shadows every real corpus with a near-identical name. Hidden by default,
     # available on request for the harness that built it.
     svc = _service()
     try:
-        corpora = svc.list_corpora()
+        if include_sources:
+            corpora = svc.list_corpora()
+        else:
+            try:
+                corpora = svc.list_corpora(include_sources=False)
+            except TypeError:
+                corpora = getattr(svc, "corpus_summaries", svc.list_corpora)()
     except _SEARCH_UNAVAILABLE_ERRORS as exc:
         raise HTTPException(status_code=503, detail={"error": "search_unavailable", "reason": str(exc)})
     return [CorpusOut(**asdict(c)) for c in corpora

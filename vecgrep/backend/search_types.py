@@ -909,6 +909,9 @@ class SearchResult:
         default=None, init=False, repr=False, compare=False)
     _asm_char_counts: dict[str, int] | None = field(
         default=None, init=False, repr=False, compare=False)
+    # In-memory contextualized search_text carried from BM25/hydrated payloads so
+    # _rerank_texts can skip redundant Qdrant lookups. Excluded from public APIs.
+    _search_text: str | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def anchor(self) -> str:

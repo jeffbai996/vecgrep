@@ -772,3 +772,69 @@ def test_service_init_error_returns_500_without_leaking_registry_path(
         )
         assert str(vg_home) not in resp.text, f"{method} {url} leaked registry path"
         assert "corpora.json" not in resp.text, f"{method} {url} leaked registry filename"
+
+
+def test_list_corpora_include_sources_query_param(svc, make_doc, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from vecgrep.backend import config as cfg_mod
+    from vecgrep.backend import service as svc_mod
+    from vecgrep.backend.main import create_app
+
+    svc.index(str(make_doc("a.md", "alpha beta gamma")), "notes")
+    svc.index(str(make_doc("b.md", "delta epsilon zeta")), "notes")
+    monkeypatch.setattr(routes, "_SERVICE", svc)
+    monkeypatch.delenv("VECGREP_API_TOKEN", raising=False)
+    monkeypatch.setattr(cfg_mod, "_settings", None)
+
+    client = TestClient(create_app(), base_url="http://127.0.0.1:8765")
+
+    # Default include_sources=true preserves full sources list.
+    full = client.get("/api/corpora")
+    assert full.status_code == 200
+    full_body = full.json()
+    assert len(full_body) == 1
+    assert len(full_body[0]["sources"]) == 2
+    assert full_body[0]["doc_count"] == 2
+
+    # include_sources=false omits sources and never loads source sidecars.
+    seen_include_sources: list[bool] = []
+    orig_get = svc.registry.get
+
+    def spy_get(name, *, include_sources=True):
+        seen_include_sources.append(include_sources)
+        return orig_get(name, include_sources=include_sources)
+
+    # Shared audience (default HTTP without private header): still skips source
+    # sidecars while keeping audience-filtered doc/chunk counts via explorer.
+    with monkeypatch.context() as mp:
+        mp.setattr(svc.registry, "get", spy_get)
+        pub_slim = client.get("/api/corpora?include_sources=false")
+    assert pub_slim.status_code == 200
+    pub_body = pub_slim.json()
+    assert len(pub_body) == 1
+    assert pub_body[0]["sources"] == []
+    assert pub_body[0]["doc_count"] == 2
+    assert pub_body[0]["chunk_count"] == full_body[0]["chunk_count"]
+    assert seen_include_sources == [False, False]  # discovery_corpus + explorer_catalog_for
+
+    # Private audience with include_sources=false skips BOTH source sidecars AND explorer.
+    seen_include_sources.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(svc_mod, "private_audience", lambda: True)
+        mp.setattr(svc.registry, "get", spy_get)
+        mp.setattr(
+            svc,
+            "_explorer_catalog_for",
+            lambda *_a, **_k: (_ for _ in ()).throw(
+                AssertionError("private include_sources=false should not build explorer catalog")
+            ),
+        )
+        priv_slim = client.get("/api/corpora?include_sources=false")
+    assert priv_slim.status_code == 200
+    priv_body = priv_slim.json()
+    assert len(priv_body) == 1
+    assert priv_body[0]["sources"] == []
+    assert priv_body[0]["doc_count"] == 2
+    assert priv_body[0]["chunk_count"] == full_body[0]["chunk_count"]
+    assert seen_include_sources == [False]

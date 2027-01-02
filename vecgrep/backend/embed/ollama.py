@@ -70,14 +70,17 @@ def parse_overflow_urls(value: str | None) -> list[str]:
 class _Overflow:
     """One overflow endpoint and its own health.
 
-    `benched_until` and `in_flight` are read and written under the backend's
-    pool lock, so concurrent callers see one consistent view of the pool.
+    `benched_until`, `query_benched_until`, `in_flight`, and `bulk_in_flight`
+    are read and written under the backend's pool lock, so concurrent callers
+    see one consistent view of the pool.
     """
 
     url: str
     client: httpx.Client
     benched_until: float = 0.0
+    query_benched_until: float = 0.0
     in_flight: int = field(default=0)
+    bulk_in_flight: int = field(default=0)
 
 
 def _is_too_long(body: str) -> bool:
@@ -229,7 +232,7 @@ class OllamaBackend(EmbedBackend):
 
     def embed_one(self, text: str) -> list[float]:
         if self.query_overflow and self._overflows:
-            endpoint = self._claim_overflow()
+            endpoint = self._claim_overflow(for_query=True)
             if endpoint is not None:
                 try:
                     rows = self._embed_overflow(endpoint, [text], timeout=self._query_timeout)
@@ -273,21 +276,36 @@ class OllamaBackend(EmbedBackend):
             out.extend(rows)
         return out
 
-    def _claim_overflow(self, exclude: set[int] = frozenset()) -> _Overflow | None:
+    def _claim_overflow(
+        self,
+        exclude: set[int] = frozenset(),
+        *,
+        for_query: bool = False,
+        for_bulk: bool = False,
+    ) -> _Overflow | None:
         """The least-busy endpoint that is not benched, first-listed on a tie."""
         now = self._clock()
         with self._pool_lock:
-            ready = [o for i, o in enumerate(self._overflows)
-                     if i not in exclude and now >= o.benched_until]
+            ready = [
+                o
+                for i, o in enumerate(self._overflows)
+                if i not in exclude
+                and now >= o.benched_until
+                and (not for_query or (now >= o.query_benched_until and o.bulk_in_flight == 0))
+            ]
             if not ready:
                 return None
             chosen = min(ready, key=lambda o: o.in_flight)
             chosen.in_flight += 1
+            if for_bulk:
+                chosen.bulk_in_flight += 1
             return chosen
 
-    def _release_overflow(self, endpoint: _Overflow) -> None:
+    def _release_overflow(self, endpoint: _Overflow, *, for_bulk: bool = False) -> None:
         with self._pool_lock:
             endpoint.in_flight -= 1
+            if for_bulk:
+                endpoint.bulk_in_flight -= 1
 
     def _embed_windows_on_overflow(
         self, windows: list[list[str]]
@@ -316,12 +334,12 @@ class OllamaBackend(EmbedBackend):
                     if results[i] is None and self._clock() < endpoint.benched_until:
                         return
             finally:
-                self._release_overflow(endpoint)
+                self._release_overflow(endpoint, for_bulk=True)
 
         workers: list[_Overflow] = []
         claimed: set[int] = set()
         while len(workers) < len(windows):
-            endpoint = self._claim_overflow(exclude=claimed)
+            endpoint = self._claim_overflow(exclude=claimed, for_bulk=True)
             if endpoint is None:
                 break
             claimed.add(self._overflows.index(endpoint))
@@ -330,14 +348,22 @@ class OllamaBackend(EmbedBackend):
             if workers:
                 work(workers[0])
             return results
-        threads = [threading.Thread(target=work, args=(e,), daemon=True) for e in workers[1:]]
+        unstarted: list[_Overflow] = list(workers)
         started: list[threading.Thread] = []
         try:
-            for t in threads:
+            threads = [
+                (e, threading.Thread(target=work, args=(e,), daemon=True))
+                for e in workers[1:]
+            ]
+            for e, t in threads:
                 t.start()
+                unstarted.remove(e)
                 started.append(t)
+            unstarted.remove(workers[0])
             work(workers[0])
         finally:
+            for e in unstarted:
+                self._release_overflow(e, for_bulk=True)
             for t in started:
                 t.join()
         return results
@@ -357,6 +383,7 @@ class OllamaBackend(EmbedBackend):
         the chunks, and the primary can embed them properly.
         """
         data, rows, reason = None, None, ""
+        query_read_timeout = False
         try:
             r = endpoint.client.post(
                 f"{endpoint.url}/api/embed",
@@ -376,6 +403,7 @@ class OllamaBackend(EmbedBackend):
                 reason = "refused" if r.status_code == 503 else f"http_{r.status_code}"
         except (httpx.HTTPError, httpx.InvalidURL) as e:
             reason = _transport_reason(e)
+            query_read_timeout = timeout is not None and isinstance(e, httpx.ReadTimeout)
         except (ValueError, AttributeError):
             reason = "bad_response"
         expected_dim = getattr(self, "dim", None)
@@ -390,12 +418,27 @@ class OllamaBackend(EmbedBackend):
         record(data if isinstance(data, dict) else {}, model=self.model, route="overflow",
                outcome="fallback", reason=reason or "bad_vectors")
         if reason != "input_too_long":
-            with self._pool_lock:
-                endpoint.benched_until = self._clock() + self.overflow_cooldown_s
-            logger.info(
-                "Overflow embed endpoint %s did not answer cleanly; skipping it "
-                "for %.0fs", endpoint.url, self.overflow_cooldown_s,
-            )
+            if query_read_timeout:
+                # A tight query read timeout means the host accepted TCP but
+                # exceeded the interactive budget (e.g. cold load or brief GPU
+                # contention). Cool down queries briefly without benching bulk
+                # batches onto a slower CPU primary.
+                query_cd = min(self.overflow_cooldown_s, 15.0)
+                with self._pool_lock:
+                    endpoint.query_benched_until = self._clock() + query_cd
+                logger.info(
+                    "Overflow embed endpoint %s exceeded query budget; skipping "
+                    "query offload for %.0fs (bulk offload kept active)",
+                    endpoint.url,
+                    query_cd,
+                )
+            else:
+                with self._pool_lock:
+                    endpoint.benched_until = self._clock() + self.overflow_cooldown_s
+                logger.info(
+                    "Overflow embed endpoint %s did not answer cleanly; skipping it "
+                    "for %.0fs", endpoint.url, self.overflow_cooldown_s,
+                )
         return None
 
     def _embed_batch(self, texts: list[str], route: str | None = None) -> list[list[float]] | None:

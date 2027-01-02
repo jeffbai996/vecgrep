@@ -58,8 +58,11 @@ WAL_JOURNAL_SIZE_LIMIT_BYTES = max(
 )
 BM25_MMAP_SIZE_BYTES = max(
     0,
-    int(os.environ.get("VECGREP_BM25_MMAP_MB", "32")) * 1024 * 1024,
+    int(os.environ.get("VECGREP_BM25_MMAP_MB", "256")) * 1024 * 1024,
 )
+_DISK_CACHE_SIZE_PRAGMA = -8000
+_MEMORY_CACHE_SIZE_PRAGMA = -2000
+_MAX_IDLE_READERS = 8
 
 # FTS5 ranks with bm25(), which returns a NEGATIVE number where more negative
 # is a better match. Every caller here expects "higher is better", the same
@@ -75,7 +78,7 @@ _MIN_CANDIDATES = 200
 # Bound both the number of windows across all corpora and the rows per window.
 _MAX_WINDOWS = 128
 _MAX_WINDOW_ROWS = 1024
-_WindowKey = tuple[sqlite3.Connection, int, int, int, bytes]
+_WindowKey = tuple[sqlite3.Connection, int, int, int, int, bytes]
 # Ranked (score, position) pairs, saturation flag, and unranked probe positions.
 _Window = tuple[tuple[tuple[float, int], ...], bool, tuple[int, ...]]
 
@@ -123,6 +126,13 @@ _SQL_UNICODE_WS = (
 _NON_SPACE_WS_RE = re.compile(r"[^\S ]")
 _VERSIONS_SQL = (
     "SELECT (SELECT * FROM pragma_data_version), "
+    "(SELECT * FROM pragma_schema_version)"
+)
+# Reading chunk_total alongside the pragmas inside BEGIN pins SQLite's WAL read
+# snapshot before any candidate-window cache lookup or payload hydration runs.
+_SNAP_VERSIONS_SQL = (
+    "SELECT (SELECT n FROM chunk_total), "
+    "(SELECT * FROM pragma_data_version), "
     "(SELECT * FROM pragma_schema_version)"
 )
 
@@ -459,10 +469,25 @@ class BM25SqliteStore:
         self.root = root
         self._conns: dict[str, sqlite3.Connection] = {}
         self._corpus_locks: dict[str, threading.RLock] = {}
-        # corpus -> (disk_version, count, has_inactive, has_expiry)
-        self._counts: dict[str, tuple[tuple[int, int, int, int, int, int] | None, int, bool, bool]] = {}
+        # (corpus, id(conn)) -> (disk_version, write_epoch, count, has_inactive, has_expiry)
+        self._counts: dict[
+            tuple[str, int],
+            tuple[tuple[int, int, int, int, int, int] | None, int, int, bool, bool],
+        ] = {}
         self._lock = threading.RLock()
+        self._pool_cond = threading.Condition(self._lock)
         self._bulk: set[str] = set()
+        self._bulk_owner: dict[str, int] = {}
+        self._tx_owner: dict[str, int] = {}
+        self._initialized: set[str] = set()
+        self._readers_idle: dict[str, list[sqlite3.Connection]] = {}
+        self._readers_in_use: dict[str, set[sqlite3.Connection]] = {}
+        self._opening_readers: dict[str, int] = {}
+        self._thread_readers: dict[tuple[str, int], list[sqlite3.Connection]] = {}
+        self._active_udfs: dict[int, Callable[[str], int]] = {}
+        self._closing_corpora: set[str] = set()
+        self._close_epoch: dict[str, int] = {}
+        self._write_epoch: dict[str, int] = {}
         self._windows: OrderedDict[_WindowKey, _Window] = OrderedDict()
 
     # ── connections ───────────────────────────────────────────────────────
@@ -476,6 +501,247 @@ class BM25SqliteStore:
                 lock = threading.RLock()
                 self._corpus_locks[corpus] = lock
             return lock
+
+    def _clear_corpus_counts_locked(self, corpus: str) -> None:
+        for key in [k for k in self._counts if k[0] == corpus]:
+            del self._counts[key]
+
+    def _purge_conn_windows_locked(self, conns: Iterable[sqlite3.Connection]) -> None:
+        conn_ids = {id(c) for c in conns}
+        if not conn_ids:
+            return
+        for key in [k for k in self._windows if id(k[0]) in conn_ids]:
+            del self._windows[key]
+
+    def _bump_write_epoch(self, corpus: str, *, in_flight: bool) -> None:
+        with self._lock:
+            cur = self._write_epoch.get(corpus, 0)
+            if in_flight:
+                self._write_epoch[corpus] = cur + 1 if (cur & 1) == 0 else cur
+            else:
+                self._write_epoch[corpus] = cur + 1 if (cur & 1) == 1 else cur + 2
+            self._clear_corpus_counts_locked(corpus)
+
+    def _open_reader(self, corpus: str) -> sqlite3.Connection:
+        p = self._path(corpus)
+        assert p is not None
+        uri = f"{p.resolve().as_uri()}?mode=ro"
+        c = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        try:
+            c.execute("PRAGMA query_only=ON")
+            c.execute("PRAGMA busy_timeout=10000")
+            c.execute(f"PRAGMA mmap_size={BM25_MMAP_SIZE_BYTES}")
+            c.execute(f"PRAGMA cache_size={_DISK_CACHE_SIZE_PRAGMA}")
+            c.execute("PRAGMA temp_store=MEMORY")
+        except BaseException:
+            c.close()
+            raise
+        return c
+
+    def _ensure_initialized_for_read(self, corpus: str) -> bool:
+        with self._lock:
+            if corpus in self._initialized and corpus not in self._closing_corpora:
+                return True
+        with self._corpus_lock(corpus):
+            if not self.exists(corpus):
+                return False
+            self._conn(corpus)
+            return True
+
+    def _finish_opening_reader(
+        self, corpus: str, conn_to_close: sqlite3.Connection | None
+    ) -> None:
+        if conn_to_close is not None:
+            try:
+                conn_to_close.close()
+            except sqlite3.Error:
+                pass
+        with self._lock:
+            remaining = self._opening_readers.get(corpus, 0) - 1
+            if remaining > 0:
+                self._opening_readers[corpus] = remaining
+            else:
+                self._opening_readers.pop(corpus, None)
+            if (
+                corpus in self._closing_corpora
+                and not self._readers_in_use.get(corpus)
+                and not self._opening_readers.get(corpus)
+            ):
+                self._pool_cond.notify_all()
+
+    @contextmanager
+    def _read_conn(self, corpus: str) -> Iterator[tuple[sqlite3.Connection | None, bool]]:
+        """Yield `(conn, is_reader)` for concurrent read-only WAL access.
+
+        Disk-backed corpora check out a dedicated `mode=ro` WAL connection from
+        a bounded pool so concurrent searches and lookups overlap without
+        contending on `_corpus_lock`, including while another thread holds an
+        uncommitted `bulk()` write transaction. Only the thread owning an active
+        write transaction (or an untracked raw transaction on the writer handle,
+        or an `:memory:` store) uses the writer connection under `_corpus_lock`.
+        Returns `(None, False)` if a disk-backed corpus does not exist or was
+        concurrently dropped, never resurrecting a deleted `.db` file.
+        """
+        if self.root is None:
+            with self._corpus_lock(corpus):
+                yield self._conn(corpus), False
+            return
+
+        tid = threading.get_ident()
+        with self._lock:
+            borrowed = self._thread_readers.get((corpus, tid))
+            if borrowed:
+                # Re-entrant read on a thread that already holds a reader borrow
+                # for this corpus (e.g. a payload_filter callback). Reusing the
+                # borrowed handle avoids AB-BA deadlock if close() is draining.
+                reuse_conn = borrowed[-1]
+            else:
+                reuse_conn = None
+        if reuse_conn is not None:
+            yield reuse_conn, True
+            return
+
+        if not self._ensure_initialized_for_read(corpus):
+            yield None, False
+            return
+
+        conn: sqlite3.Connection | None = None
+        close_epoch = 0
+        use_writer = False
+        opening_registered = False
+        with self._lock:
+            writer = self._conns.get(corpus)
+            owner = self._bulk_owner.get(corpus) or self._tx_owner.get(corpus)
+            writer_owned_by_me = owner == tid
+            writer_tx_untracked = owner is None and writer is not None and writer.in_transaction
+            if (
+                writer_owned_by_me
+                or writer_tx_untracked
+                or corpus in self._closing_corpora
+                or corpus not in self._initialized
+                or writer is None
+            ):
+                use_writer = True
+            else:
+                close_epoch = self._close_epoch.get(corpus, 0)
+                idle = self._readers_idle.get(corpus)
+                if idle:
+                    conn = idle.pop()
+                    self._readers_in_use.setdefault(corpus, set()).add(conn)
+                    self._thread_readers.setdefault((corpus, tid), []).append(conn)
+                else:
+                    self._opening_readers[corpus] = self._opening_readers.get(corpus, 0) + 1
+                    opening_registered = True
+
+        if use_writer:
+            with self._corpus_lock(corpus):
+                if not self.exists(corpus):
+                    yield None, False
+                    return
+                yield self._conn(corpus), False
+            return
+
+        if conn is None:
+            assert opening_registered
+            new_conn: sqlite3.Connection | None = None
+            try:
+                new_conn = self._open_reader(corpus)
+            except sqlite3.Error:
+                self._finish_opening_reader(corpus, None)
+                with self._corpus_lock(corpus):
+                    if not self.exists(corpus):
+                        yield None, False
+                        return
+                    yield self._conn(corpus), False
+                return
+            except BaseException:
+                self._finish_opening_reader(corpus, new_conn)
+                raise
+
+            with self._lock:
+                writer = self._conns.get(corpus)
+                owner = self._bulk_owner.get(corpus) or self._tx_owner.get(corpus)
+                writer_owned_by_me = owner == tid
+                writer_tx_untracked = owner is None and writer is not None and writer.in_transaction
+                if (
+                    writer_owned_by_me
+                    or writer_tx_untracked
+                    or corpus in self._closing_corpora
+                    or corpus not in self._initialized
+                    or self._close_epoch.get(corpus, 0) != close_epoch
+                ):
+                    use_writer = True
+                else:
+                    conn = new_conn
+                    self._readers_in_use.setdefault(corpus, set()).add(conn)
+                    self._thread_readers.setdefault((corpus, tid), []).append(conn)
+                    remaining = self._opening_readers.get(corpus, 0) - 1
+                    if remaining > 0:
+                        self._opening_readers[corpus] = remaining
+                    else:
+                        self._opening_readers.pop(corpus, None)
+            if use_writer:
+                self._finish_opening_reader(corpus, new_conn)
+                with self._corpus_lock(corpus):
+                    if not self.exists(corpus):
+                        yield None, False
+                        return
+                    yield self._conn(corpus), False
+                return
+
+        assert conn is not None
+        try:
+            yield conn, True
+        finally:
+            if conn.in_transaction:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+            discard = False
+            with self._lock:
+                stack = self._thread_readers.get((corpus, tid))
+                if stack:
+                    if stack[-1] is conn:
+                        stack.pop()
+                    elif conn in stack:
+                        stack.remove(conn)
+                    if not stack:
+                        self._thread_readers.pop((corpus, tid), None)
+                if (
+                    corpus in self._closing_corpora
+                    or corpus not in self._initialized
+                    or self._close_epoch.get(corpus, 0) != close_epoch
+                ):
+                    discard = True
+                else:
+                    in_use = self._readers_in_use.get(corpus)
+                    if in_use is not None:
+                        in_use.discard(conn)
+                    idle = self._readers_idle.setdefault(corpus, [])
+                    if len(idle) < _MAX_IDLE_READERS:
+                        idle.append(conn)
+                    else:
+                        discard = True
+                        self._purge_conn_windows_locked((conn,))
+                        self._counts.pop((corpus, id(conn)), None)
+            if discard:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+                with self._lock:
+                    in_use = self._readers_in_use.get(corpus)
+                    if in_use is not None:
+                        in_use.discard(conn)
+                    self._purge_conn_windows_locked((conn,))
+                    self._counts.pop((corpus, id(conn)), None)
+                    if (
+                        corpus in self._closing_corpora
+                        and not self._readers_in_use.get(corpus)
+                        and not self._opening_readers.get(corpus)
+                    ):
+                        self._pool_cond.notify_all()
 
     def _disk_version(
         self,
@@ -514,6 +780,7 @@ class BM25SqliteStore:
             p = self._path(corpus)
             if p is None:
                 c = sqlite3.connect(":memory:", check_same_thread=False)
+                cache_size = _MEMORY_CACHE_SIZE_PRAGMA
             else:
                 p.parent.mkdir(parents=True, exist_ok=True)
                 c = sqlite3.connect(str(p), check_same_thread=False)
@@ -522,17 +789,18 @@ class BM25SqliteStore:
                 c.execute(f"PRAGMA wal_autocheckpoint={WAL_AUTOCHECKPOINT_PAGES}")
                 c.execute(f"PRAGMA journal_size_limit={WAL_JOURNAL_SIZE_LIMIT_BYTES}")
                 c.execute(f"PRAGMA mmap_size={BM25_MMAP_SIZE_BYTES}")
+                cache_size = _DISK_CACHE_SIZE_PRAGMA
             c.execute("PRAGMA busy_timeout=10000")
-            # Keep SQLite's own page cache small. The point of this backend is
-            # that the index does NOT live in the process; a large cache here
-            # would quietly reintroduce what it was built to remove.
-            c.execute("PRAGMA cache_size=-2000")
+            # Keep SQLite's own page cache modest (8 MB on disk-backed DBs,
+            # 2 MB for in-memory) so OS page cache via mmap carries the bulk.
+            c.execute(f"PRAGMA cache_size={cache_size}")
             c.execute("PRAGMA temp_store=MEMORY")
             c.executescript(_SCHEMA)
             self._ensure_meta_table(c)
             self._ensure_chunk_count(c)
             c.commit()
             self._conns[corpus] = c
+            self._initialized.add(corpus)
             return c
 
     @staticmethod
@@ -669,21 +937,46 @@ class BM25SqliteStore:
         else:
             logger.info("BM25 WAL truncated for %s", corpus)
 
+    def _close_locked(self, corpus: str) -> None:
+        """Close writer and drain all pooled/active/opening readers.
+
+        Caller MUST hold `self._corpus_lock(corpus)`.
+        """
+        to_close: list[sqlite3.Connection] = []
+        with self._lock:
+            self._closing_corpora.add(corpus)
+            self._close_epoch[corpus] = self._close_epoch.get(corpus, 0) + 1
+            to_close.extend(self._readers_idle.pop(corpus, []))
+            c = self._conns.pop(corpus, None)
+            if c is not None:
+                to_close.append(c)
+            self._initialized.discard(corpus)
+            self._clear_corpus_counts_locked(corpus)
+            self._purge_conn_windows_locked(to_close)
+            while self._readers_in_use.get(corpus) or self._opening_readers.get(corpus):
+                self._pool_cond.wait(timeout=0.05)
+            self._readers_in_use.pop(corpus, None)
+            self._opening_readers.pop(corpus, None)
+            self._closing_corpora.discard(corpus)
+        for conn in to_close:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
     def close(self, corpus: str) -> None:
         with self._corpus_lock(corpus):
-            with self._lock:
-                c = self._conns.pop(corpus, None)
-                if c is not None:
-                    for key in list(self._windows):
-                        if key[0] is c:
-                            del self._windows[key]
-                self._counts.pop(corpus, None)
-            if c is not None:
-                c.close()
+            self._close_locked(corpus)
 
     def close_all(self) -> None:
         with self._lock:
-            names = list(self._conns)
+            names = list(
+                set(self._conns)
+                | set(self._readers_idle)
+                | set(self._readers_in_use)
+                | set(self._opening_readers)
+                | set(self._initialized)
+            )
         for n in names:
             self.close(n)
 
@@ -715,24 +1008,30 @@ class BM25SqliteStore:
                         conn.execute("RELEASE bm25_batch")
                     except sqlite3.Error:
                         pass
-                    self._counts.pop(corpus, None)
+                    with self._lock:
+                        self._clear_corpus_counts_locked(corpus)
                     raise
                 conn.execute("RELEASE bm25_batch")
                 return
-            self._bulk.add(corpus)
+            with self._lock:
+                self._bulk.add(corpus)
+                self._bulk_owner[corpus] = threading.get_ident()
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 yield
+                self._bump_write_epoch(corpus, in_flight=True)
                 conn.commit()
-                self._counts.pop(corpus, None)
+                self._bump_write_epoch(corpus, in_flight=False)
                 if checkpoint:
                     self._checkpoint(corpus, conn)
             except BaseException:
                 conn.rollback()
-                self._counts.pop(corpus, None)
+                self._bump_write_epoch(corpus, in_flight=False)
                 raise
             finally:
-                self._bulk.discard(corpus)
+                with self._lock:
+                    self._bulk.discard(corpus)
+                    self._bulk_owner.pop(corpus, None)
 
     # ── reads ─────────────────────────────────────────────────────────────
     def exists(self, corpus: str) -> bool:
@@ -746,14 +1045,27 @@ class BM25SqliteStore:
         *,
         data_ver: int | None = None,
         in_read_snapshot: bool = False,
+        write_epoch: int | None = None,
     ) -> tuple[int, bool, bool]:
+        if write_epoch is None:
+            with self._lock:
+                write_epoch = self._write_epoch.get(corpus, 0)
         ver = self._disk_version(corpus, conn, data_ver=data_ver)
-        cached = self._counts.get(corpus)
-        if cached is not None and (ver is None or cached[0] == ver):
-            # In-memory (:memory:) DBs have ver=None and are only mutated via this store,
-            # which invalidates self._counts on every write.
-            if ver is not None or self._path(corpus) is None:
-                return cached[1], cached[2], cached[3]
+        cache_key = (corpus, id(conn))
+        if (write_epoch & 1) == 0:
+            with self._lock:
+                cached = self._counts.get(cache_key)
+                cur_epoch = self._write_epoch.get(corpus, 0)
+            if (
+                cached is not None
+                and cur_epoch == write_epoch
+                and cached[1] == write_epoch
+                and (ver is None or cached[0] == ver)
+                and (ver is not None or self._path(corpus) is None)
+            ):
+                # In-memory (:memory:) DBs have ver=None and are only mutated via this store,
+                # which invalidates self._counts on every write.
+                return cached[2], cached[3], cached[4]
         # All three values must describe the same snapshot. Never tag an old
         # observation with a newer writer's data_version.
         total, inactive, expiry = conn.execute(
@@ -763,19 +1075,28 @@ class BM25SqliteStore:
         ).fetchone()
         n = int(total if total is not None else conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
         has_inactive, has_expiry = bool(inactive), bool(expiry)
-        if (in_read_snapshot or not conn.in_transaction) and ver == self._disk_version(corpus, conn):
-            self._counts[corpus] = (ver, n, has_inactive, has_expiry)
+        if (
+            (write_epoch & 1) == 0
+            and (in_read_snapshot or not conn.in_transaction)
+            and ver == self._disk_version(corpus, conn)
+        ):
+            with self._lock:
+                if self._write_epoch.get(corpus, 0) == write_epoch:
+                    self._counts[cache_key] = (ver, write_epoch, n, has_inactive, has_expiry)
         return n, has_inactive, has_expiry
 
     def count(self, corpus: str) -> int:
-        with self._corpus_lock(corpus):
-            conn = self._conn(corpus)
+        with self._read_conn(corpus) as (conn, _is_reader):
+            if conn is None:
+                return 0
             n, _, _ = self._corpus_stats_locked(corpus, conn)
             return n
 
     def get_by_id(self, corpus: str, cid: str) -> dict | None:
-        with self._corpus_lock(corpus):
-            row = self._conn(corpus).execute(
+        with self._read_conn(corpus) as (conn, _is_reader):
+            if conn is None:
+                return None
+            row = conn.execute(
                 "SELECT payload FROM chunks WHERE cid = ? LIMIT 1", (cid,)
             ).fetchone()
             return None if row is None else json.loads(row[0])
@@ -824,8 +1145,10 @@ class BM25SqliteStore:
 
     def first_chunk_for_source(self, corpus: str, source_id: str) -> tuple[str, dict] | None:
         """(chunk id, payload) of a source's first chunk, or None."""
-        with self._corpus_lock(corpus):
-            row = self._conn(corpus).execute(
+        with self._read_conn(corpus) as (conn, _is_reader):
+            if conn is None:
+                return None
+            row = conn.execute(
                 "SELECT cid, payload FROM chunks WHERE source_id = ? ORDER BY pos LIMIT 1",
                 (source_id,),
             ).fetchone()
@@ -856,16 +1179,37 @@ class BM25SqliteStore:
                         )
                     )
             if changed:
-                conn.executemany("UPDATE chunks SET payload = ? WHERE pos = ?", changed)
-                conn.executemany(
-                    "UPDATE chunks_meta SET source_id = ?, doc_timestamp = ?, is_active = ?, "
-                    "has_expiry = ?, meta_json = ? WHERE pos = ?",
-                    meta_changed,
-                )
-                if corpus not in self._bulk:
-                    conn.commit()
-                    self._checkpoint(corpus, conn)
-                self._counts.pop(corpus, None)
+                in_bulk = corpus in self._bulk
+                tid = threading.get_ident()
+                if not in_bulk:
+                    with self._lock:
+                        self._tx_owner[corpus] = tid
+                try:
+                    conn.executemany("UPDATE chunks SET payload = ? WHERE pos = ?", changed)
+                    conn.executemany(
+                        "UPDATE chunks_meta SET source_id = ?, doc_timestamp = ?, is_active = ?, "
+                        "has_expiry = ?, meta_json = ? WHERE pos = ?",
+                        meta_changed,
+                    )
+                    if not in_bulk:
+                        self._bump_write_epoch(corpus, in_flight=True)
+                        try:
+                            conn.commit()
+                        finally:
+                            self._bump_write_epoch(corpus, in_flight=False)
+                        self._checkpoint(corpus, conn)
+                    else:
+                        with self._lock:
+                            self._clear_corpus_counts_locked(corpus)
+                except BaseException:
+                    if not in_bulk and conn.in_transaction:
+                        conn.rollback()
+                    raise
+                finally:
+                    if not in_bulk:
+                        with self._lock:
+                            if self._tx_owner.get(corpus) == tid:
+                                self._tx_owner.pop(corpus, None)
             return len(changed)
 
     def source_counts(self, corpus: str) -> dict[str, int]:
@@ -981,7 +1325,8 @@ class BM25SqliteStore:
                     yield target, cid, text, payload
 
             self._insert_records(conn, positioned_records())
-            self._counts.pop(corpus, None)
+            with self._lock:
+                self._clear_corpus_counts_locked(corpus)
 
     def replace(self, corpus: str, records: Iterable[tuple[str, str, dict]]) -> int:
         """Atomically replace a corpus. Readers see the old contents or the
@@ -994,7 +1339,8 @@ class BM25SqliteStore:
             n = self._insert_records(
                 conn, ((pos, cid, text, pl) for pos, (cid, text, pl) in enumerate(records))
             )
-            self._counts.pop(corpus, None)
+            with self._lock:
+                self._clear_corpus_counts_locked(corpus)
             return n
 
     def delete_by_source(self, corpus: str, source_id: str) -> None:
@@ -1005,7 +1351,8 @@ class BM25SqliteStore:
             ).fetchone() is None:
                 return
             self._delete_matching(conn, "source_id = ?", [source_id])
-            self._counts.pop(corpus, None)
+            with self._lock:
+                self._clear_corpus_counts_locked(corpus)
 
     def patch_payload(
         self,
@@ -1081,7 +1428,8 @@ class BM25SqliteStore:
                     [*meta_vals, *batch],
                 )
             if updated:
-                self._counts.pop(corpus, None)
+                with self._lock:
+                    self._clear_corpus_counts_locked(corpus)
         return updated
 
     def delete_ids(self, corpus: str, cids: list[str]) -> None:
@@ -1096,44 +1444,59 @@ class BM25SqliteStore:
                     batch = cid_list[i : i + 500]
                     placeholders = ",".join("?" * len(batch))
                     deleted += self._delete_matching(conn, f"cid IN ({placeholders})", batch)
-                self._counts.pop(corpus, None)
+                with self._lock:
+                    self._clear_corpus_counts_locked(corpus)
             if deleted and corpus not in self._bulk:
                 self._checkpoint(corpus, conn)
 
     def drop(self, corpus: str) -> None:
-        self.close(corpus)
-        p = self._path(corpus)
-        if p is None:
-            return
-        # The .db, its sidecars, AND the legacy pickle this backend replaced.
-        # convert() builds <corpus>.db from <corpus>.pkl, so a converted corpus
-        # carries both on disk. Dropping only the .db stranded a pickle owning a
-        # corpus that no longer existed: deleting three eval corpora freed 639 MB
-        # of qdrant and left 298 MB of pickle behind (2026-08-30).
-        for stale in (
-            p,
-            p.with_name(p.name + "-wal"),
-            p.with_name(p.name + "-shm"),
-            p.with_name(f"{corpus}.pkl"),
-            p.with_name(f"{corpus}.pkl.dirty"),
-        ):
-            stale.unlink(missing_ok=True)
+        with self._corpus_lock(corpus):
+            self._close_locked(corpus)
+            p = self._path(corpus)
+            if p is None:
+                return
+            # The .db, its sidecars, AND the legacy pickle this backend replaced.
+            # convert() builds <corpus>.db from <corpus>.pkl, so a converted corpus
+            # carries both on disk. Dropping only the .db stranded a pickle owning a
+            # corpus that no longer existed: deleting three eval corpora freed 639 MB
+            # of qdrant and left 298 MB of pickle behind (2026-08-30).
+            for stale in (
+                p,
+                p.with_name(p.name + "-wal"),
+                p.with_name(p.name + "-shm"),
+                p.with_name(f"{corpus}.pkl"),
+                p.with_name(f"{corpus}.pkl.dirty"),
+            ):
+                stale.unlink(missing_ok=True)
 
     # ── search ────────────────────────────────────────────────────────────
     @contextmanager
     def _search_snapshot(
         self, corpus: str, top_k: int, limit: int
-    ) -> Iterator[tuple[sqlite3.Connection, bool]]:
+    ) -> Iterator[tuple[sqlite3.Connection | None, bool, int]]:
         """Keep version checks, candidates and payloads on one SQLite snapshot."""
-        with self._corpus_lock(corpus):
-            conn = self._conn(corpus)
-            # An existing transaction can include changes that roll back.
-            if conn.in_transaction or top_k <= 0 or limit + top_k > _MAX_WINDOW_ROWS:
-                yield conn, False
+        with self._read_conn(corpus) as (conn, _is_reader):
+            if conn is None:
+                yield None, False, 0
                 return
-            with conn:
-                conn.execute("BEGIN")
-                yield conn, True
+            with self._lock:
+                write_epoch = self._write_epoch.get(corpus, 0)
+            # An existing transaction can include changes that roll back, and an
+            # odd write_epoch indicates a commit is currently in flight.
+            if (
+                conn.in_transaction
+                or (write_epoch & 1) == 1
+                or top_k <= 0
+                or limit + top_k > _MAX_WINDOW_ROWS
+            ):
+                yield conn, False, write_epoch
+                return
+            conn.execute("BEGIN")
+            try:
+                yield conn, True, write_epoch
+            finally:
+                if conn.in_transaction:
+                    conn.rollback()
 
     def search(
         self,
@@ -1158,10 +1521,22 @@ class BM25SqliteStore:
         if not q_tokens:
             return []
         limit = max(_MIN_CANDIDATES, top_k * _OVERFETCH)
-        with self._search_snapshot(corpus, top_k, limit) as (conn, cacheable):
-            data_ver, schema_ver = conn.execute(_VERSIONS_SQL).fetchone()
+        with self._search_snapshot(corpus, top_k, limit) as (conn, cacheable, write_epoch):
+            if conn is None:
+                return []
+            if cacheable:
+                _, data_ver, schema_ver = conn.execute(_SNAP_VERSIONS_SQL).fetchone()
+                with self._lock:
+                    if self._write_epoch.get(corpus, 0) != write_epoch:
+                        cacheable = False
+            else:
+                data_ver, schema_ver = conn.execute(_VERSIONS_SQL).fetchone()
             _, has_inactive, has_expiry = self._corpus_stats_locked(
-                corpus, conn, data_ver=int(data_ver), in_read_snapshot=cacheable
+                corpus,
+                conn,
+                data_ver=int(data_ver),
+                in_read_snapshot=cacheable,
+                write_epoch=write_epoch,
             )
             clauses, source_params, all_pushed = _compile_sql_filter_clauses(
                 source_ids=source_ids,
@@ -1185,10 +1560,10 @@ class BM25SqliteStore:
                 saturated = False
                 p = source_params if params is None else params
                 if not sql_clause:
-                    # Rank and cap inside the FTS5 virtual table before joining
-                    # `chunks`: otherwise SQLite performs a B-tree lookup on
-                    # `chunks` for every matching posting (100k+ rows on common
-                    # query words) before applying ORDER BY ... LIMIT.
+                    # Rank and cap inside the FTS5 virtual table via `bm25(chunks_fts)`
+                    # (bounded Top-K VDBE heap, avoiding FTS5's full O(N log N)
+                    # `ORDER BY rank` sort) before joining `chunks`: otherwise SQLite
+                    # performs a B-tree lookup on `chunks` for every matching posting.
                     if apply_coverage and len(unique_tokens) >= 2:
                         and_rows = conn.execute(
                             "SELECT c.pos, c.cid, c.tokens, f.score "
@@ -1217,9 +1592,11 @@ class BM25SqliteStore:
                         by_pos[pos] = (cid, tokens, score)
                     return by_pos, saturated
 
-                # Filter & rank against the compact `chunks_meta` table first so
-                # the wide `chunks` table (tokens + full payload) is only joined
-                # for the top `limit` survivors.
+                # Filter against the compact `chunks_meta` table first and keep
+                # a bounded Top-K heap via `ORDER BY bm25(chunks_fts) LIMIT ?`
+                # so selective filters (after:, source_id, channel:) prune rows
+                # before ranking and wide `chunks` rows are only joined for the
+                # top `limit` survivors.
                 if apply_coverage and len(unique_tokens) >= 2:
                     and_rows = conn.execute(
                         "SELECT c.pos, c.cid, c.tokens, f.score "
@@ -1380,13 +1757,15 @@ class BM25SqliteStore:
                         conn.total_changes,
                         data_ver,
                         schema_ver,
+                        write_epoch,
                         digest,
                     )
                     with self._lock:
-                        cached = self._windows.get(key)
-                        if cached is not None:
-                            self._windows.move_to_end(key)
-                            return cached
+                        if self._write_epoch.get(corpus, 0) == write_epoch:
+                            cached = self._windows.get(key)
+                            if cached is not None:
+                                self._windows.move_to_end(key)
+                                return cached
 
                 by_pos, saturated = _fetch_fts_candidates(base_clause)
                 if not by_pos:
@@ -1399,9 +1778,10 @@ class BM25SqliteStore:
                 window = ranked, saturated, probes
                 if key is not None and ranked:
                     with self._lock:
-                        self._windows[key] = window
-                        if len(self._windows) > _MAX_WINDOWS:
-                            self._windows.popitem(last=False)
+                        if self._write_epoch.get(corpus, 0) == write_epoch:
+                            self._windows[key] = window
+                            if len(self._windows) > _MAX_WINDOWS:
+                                self._windows.popitem(last=False)
                 return window
 
             # Fast two-stage path: evaluate FTS5 without the Python payload UDF
@@ -1430,27 +1810,26 @@ class BM25SqliteStore:
                 return results
 
             stage2_scan_limit = max(limit * 10, 4000)
+            udf = lambda raw: int(payload_filter(json.loads(raw)))
+            prev_udf = self._active_udfs.get(id(conn))
+            self._active_udfs[id(conn)] = udf
             try:
-                conn.create_function(
-                    "eligible_payload",
-                    1,
-                    lambda raw: int(payload_filter(json.loads(raw))),
-                )
+                conn.create_function("eligible_payload", 1, udf)
                 filtered_by_pos: dict[int, tuple[str, str, float]] = {}
                 if not base_clause:
                     if apply_coverage and len(unique_tokens) >= 2:
                         and_rows = conn.execute(
-                            "SELECT c.pos, c.cid, c.tokens, m.raw_score "
+                            "SELECT c.pos, c.cid, c.tokens, f.raw_score "
                             "FROM ("
                             "    SELECT rowid, bm25(chunks_fts) AS raw_score "
                             "    FROM chunks_fts "
                             "    WHERE chunks_fts MATCH ? "
                             "    ORDER BY raw_score "
                             "    LIMIT ?"
-                            ") m "
-                            "JOIN chunks c ON c.pos = m.rowid "
+                            ") f "
+                            "JOIN chunks c ON c.pos = f.rowid "
                             "WHERE eligible_payload(c.payload) "
-                            "ORDER BY m.raw_score "
+                            "ORDER BY f.raw_score "
                             "LIMIT ?",
                             (_fts_and_query(unique_tokens), stage2_scan_limit, top_k),
                         ).fetchall()
@@ -1458,17 +1837,17 @@ class BM25SqliteStore:
                             filtered_by_pos[int(pos)] = (str(cid), str(tokens), float(score))
 
                     or_rows = conn.execute(
-                        "SELECT c.pos, c.cid, c.tokens, m.raw_score "
+                        "SELECT c.pos, c.cid, c.tokens, f.raw_score "
                         "FROM ("
                         "    SELECT rowid, bm25(chunks_fts) AS raw_score "
                         "    FROM chunks_fts "
                         "    WHERE chunks_fts MATCH ? "
                         "    ORDER BY raw_score "
                         "    LIMIT ?"
-                        ") m "
-                        "JOIN chunks c ON c.pos = m.rowid "
+                        ") f "
+                        "JOIN chunks c ON c.pos = f.rowid "
                         "WHERE eligible_payload(c.payload) "
-                        "ORDER BY m.raw_score "
+                        "ORDER BY f.raw_score "
                         "LIMIT ?",
                         (_fts_query(q_tokens), stage2_scan_limit, limit),
                     ).fetchall()
@@ -1477,25 +1856,39 @@ class BM25SqliteStore:
                 else:
                     if apply_coverage and len(unique_tokens) >= 2:
                         and_rows = conn.execute(
-                            "SELECT c.pos, c.cid, c.tokens, bm25(chunks_fts) "
-                            "FROM chunks_fts "
-                            "JOIN chunks_meta m ON m.pos = chunks_fts.rowid "
-                            "JOIN chunks c ON c.pos = chunks_fts.rowid "
-                            f"WHERE chunks_fts MATCH ?{base_clause} AND eligible_payload(c.payload) "
-                            "ORDER BY bm25(chunks_fts) LIMIT ?",
-                            (_fts_and_query(unique_tokens), *source_params, top_k),
+                            "SELECT c.pos, c.cid, c.tokens, f.raw_score "
+                            "FROM ("
+                            "    SELECT chunks_fts.rowid AS rowid, bm25(chunks_fts) AS raw_score "
+                            "    FROM chunks_fts "
+                            "    JOIN chunks_meta m ON m.pos = chunks_fts.rowid "
+                            f"    WHERE chunks_fts MATCH ?{base_clause} "
+                            "    ORDER BY raw_score "
+                            "    LIMIT ?"
+                            ") f "
+                            "JOIN chunks c ON c.pos = f.rowid "
+                            "WHERE eligible_payload(c.payload) "
+                            "ORDER BY f.raw_score "
+                            "LIMIT ?",
+                            (_fts_and_query(unique_tokens), *source_params, stage2_scan_limit, top_k),
                         ).fetchall()
                         for pos, cid, tokens, score in and_rows:
                             filtered_by_pos[int(pos)] = (str(cid), str(tokens), float(score))
 
                     or_rows = conn.execute(
-                        "SELECT c.pos, c.cid, c.tokens, bm25(chunks_fts) "
-                        "FROM chunks_fts "
-                        "JOIN chunks_meta m ON m.pos = chunks_fts.rowid "
-                        "JOIN chunks c ON c.pos = chunks_fts.rowid "
-                        f"WHERE chunks_fts MATCH ?{base_clause} AND eligible_payload(c.payload) "
-                        "ORDER BY bm25(chunks_fts) LIMIT ?",
-                        (_fts_query(q_tokens), *source_params, limit),
+                        "SELECT c.pos, c.cid, c.tokens, f.raw_score "
+                        "FROM ("
+                        "    SELECT chunks_fts.rowid AS rowid, bm25(chunks_fts) AS raw_score "
+                        "    FROM chunks_fts "
+                        "    JOIN chunks_meta m ON m.pos = chunks_fts.rowid "
+                        f"    WHERE chunks_fts MATCH ?{base_clause} "
+                        "    ORDER BY raw_score "
+                        "    LIMIT ?"
+                        ") f "
+                        "JOIN chunks c ON c.pos = f.rowid "
+                        "WHERE eligible_payload(c.payload) "
+                        "ORDER BY f.raw_score "
+                        "LIMIT ?",
+                        (_fts_query(q_tokens), *source_params, stage2_scan_limit, limit),
                     ).fetchall()
                     for pos, cid, tokens, score in or_rows:
                         filtered_by_pos[int(pos)] = (str(cid), str(tokens), float(score))
@@ -1506,7 +1899,12 @@ class BM25SqliteStore:
                 filtered_results, _ = _hydrate_winners(filtered_ranked, apply_filter=False)
                 return filtered_results
             finally:
-                conn.create_function("eligible_payload", 1, None)
+                if prev_udf is not None:
+                    self._active_udfs[id(conn)] = prev_udf
+                    conn.create_function("eligible_payload", 1, prev_udf)
+                else:
+                    self._active_udfs.pop(id(conn), None)
+                    conn.create_function("eligible_payload", 1, None)
 
 
 def migrate_from_pickle(root: Path, corpus: str, *, force: bool = False) -> int:

@@ -774,3 +774,69 @@ def test_init_skips_env_controlled_fields_when_not_passed(vg_home: Path, monkeyp
     res2 = CliRunner().invoke(cli, ["init", "--model", "explicit-model", "--yes"])
     assert res2.exit_code == 0, res2.output
     assert saved == [{"embed_model": "explicit-model"}]
+
+
+def test_cli_corpora_list_and_status_use_include_sources_false(vg_home: Path) -> None:
+    seen_paths: list[str] = []
+    fake_corpora = [_fake_corpus_dict("notes", 2, 12)]
+
+    def fake_get(path: str):
+        seen_paths.append(path)
+        return fake_corpora
+
+    runner = CliRunner()
+    with (
+        patch("vecgrep.cli.main._api_alive", return_value=True),
+        patch("vecgrep.cli.main._get", side_effect=fake_get),
+    ):
+        r1 = runner.invoke(cli, ["corpora", "list"])
+        r2 = runner.invoke(cli, ["status"])
+    assert r1.exit_code == 0, r1.output
+    assert r2.exit_code == 0, r2.output
+    assert seen_paths == [
+        "/api/corpora?include_sources=false",
+        "/api/corpora?include_sources=false",
+    ]
+
+    # In-process fallback passes include_sources=False to svc.list_corpora().
+    local_calls: list[bool] = []
+
+    class _LocalSvc:
+        def list_corpora(self, *, include_sources: bool = True):
+            local_calls.append(include_sources)
+            from vecgrep.backend.store.corpora import Corpus
+
+            return [
+                Corpus(
+                    name="notes",
+                    embed_backend="ollama",
+                    embed_model="bge-m3",
+                    dim=8,
+                    doc_count=2,
+                    chunk_count=12,
+                )
+            ]
+
+    with (
+        patch("vecgrep.cli.main._api_alive", return_value=False),
+        patch("vecgrep.cli.main.VecgrepService", return_value=_LocalSvc()),
+    ):
+        r3 = runner.invoke(cli, ["corpora", "list"])
+        r4 = runner.invoke(cli, ["status"])
+    assert r3.exit_code == 0, r3.output
+    assert r4.exit_code == 0, r4.output
+    assert local_calls == [False, False]
+
+
+def test_cli_import_stays_lazy_without_heavy_backend_modules() -> None:
+    import subprocess
+    import sys
+
+    script = (
+        "import sys; "
+        "from vecgrep.cli.main import cli; "
+        "heavy = [m for m in ('qdrant_client', 'pypdf', 'bs4', 'vecgrep.backend.service') if m in sys.modules]; "
+        "assert not heavy, f'unexpected eager imports: {heavy}'"
+    )
+    res = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr or res.stdout

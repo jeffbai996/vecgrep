@@ -723,12 +723,21 @@ def test_sqlite_nested_bulk_savepoint_and_multi_batch_upsert_integrity(tmp_path)
 
 def test_bm25_sqlite_enables_mmap_on_disk(tmp_path):
     lite = BM25SqliteStore(tmp_path)
+    mem = BM25SqliteStore(None)
     try:
         conn = lite._conn("c")
-        mmap_size = int(conn.execute("PRAGMA mmap_size").fetchone()[0])
-        assert mmap_size == 32 * 1024 * 1024
+        assert int(conn.execute("PRAGMA mmap_size").fetchone()[0]) == 256 * 1024 * 1024
+        assert int(conn.execute("PRAGMA cache_size").fetchone()[0]) == -8000
+        with lite._read_conn("c") as (rconn, is_reader):
+            assert is_reader is True
+            assert int(rconn.execute("PRAGMA mmap_size").fetchone()[0]) == 256 * 1024 * 1024
+            assert int(rconn.execute("PRAGMA cache_size").fetchone()[0]) == -8000
+            assert int(rconn.execute("PRAGMA query_only").fetchone()[0]) == 1
+        mconn = mem._conn("c")
+        assert int(mconn.execute("PRAGMA cache_size").fetchone()[0]) == -2000
     finally:
         lite.close_all()
+        mem.close_all()
 
 
 def test_stale_registry_chunk_count_does_not_brick_consistent_sqlite_bm25_or_rebuild(
@@ -888,4 +897,325 @@ def test_bm25_sqlite_batch_json_decode_and_noop_delete(tmp_path) -> None:
     assert by_id["id-2"]["metadata"]["tags"] == ["x,y", "z"]
     lite.delete_by_source("c", "s1")
     assert {cid for cid, _, _ in lite.search("c", "alpha beta", 10)} == {"id-2"}
+
+
+def test_fts_bm25_query_plan_and_score_parity(tmp_path) -> None:
+    lite = BM25SqliteStore(tmp_path)
+    try:
+        records = [
+            (
+                f"doc-{i}",
+                f"shared memory cache pressure event {i} " + ("memory " * ((i % 4) + 1)),
+                {
+                    "source_id": f"/src/{i % 10}.md",
+                    "metadata": {"status": "active" if i % 5 != 0 else "superseded", "channel": f"cl-{i % 3}"},
+                },
+            )
+            for i in range(120)
+        ]
+        lite.replace("c", records)
+        conn = lite._conn("c")
+
+        # Verify EXPLAIN QUERY PLAN uses INDEX 0:M1 (bounded Top-K heap via
+        # bm25(chunks_fts), NOT FTS5's full O(N log N) INDEX 32: sort) and
+        # probes chunks_meta before sorting in both Stage 1 and bounded Stage 2.
+        unfiltered_sql = (
+            "SELECT c.pos, c.cid, c.tokens, f.score "
+            "FROM (SELECT rowid, bm25(chunks_fts) AS score "
+            "      FROM chunks_fts WHERE chunks_fts MATCH ? "
+            "      ORDER BY bm25(chunks_fts) LIMIT ?) f "
+            "JOIN chunks c ON c.pos = f.rowid"
+        )
+        filtered_sql = (
+            "SELECT c.pos, c.cid, c.tokens, f.score "
+            "FROM (SELECT chunks_fts.rowid AS rowid, bm25(chunks_fts) AS score "
+            "      FROM chunks_fts JOIN chunks_meta m ON m.pos = chunks_fts.rowid "
+            "      WHERE chunks_fts MATCH ? AND m.is_active = 1 "
+            "      ORDER BY bm25(chunks_fts) LIMIT ?) f "
+            "JOIN chunks c ON c.pos = f.rowid"
+        )
+        stage2_filtered_sql = (
+            "SELECT c.pos, c.cid, c.tokens, f.raw_score "
+            "FROM (SELECT chunks_fts.rowid AS rowid, bm25(chunks_fts) AS raw_score "
+            "      FROM chunks_fts JOIN chunks_meta m ON m.pos = chunks_fts.rowid "
+            "      WHERE chunks_fts MATCH ? AND m.is_active = 1 "
+            "      ORDER BY raw_score LIMIT ?) f "
+            "JOIN chunks c ON c.pos = f.rowid "
+            "ORDER BY f.raw_score LIMIT ?"
+        )
+        for sql, params in (
+            (unfiltered_sql, ('"memory" OR "cache"', 20)),
+            (filtered_sql, ('"memory" OR "cache"', 20)),
+            (stage2_filtered_sql, ('"memory" OR "cache"', 100, 20)),
+        ):
+            plan_lines = [r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql, params)]
+            assert any("INDEX 0:" in line for line in plan_lines), plan_lines
+            assert not any("INDEX 32:" in line for line in plan_lines), plan_lines
+
+        # Verify exact score parity with chunks_fts.rank on the same filtered query.
+        rank_filtered_sql = filtered_sql.replace("bm25(chunks_fts)", "chunks_fts.rank")
+        bm25_rows = conn.execute(filtered_sql, ('"memory" OR "cache"', 50)).fetchall()
+        rank_rows = conn.execute(rank_filtered_sql, ('"memory" OR "cache"', 50)).fetchall()
+        assert len(bm25_rows) == len(rank_rows) == 50
+        for (p1, c1, _, s1), (p2, c2, _, s2) in zip(bm25_rows, rank_rows, strict=True):
+            assert (p1, c1) == (p2, c2)
+            assert abs(float(s1) - float(s2)) == 0.0
+    finally:
+        lite.close_all()
+
+
+def test_stage2_filtered_scan_is_bounded_by_scan_limit(tmp_path) -> None:
+    lite = BM25SqliteStore(tmp_path)
+    try:
+        # 5,200 rows all matching FTS + pushed SQL filter (channel:ops).
+        # Stage 1 fetches limit=200; Stage 2 caps at stage2_scan_limit=4000.
+        n_rows = 5200
+        records = [
+            (
+                f"r-{i}",
+                f"commonword alpha filler {i}",
+                {
+                    "source_id": f"/src/{i % 20}.md",
+                    "metadata": {"channel": "ops", "keep": i == 450},
+                },
+            )
+            for i in range(n_rows)
+        ]
+        lite.replace("c", records)
+
+        # Case 1: pathological filter rejects every row — Stage 2 must stay bounded
+        # by stage2_scan_limit instead of calling payload_filter on all 5,200 rows.
+        reject_calls = 0
+
+        def reject_all(_payload: dict) -> bool:
+            nonlocal reject_calls
+            reject_calls += 1
+            return False
+
+        empty = lite.search(
+            "c",
+            "commonword",
+            top_k=5,
+            filter_clauses=["channel:ops"],
+            payload_filter=reject_all,
+        )
+        assert empty == []
+        # Stage 1 checks up to 200 (+ up to 16 probes) + Stage 2 checks at most 4,000.
+        assert reject_calls <= 4250, f"unbounded Stage 2 scan called filter {reject_calls} times"
+
+        # Case 2: one survivor sits past Stage 1 (rank > 200) but inside Stage 2's cap.
+        hits = lite.search(
+            "c",
+            "commonword",
+            top_k=5,
+            filter_clauses=["channel:ops"],
+            payload_filter=lambda pl: bool((pl.get("metadata") or {}).get("keep")),
+        )
+        assert [cid for cid, _, _ in hits] == ["r-450"]
+    finally:
+        lite.close_all()
+
+
+def test_concurrent_wal_readers_overlap_see_fresh_writes_and_close_cleanly(tmp_path) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    lite = BM25SqliteStore(tmp_path)
+    try:
+        records = [
+            (f"c-{i}", f"parallel query token_{i} shared_anchor", {"source_id": f"/s/{i % 4}.md", "idx": i})
+            for i in range(40)
+        ]
+        lite.replace("c", records)
+
+        # Prove 4 concurrent search() calls genuinely overlap on separate WAL readers:
+        # if serialized on _corpus_lock, this barrier would deadlock and raise BrokenBarrierError.
+        barrier = threading.Barrier(4, timeout=3.0)
+        entered_once = threading.local()
+
+        def sync_filter(_payload: dict) -> bool:
+            if not getattr(entered_once, "hit", False):
+                entered_once.hit = True
+                barrier.wait()
+            return True
+
+        def run_reader(i: int):
+            hits = lite.search("c", "shared_anchor", top_k=5, payload_filter=sync_filter)
+            cnt = lite.count("c")
+            one = lite.get_by_id("c", f"c-{i}")
+            first = lite.first_chunk_for_source("c", f"/s/{i % 4}.md")
+            return len(hits), cnt, one is not None, first is not None
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(run_reader, range(4)))
+        assert all(r == (5, 40, True, True) for r in results)
+
+        # Fresh commits must immediately invalidate reader caches (both _windows and _counts).
+        lite.upsert("c", ["c-new"], ["unique_post_write_marker shared_anchor"], [{"source_id": "/s/new.md"}])
+        assert lite.count("c") == 41
+        assert [cid for cid, _, _ in lite.search("c", "unique_post_write_marker", top_k=5)] == ["c-new"]
+
+        lite.delete_by_source("c", "/s/new.md")
+        assert lite.count("c") == 40
+        assert lite.search("c", "unique_post_write_marker", top_k=5) == []
+
+        # close() while a reader is mid-search must drain cleanly without raising
+        # on the active reader and must leave zero open handles behind.
+        in_read = threading.Event()
+        release_read = threading.Event()
+
+        def slow_filter(_payload: dict) -> bool:
+            in_read.set()
+            release_read.wait(3.0)
+            return True
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            read_fut = pool.submit(lite.search, "c", "shared_anchor", 5, payload_filter=slow_filter)
+            assert in_read.wait(3.0)
+            close_fut = pool.submit(lite.close, "c")
+            release_read.set()
+            assert len(read_fut.result(timeout=3.0)) == 5
+            close_fut.result(timeout=3.0)
+
+        assert "c" not in lite._conns
+        assert "c" not in lite._readers_idle
+        assert "c" not in lite._readers_in_use
+        assert "c" not in lite._initialized
+        assert not lite._windows
+        assert not lite._counts
+
+        # Reopen via search and verify drop() removes all files cleanly.
+        assert len(lite.search("c", "shared_anchor", 3)) == 3
+        lite.drop("c")
+        assert list(tmp_path.iterdir()) == []
+        # Reads against a dropped/absent disk corpus return empty without resurrecting files.
+        assert lite.count("c") == 0
+        assert lite.search("c", "shared_anchor", 3) == []
+        assert lite.get_by_id("c", "c-0") is None
+        assert lite.first_chunk_for_source("c", "/s/0.md") is None
+        assert list(tmp_path.iterdir()) == []
+        assert "c" not in lite._conns
+    finally:
+        lite.close_all()
+
+
+def test_drop_racing_with_open_reader_never_resurrects_db_files(tmp_path, monkeypatch) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    lite = BM25SqliteStore(tmp_path)
+    try:
+        lite.upsert("c", ["a"], ["alpha beta"], [{"source_id": "/a.md"}])
+        assert lite.exists("c")
+
+        in_open = threading.Event()
+        allow_finish = threading.Event()
+        real_open = lite._open_reader
+
+        def paused_open(corpus: str):
+            conn = real_open(corpus)
+            in_open.set()
+            assert allow_finish.wait(3.0)
+            return conn
+
+        monkeypatch.setattr(lite, "_open_reader", paused_open)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            # Reader begins opening a mode=ro connection, then pauses before returning.
+            read_fut = pool.submit(lite.search, "c", "alpha", 5)
+            assert in_open.wait(3.0)
+            # drop() starts while _open_reader is in flight and waits for it to drain.
+            drop_fut = pool.submit(lite.drop, "c")
+            # Wait briefly so drop() enters _close_locked and marks closing.
+            deadline = threading.Event()
+            for _ in range(100):
+                with lite._lock:
+                    if "c" in lite._closing_corpora:
+                        break
+                deadline.wait(0.01)
+            allow_finish.set()
+            assert read_fut.result(timeout=3.0) == []
+            drop_fut.result(timeout=3.0)
+
+        assert list(tmp_path.iterdir()) == []
+        assert "c" not in lite._conns
+        assert "c" not in lite._initialized
+        assert not lite._readers_idle
+        assert not lite._readers_in_use
+        assert not lite._opening_readers
+    finally:
+        lite.close_all()
+
+
+def test_concurrent_readers_overlap_bulk_and_reentrant_filter_during_close(tmp_path) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    lite = BM25SqliteStore(tmp_path)
+    try:
+        lite.upsert("c", ["base"], ["committed anchor token"], [{"source_id": "/base.md"}])
+
+        # 1. While writer thread holds an uncommitted bulk() transaction, the writer
+        # thread sees its uncommitted rows, while another thread reads the committed
+        # WAL snapshot concurrently without blocking on _corpus_lock.
+        writer_in_bulk = threading.Event()
+        release_writer = threading.Event()
+        writer_seen: dict[str, object] = {}
+
+        def writer_job() -> None:
+            with lite.bulk("c"):
+                lite.upsert("c", ["uncommitted"], ["draft anchor token"], [{"source_id": "/draft.md"}])
+                writer_seen["count"] = lite.count("c")
+                writer_seen["draft"] = lite.get_by_id("c", "uncommitted") is not None
+                writer_in_bulk.set()
+                assert release_writer.wait(3.0)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            w_fut = pool.submit(writer_job)
+            assert writer_in_bulk.wait(3.0)
+            # Reader on main thread must complete immediately without waiting for release_writer.
+            assert lite.count("c") == 1
+            assert lite.get_by_id("c", "uncommitted") is None
+            hits = lite.search("c", "anchor", 5)
+            assert [cid for cid, _, _ in hits] == ["base"]
+            release_writer.set()
+            w_fut.result(timeout=3.0)
+
+        assert writer_seen == {"count": 2, "draft": True}
+        assert lite.count("c") == 2
+        assert {cid for cid, _, _ in lite.search("c", "anchor", 5)} == {"base", "uncommitted"}
+
+        # 2. Re-entrant read inside payload_filter while close() is draining must not deadlock.
+        in_filter = threading.Event()
+        close_waiting = threading.Event()
+        reentrant_results: dict[str, object] = {}
+
+        def reentrant_filter(_payload: dict) -> bool:
+            if not in_filter.is_set():
+                in_filter.set()
+                assert close_waiting.wait(3.0)
+                reentrant_results["count"] = lite.count("c")
+                reentrant_results["row"] = lite.get_by_id("c", "base") is not None
+                reentrant_results["first"] = lite.first_chunk_for_source("c", "/base.md") is not None
+            return True
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            r_fut = pool.submit(lite.search, "c", "anchor", 5, payload_filter=reentrant_filter)
+            assert in_filter.wait(3.0)
+            c_fut = pool.submit(lite.close, "c")
+            deadline = threading.Event()
+            for _ in range(100):
+                with lite._lock:
+                    if "c" in lite._closing_corpora:
+                        break
+                deadline.wait(0.01)
+            close_waiting.set()
+            assert len(r_fut.result(timeout=3.0)) == 2
+            c_fut.result(timeout=3.0)
+
+        assert reentrant_results == {"count": 2, "row": True, "first": True}
+        assert not lite._thread_readers
+        assert not lite._readers_in_use
+    finally:
+        lite.close_all()
 

@@ -629,29 +629,44 @@ class _SearchMixin(_ServiceMixinHost):
     def _rerank_texts(self, candidates: list[SearchResult]) -> dict[str, str]:
         """Context + chunk for candidates in contextualized corpora, keyed by chunk id.
 
-        One payload fetch per corpus, projected to search_text: a carrier chunk
-        also holds its whole document (source_text), which the reranker does not
-        need. Anything missing (no context yet, a fetch failure) is simply
-        absent, and the caller falls back to the bare chunk.
+        Reuses search_text already loaded on BM25/hydrated candidates and only
+        fetches missing candidate IDs from Qdrant (projected to search_text so a
+        carrier chunk's source_text is never transferred). Anything missing is
+        absent and the caller falls back to the bare chunk.
         """
         enabled = contextualize.enabled_corpora()
         if not enabled:
             return {}
+        texts: dict[str, str] = {}
         by_corpus: dict[str, list[str]] = {}
         seen_by_corpus: dict[str, set[str]] = {}
         for c in candidates:
-            if c.chunk_id and c.corpus in enabled:
-                seen = seen_by_corpus.get(c.corpus)
-                if seen is None:
-                    seen = set()
-                    seen_by_corpus[c.corpus] = seen
-                    by_corpus[c.corpus] = []
-                if c.chunk_id not in seen:
-                    seen.add(c.chunk_id)
-                    by_corpus[c.corpus].append(c.chunk_id)
+            if not c.chunk_id or c.corpus not in enabled:
+                continue
+            cached_text = getattr(c, "_search_text", None)
+            if isinstance(cached_text, str) and cached_text:
+                texts[c.chunk_id] = cached_text
+                continue
+            if c.chunk_id in texts:
+                continue
+            seen = seen_by_corpus.get(c.corpus)
+            if seen is None:
+                seen = set()
+                seen_by_corpus[c.corpus] = seen
+                by_corpus[c.corpus] = []
+            if c.chunk_id not in seen:
+                seen.add(c.chunk_id)
+                by_corpus[c.corpus].append(c.chunk_id)
         if not by_corpus:
-            return {}
-        items = list(by_corpus.items())
+            return texts
+        # Drop any id whose search_text was supplied by a later duplicate candidate.
+        items = [
+            (corpus_name, missing_ids)
+            for corpus_name, ids in by_corpus.items()
+            if (missing_ids := [cid for cid in ids if cid not in texts])
+        ]
+        if not items:
+            return texts
         runtime = self._search_runtime() if len(items) > 1 else None
         if runtime is not None and runtime.workers > 1:
             pool = runtime.io_executor
@@ -681,12 +696,11 @@ class _SearchMixin(_ServiceMixinHost):
                 )
                 for corpus_name, ids in items
             ]
-        return {
-            point_id: payload["search_text"]
-            for payloads in batches
-            for point_id, payload in payloads.items()
-            if payload.get("search_text")
-        }
+        for payloads in batches:
+            for point_id, payload in payloads.items():
+                if payload.get("search_text"):
+                    texts[point_id] = payload["search_text"]
+        return texts
 
     def _apply_rerank(
         self,
@@ -1279,7 +1293,7 @@ class _SearchMixin(_ServiceMixinHost):
         if mode == "hybrid":
             if bm25_known_empty or (supports_raw_bm25 and not q_toks):
                 vector_hits = _run_vector()
-            elif query_vectors is None and self._search_runtime().workers > 1:
+            elif self._search_runtime().workers > 1:
                 bm25_fut = timer.submit(
                     self._search_runtime().io_executor, "bm25_queue", _run_bm25
                 )
@@ -1291,8 +1305,8 @@ class _SearchMixin(_ServiceMixinHost):
                     _wait_futures((bm25_fut,))
                     raise
             elif query_vectors is not None and not query_vectors.is_ready(corpus):
-                # Embedding is still in flight on the calling thread (`prefetch_distinct`);
-                # run BM25 immediately instead of parking this worker behind HTTP.
+                # Single-worker mode while embedding is in flight on the calling
+                # thread (`prefetch_distinct`): run BM25 before waiting on HTTP.
                 bm25_hits = _run_bm25()
                 vector_hits = _run_vector()
             else:

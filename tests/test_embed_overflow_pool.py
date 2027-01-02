@@ -583,3 +583,86 @@ def test_overflow_worker_joins_peer_threads_on_exception() -> None:
     with pytest.raises(RuntimeError, match="worker 0 exploded"):
         b._embed_windows_on_overflow([["a"], ["b"]])
     assert joined.is_set()
+
+
+def test_query_read_timeout_does_not_bench_bulk_overflow(monkeypatch) -> None:
+    clock = Clock()
+    mode = {"slow": True}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if mode["slow"]:
+            raise httpx.ReadTimeout("slow query", request=req)
+        return _answer(req, 1.0)
+
+    b, seen = _query_pool(monkeypatch, {"a": handler}, timeout_s=0.6, clock=clock)
+    # Query read timeout falls back to primary and cools down queries briefly...
+    assert b.embed_one("a query")[1] == 0.0
+    assert seen["a"] == 1 and seen["primary"] == 1
+    assert b._overflows[0].benched_until <= clock.now
+    assert b._overflows[0].query_benched_until > clock.now
+    # ...so a second query within the short cooldown skips overflow...
+    assert b.embed_one("another query")[1] == 0.0
+    assert seen["a"] == 1 and seen["primary"] == 2
+    # ...while bulk batches stay on the GPU overflow instead of dumping onto CPU.
+    mode["slow"] = False
+    out = b.embed(["chunk one", "chunk two"])
+    assert all(v[1] == 1.0 for v in out)
+    assert seen["a"] == 2 and seen["primary"] == 2
+    # After the short query cooldown expires, queries resume on overflow.
+    clock.now += 16.0
+    assert b.embed_one("third query")[1] == 1.0
+    assert seen["a"] == 3
+
+
+def test_query_skips_overflow_endpoint_busy_with_bulk_batch(monkeypatch) -> None:
+    bulk_entered = threading.Event()
+    release_bulk = threading.Event()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        inp = json.loads(req.content)["input"]
+        if isinstance(inp, list) and len(inp) > 1:
+            bulk_entered.set()
+            release_bulk.wait(5)
+        return _answer(req, 1.0)
+
+    b, seen = _query_pool(monkeypatch, {"a": handler}, timeout_s=0.6)
+    t = threading.Thread(target=b.embed, args=(["b1", "b2"],))
+    t.start()
+    try:
+        assert bulk_entered.wait(5)
+        # While endpoint `a` is executing a bulk batch, embed_one routes straight
+        # to primary without waiting on the bulk batch or benching `a`.
+        assert b.embed_one("live query")[1] == 0.0
+        assert seen["primary"] == 1
+        assert seen["a"] == 1
+        assert b._overflows[0].benched_until == 0.0
+    finally:
+        release_bulk.set()
+        t.join(5)
+    assert b._overflows[0].bulk_in_flight == 0
+
+
+def test_overflow_thread_start_failure_releases_bulk_in_flight(monkeypatch) -> None:
+    b, _seen = _pool(
+        {
+            "a": lambda req: _answer(req, 1.0),
+            "b": lambda req: _answer(req, 2.0),
+            "c": lambda req: _answer(req, 3.0),
+        }
+    )
+    real_start = threading.Thread.start
+    calls = {"n": 0}
+
+    def flaky_start(self):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("can't start new thread")
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", flaky_start)
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        b._embed_windows_on_overflow([["w1"], ["w2"], ["w3"]])
+
+    for endpoint in b._overflows:
+        assert endpoint.in_flight == 0
+        assert endpoint.bulk_in_flight == 0
