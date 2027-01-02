@@ -53,9 +53,10 @@ class _IndexingMixin(_ServiceMixinHost):
     # ----- chunkers -------------------------------------------------------------
     @staticmethod
     def chunker(name: str) -> Chunker:
-        if name not in CHUNKERS:
+        chunkers = _service_override("CHUNKERS", CHUNKERS)
+        if name not in chunkers:
             raise CorpusError(f"Unknown chunker: {name}")
-        return CHUNKERS[name]()
+        return chunkers[name]()
 
     # ----- indexing -------------------------------------------------------------
     def _prewarm_index_embeddings(
@@ -142,7 +143,7 @@ class _IndexingMixin(_ServiceMixinHost):
                     if max_rows > 0 and len(pending) + len(texts) > max_rows:
                         flush()
                     pending.extend(texts)
-                    if len(pending) >= _PREWARM_BATCH:
+                    if len(pending) >= _service_override("_PREWARM_BATCH", _PREWARM_BATCH):
                         flush()
             flush()
         except Exception:  # noqa: BLE001 -- Prewarm is best-effort; canonical errors surface inside _index_locked.
@@ -458,8 +459,8 @@ class _IndexingMixin(_ServiceMixinHost):
                 embed_model=backend.model,
                 dim=backend.dim,
                 chunker=chunker_name,
-                created_at=time.time(),
-                updated_at=time.time(),
+                created_at=_service_override("time", time).time(),
+                updated_at=_service_override("time", time).time(),
             )
             self.store.ensure_collection(
                 _collection_for(corpus_name), corpus.dim,
@@ -483,7 +484,7 @@ class _IndexingMixin(_ServiceMixinHost):
                     == self._explorer_generation(corpus)
                 )
             except Exception as exc:  # noqa: BLE001 -- Provider failures are propagated or reported here without stranding concurrent corpus work.
-                logger.warning(
+                _service_override("logger", logger).warning(
                     "explorer catalog state read failed for %s: %s",
                     corpus_name,
                     exc,
@@ -617,7 +618,9 @@ class _IndexingMixin(_ServiceMixinHost):
                         # file after it. Its previous chunks and recorded hash stay,
                         # so the next run tries it again.
                         reason = f"{type(exc).__name__}: {exc}"
-                        logger.warning("chunking failed, source skipped: %s: %s", doc.source_id, reason)
+                        _service_override("logger", logger).warning(
+                            "chunking failed, source skipped: %s: %s", doc.source_id, reason
+                        )
                         if failed is not None:
                             failed.append(f"{doc.source_id}: {reason}")
                         continue
@@ -1065,7 +1068,7 @@ class _IndexingMixin(_ServiceMixinHost):
                             )
                         else:
                             corpus.chunk_count = self.store.count(collection)
-                        corpus.updated_at = time.time()
+                        corpus.updated_at = _service_override("time", time).time()
                         if self.ephemeral:
                             self.registry._corpora[corpus.name] = corpus
                         else:
@@ -1077,7 +1080,7 @@ class _IndexingMixin(_ServiceMixinHost):
                     exact_count = self.store.count(collection)
                     if corpus.chunk_count != exact_count:
                         corpus.chunk_count = exact_count
-                        corpus.updated_at = time.time()
+                        corpus.updated_at = _service_override("time", time).time()
                         if self.ephemeral:
                             self.registry._corpora[corpus.name] = corpus
                         else:
@@ -1101,7 +1104,7 @@ class _IndexingMixin(_ServiceMixinHost):
                         )
                 except Exception as exc:  # noqa: BLE001 -- Provider failures are propagated or reported here without stranding concurrent corpus work.
                     catalog_sync_ok = False
-                    logger.warning(
+                    _service_override("logger", logger).warning(
                         "explorer catalog update failed for %s: %s", corpus_name, exc,
                     )
             if not update_registry:

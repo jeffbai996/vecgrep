@@ -655,13 +655,14 @@ def _chunk_context_fields(
     chunk (~97 KB on the chats corpus) and keeps the search path free of
     per-hit store lookups.
     """
+    context_chars = _service_override("CONTEXT_CHARS", CONTEXT_CHARS)
     line_start, line_end = _line_anchors(
         source_text, start, end, newline_offsets=newline_offsets
     )
     return {
         "source_length": len(source_text),
-        "context_before": source_text[max(0, start - CONTEXT_CHARS):start],
-        "context_after": source_text[end:end + CONTEXT_CHARS],
+        "context_before": source_text[max(0, start - context_chars):start],
+        "context_after": source_text[end:end + context_chars],
         "line_start": line_start,
         "line_end": line_end,
     }
@@ -848,10 +849,11 @@ def _payload_to_result(
     line_end = payload.get("line_end")
     if before is None or after is None or line_start is None:
         legacy = payload.get("source_text", "") or ""
+        context_chars = _service_override("CONTEXT_CHARS", CONTEXT_CHARS)
         if before is None:
-            before = legacy[max(0, chunk_start - CONTEXT_CHARS):chunk_start]
+            before = legacy[max(0, chunk_start - context_chars):chunk_start]
         if after is None:
-            after = legacy[chunk_end:chunk_end + CONTEXT_CHARS]
+            after = legacy[chunk_end:chunk_end + context_chars]
         if line_start is None and legacy:
             line_start, line_end = _line_anchors(legacy, chunk_start, chunk_end)
     before = before or ""
@@ -876,8 +878,9 @@ def _payload_to_result(
 
 
 def _hit_to_result(h: StoredHit, matched_by: list[str], model: str | None = None) -> SearchResult:
-    return _payload_to_result(
-        _hit_payload(h), h.score, _cosine_to_pct(h.score, model=model), matched_by
+    cosine_to_pct_fn = _service_override("_cosine_to_pct", _cosine_to_pct)
+    return _service_override("_payload_to_result", _payload_to_result)(
+        _hit_payload(h), h.score, cosine_to_pct_fn(h.score, model=model), matched_by
     )
 
 
@@ -903,4 +906,4 @@ def _bm25_to_result(
         pct = bm25_floor + (bm25_top - bm25_floor) * ratio
     else:
         pct = min(bm25_top, score / 20 * bm25_top)
-    return _payload_to_result(payload, score, pct, matched_by)
+    return _service_override("_payload_to_result", _payload_to_result)(payload, score, pct, matched_by)

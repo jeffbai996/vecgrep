@@ -189,11 +189,13 @@ class _ReadExploreMixin(_ServiceMixinHost):
 
         with self.locks.read(corpus_name, timeout=self._search_admission_timeout()):
             corpus = self.registry.get(corpus_name, include_sources=False)
+            withheld_fn = _service_override("is_withheld", is_withheld)
+            expired_fn = _service_override("is_expired", is_expired)
             matched_records: list[dict] = []
             for rec in self._explorer_records_for(corpus.name):
                 source_id = str(rec.get("source_id") or "")
                 meta = rec.get("metadata") or {}
-                if is_withheld(meta, include_retired=include_retired) or _service_override("is_expired", is_expired)(meta):
+                if withheld_fn(meta, include_retired=include_retired) or expired_fn(meta):
                     continue
                 if channel is not None:
                     have = str(meta.get("channel", "")).strip().strip("\"'")
@@ -307,7 +309,10 @@ class _ReadExploreMixin(_ServiceMixinHost):
             if qdrant_payload is not None:
                 payload = qdrant_payload
             meta = payload.get("metadata", {}) or {}
-            if is_withheld(meta, include_retired=include_retired) or _service_override("is_expired", is_expired)(meta):
+            if (
+                _service_override("is_withheld", is_withheld)(meta, include_retired=include_retired)
+                or _service_override("is_expired", is_expired)(meta)
+            ):
                 return None
             # Whole document, not the hit's chunk — resolved from the carrier.
             source_text = self._source_text_for(corpus.name, source_id)
@@ -338,7 +343,7 @@ class _ReadExploreMixin(_ServiceMixinHost):
                 else None
             )
         except Exception as exc:  # noqa: BLE001 -- Provider failures are propagated or reported here without stranding concurrent corpus work.
-            logger.warning(
+            _service_override("logger", logger).warning(
                 "explorer catalog read failed for %s: %s", corpus.name, exc
             )
             records = None
@@ -359,7 +364,7 @@ class _ReadExploreMixin(_ServiceMixinHost):
             try:
                 self.explorer_store.replace(corpus.name, records, generation)
             except Exception as exc:  # noqa: BLE001 -- Provider failures are propagated or reported here without stranding concurrent corpus work.
-                logger.warning(
+                _service_override("logger", logger).warning(
                     "explorer catalog backfill persist failed for %s: %s",
                     corpus.name,
                     exc,
@@ -367,15 +372,20 @@ class _ReadExploreMixin(_ServiceMixinHost):
         return records
 
     def _discovery_records(self, corpus_name: str) -> list[dict]:
-        return [record for record in self._explorer_records_for(corpus_name)
-                if not is_withheld(record.get("metadata"))
-                and not _service_override("is_expired", is_expired)(record.get("metadata"))]
+        withheld_fn = _service_override("is_withheld", is_withheld)
+        expired_fn = _service_override("is_expired", is_expired)
+        return [
+            record
+            for record in self._explorer_records_for(corpus_name)
+            if not withheld_fn(record.get("metadata"))
+            and not expired_fn(record.get("metadata"))
+        ]
 
     def _explorer_catalog_for(self, corpus_name: str) -> ExplorerCatalog:
         corpus = self.registry.get(corpus_name, include_sources=False)
         generation = self._explorer_generation(corpus)
-        is_priv = private_audience()
-        now = time.time()
+        is_priv = _service_override("private_audience", private_audience)()
+        now = _service_override("time", time).time()
         with self._explorer_cache_lock:
             cached = self._explorer_cache.get(corpus.name)
             if cached is not None and cached[0] == generation:
@@ -390,8 +400,9 @@ class _ReadExploreMixin(_ServiceMixinHost):
         records = self._discovery_records(corpus.name)
         catalog = build_catalog(records)
         earliest_expiry: float | None = None
+        expires_at_fn = _service_override("expires_at_of", expires_at_of)
         for rec_entry in catalog.entries:
-            exp = expires_at_of(rec_entry.metadata)
+            exp = expires_at_fn(rec_entry.metadata)
             if exp is not None:
                 exp_ts = exp.timestamp()
                 if exp_ts > now and (earliest_expiry is None or exp_ts < earliest_expiry):
@@ -419,7 +430,7 @@ class _ReadExploreMixin(_ServiceMixinHost):
         try:
             self.explorer_store.drop(corpus_name)
         except Exception as exc:  # noqa: BLE001 -- Provider failures are propagated or reported here without stranding concurrent corpus work.
-            logger.warning(
+            _service_override("logger", logger).warning(
                 "explorer catalog drop failed for %s: %s", corpus_name, exc
             )
 
@@ -485,10 +496,13 @@ class _ReadExploreMixin(_ServiceMixinHost):
         with self.locks.read(corpus_name, timeout=self._search_admission_timeout()):
             corpus = self.registry.get(corpus_name, include_sources=False)
             collection = _collection_for(corpus.name)
+            withheld_fn = _service_override("is_withheld", is_withheld)
+            expired_fn = _service_override("is_expired", is_expired)
+            hit_to_result_fn = _service_override("_hit_to_result", _hit_to_result)
             seed_payload = self.store.get_by_id(collection, chunk_id)
             if seed_payload is not None and (
-                is_withheld(seed_payload.get("metadata"))
-                or _service_override("is_expired", is_expired)(seed_payload.get("metadata"))
+                withheld_fn(seed_payload.get("metadata"))
+                or expired_fn(seed_payload.get("metadata"))
             ):
                 raise CorpusError(
                     f"chunk '{chunk_id}' not found in corpus '{corpus_name}'"
@@ -502,9 +516,12 @@ class _ReadExploreMixin(_ServiceMixinHost):
             hits = self.store.search(collection, vector, top_k * 3 + 1, query_filter=query_filter)
             results: list[SearchResult] = []
             for h in hits:
-                r = _hit_to_result(h, ["vector"], model=corpus.embed_model)
-                if (r.chunk_id == chunk_id or _service_override("is_expired", is_expired)(r.metadata)
-                        or is_withheld(r.metadata)):
+                r = hit_to_result_fn(h, ["vector"], model=corpus.embed_model)
+                if (
+                    r.chunk_id == chunk_id
+                    or expired_fn(r.metadata)
+                    or withheld_fn(r.metadata)
+                ):
                     continue
                 results.append(r)
             return dedup_near_duplicates(results)[:top_k]
@@ -627,8 +644,10 @@ class _ReadExploreMixin(_ServiceMixinHost):
             last_ts: float | None = None
             compact_samples: list[tuple[str, int, str]] = []
             if not invalid_window:
+                withheld_fn = _service_override("is_withheld", is_withheld)
+                expired_fn = _service_override("is_expired", is_expired)
                 for p in self.bm25.iter_payloads(corpus.name):
-                    if is_withheld(p.get("metadata")) or _service_override("is_expired", is_expired)(p.get("metadata")):
+                    if withheld_fn(p.get("metadata")) or expired_fn(p.get("metadata")):
                         continue
                     doc_ts = p.get("doc_timestamp")
                     if has_window:
@@ -744,7 +763,12 @@ class _ReadExploreMixin(_ServiceMixinHost):
                 payload = self.bm25.get_by_id(corpus.name, chunk_id)
             if payload is None:
                 return None
-            if is_withheld(payload.get("metadata"), include_retired=include_retired) or _service_override("is_expired", is_expired)(payload.get("metadata")):
+            if (
+                _service_override("is_withheld", is_withheld)(
+                    payload.get("metadata"), include_retired=include_retired
+                )
+                or _service_override("is_expired", is_expired)(payload.get("metadata"))
+            ):
                 return None
             chunk_start = int(payload.get("chunk_start", 0))
             chunk_end = int(payload.get("chunk_end", 0))
@@ -784,7 +808,7 @@ class _ReadExploreMixin(_ServiceMixinHost):
             corpus.sources = [sid for sid in corpus.sources if sid in visible]
             corpus.source_hashes = {sid: h for sid, h in corpus.source_hashes.items()
                                     if sid in visible}
-            if not private_audience():
+            if not _service_override("private_audience", private_audience)():
                 corpus.doc_count = len(entries)
                 corpus.chunk_count = sum(entry.chunk_count for entry in entries)
             return corpus

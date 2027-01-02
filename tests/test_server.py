@@ -590,3 +590,90 @@ def test_the_real_server_offloads_every_registered_tool(monkeypatch) -> None:
     tools = created[-1]._tool_manager.list_tools()
     assert tools
     assert all(t.is_async for t in tools)
+
+
+def test_server_overrides_propagate_across_carved_mcp_modules(
+    monkeypatch, tmp_path
+) -> None:
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from vecgrep.backend.service import VecgrepService
+
+    # 1. _write_dir override applies uniformly to write, edit, write_temp, renew_temp.
+    svc = VecgrepService(ephemeral=True)
+    custom_root = tmp_path / "custom_write_root"
+    monkeypatch.setattr(mcp_server, "_svc", lambda: svc)
+    monkeypatch.setattr(mcp_server, "_write_dir", lambda corpus: custom_root / corpus)
+    monkeypatch.setenv("VECGREP_DIRECT_WRITE_CORPUS", "notes")
+    monkeypatch.setenv("VECGREP_TEMP_CORPUS", "ephemeral_notes")
+    monkeypatch.delenv("VECGREP_WRITETHROUGH_NOTES", raising=False)
+
+    created = json.loads(mcp_server._run_direct_write("initial body text", title="First"))
+    assert created.get("committed") is True, created
+    doc_path = Path(created["path"])
+    assert doc_path.parent == custom_root / "notes"
+    assert doc_path.exists()
+
+    edited = json.loads(
+        mcp_server._run_direct_edit(
+            created["doc_id"], old_str="initial", new_str="updated"
+        )
+    )
+    assert edited.get("committed") is True, edited
+    assert Path(edited["path"]) == doc_path
+    assert "updated body text" in doc_path.read_text(encoding="utf-8")
+
+    temp_created = json.loads(mcp_server._run_temp_write("temp fact", expires="2d"))
+    assert temp_created.get("committed") is True, temp_created
+    temp_path = Path(temp_created["path"])
+    assert temp_path.parent == custom_root / "ephemeral_notes"
+    assert temp_path.exists()
+
+    temp_renewed = json.loads(
+        mcp_server._run_temp_renew(temp_created["doc_id"], expires="3d")
+    )
+    assert temp_renewed.get("renewed") is True, temp_renewed
+
+    # 2. BATCH_READ_TOOLS override is honored by _run_batch_read.
+    monkeypatch.setattr(mcp_server, "BATCH_READ_TOOLS", ("search",))
+    rejected = json.loads(
+        mcp_server._run_batch_read([{"tool": "browse", "arguments": {"corpus": "notes"}}])
+    )
+    assert "not allowed in batch_read" in rejected["error"]
+
+    # 3. RERANK_AUTO_MIN_POINTS override drives _should_rerank and _should_budget.
+    fake_svc = SimpleNamespace(
+        list_corpora=lambda: [SimpleNamespace(name="small", chunk_count=6)]
+    )
+    monkeypatch.setattr(mcp_server, "RERANK_AUTO_MIN_POINTS", 5)
+    assert mcp_server._should_rerank(fake_svc, {"corpus": "small"}) is True
+    assert mcp_server._should_rerank(fake_svc, {}) is True
+    assert mcp_server._should_budget(fake_svc, {"corpus": "small"}) is True
+    monkeypatch.setattr(mcp_server, "RERANK_AUTO_MIN_POINTS", 10)
+    assert mcp_server._should_rerank(fake_svc, {"corpus": "small"}) is False
+    assert mcp_server._should_budget(fake_svc, {"corpus": "small"}) is False
+
+    # 4. MCP_GATE_SLOTS / MCP_READ_GATE_SLOTS overrides apply in _offload_sync_tools.
+    monkeypatch.delenv("VECGREP_MCP_GATE_SLOTS", raising=False)
+    monkeypatch.delenv("VECGREP_MCP_READ_GATE_SLOTS", raising=False)
+    monkeypatch.setattr(mcp_server, "MCP_GATE_SLOTS", 2)
+    monkeypatch.setattr(mcp_server, "MCP_READ_GATE_SLOTS", 2)
+    monkeypatch.setattr(mcp_server, "MCP_GATE_WAIT_S", 2.0)
+    fmcp = _patched()
+    both_entered = threading.Barrier(2, timeout=1.5)
+
+    @fmcp.tool(description="concurrent write slot probe")
+    def probe_write() -> str:
+        both_entered.wait()
+        return "ok"
+
+    async def _run_pair():
+        return await asyncio.gather(
+            _call(fmcp, "probe_write"),
+            _call(fmcp, "probe_write"),
+        )
+
+    assert asyncio.run(_run_pair()) == ["ok", "ok"]
+

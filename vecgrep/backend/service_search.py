@@ -212,7 +212,7 @@ class _SearchMixin(_ServiceMixinHost):
         # itself never silently clips the requested breadth.
         per_corpus_k = max(_service_override("CANDIDATE_POOL", CANDIDATE_POOL), top_k)
 
-        is_priv = private_audience()
+        is_priv = _service_override("private_audience", private_audience)()
         user_filters = list(filters or [])
         has_explicit_status = any(
             f.removeprefix("-").startswith("meta.status=") for f in user_filters
@@ -710,7 +710,7 @@ class _SearchMixin(_ServiceMixinHost):
         # score at this point; _apply_rerank overwrites it below, which is
         # precisely why the tail has to be split off BEFORE that happens.
         tail: list[SearchResult] = []
-        limit = _rerank_pool_limit(pool)
+        limit = _service_override("_rerank_pool_limit", _rerank_pool_limit)(pool)
         if 0 < limit < len(candidates):
             ordered = sorted(
                 candidates,
@@ -951,7 +951,11 @@ class _SearchMixin(_ServiceMixinHost):
             )
         )
 
-        is_priv = timer.is_priv if timer.is_priv is not None else private_audience()
+        is_priv = (
+            timer.is_priv
+            if timer.is_priv is not None
+            else _service_override("private_audience", private_audience)()
+        )
         allow_retired = bool(timer.allow_retired) and is_priv
         can_skip_payload_filter = is_priv and (
             allow_retired or "meta.status=active" in (effective_filters or ())
@@ -1009,7 +1013,7 @@ class _SearchMixin(_ServiceMixinHost):
         # below the floor; they compete on calibrated confidence, and the
         # scope-level abstention still drops everything when all are weak.
         floor_slack = (
-            MERGED_SCOPE_FLOOR_SLACK
+            _service_override("MERGED_SCOPE_FLOOR_SLACK", MERGED_SCOPE_FLOOR_SLACK)
             if mode == "hybrid" and timer.defer_abstention and not literal_query
             else 0.0
         )
@@ -1313,8 +1317,9 @@ class _SearchMixin(_ServiceMixinHost):
                 scored_vec.append((weighted, rank, h))
             scored_vec.sort(key=lambda item: item[0], reverse=True)
             out: list[SearchResult] = []
+            hit_to_result_fn = _service_override("_hit_to_result", _hit_to_result)
             for weighted, rank, h in scored_vec[:top_k]:
-                r = _hit_to_result(h, ["vector"], model=corpus.embed_model)
+                r = hit_to_result_fn(h, ["vector"], model=corpus.embed_model)
                 # Always include raw vector_cosine + rank so the UI can
                 # re-derive display % under user-tuned calibration without
                 # re-querying. Cheap, never sensitive.
@@ -1341,10 +1346,11 @@ class _SearchMixin(_ServiceMixinHost):
                 if "context_before" not in payload
             ]
             hydrated = self.store.get_many_by_id(collection, missing) if missing else {}
+            bm25_to_result_fn = _service_override("_bm25_to_result", _bm25_to_result)
             for weighted, _dboost, rank, cid, score, payload in selected:
                 if "context_before" not in payload:
                     payload = hydrated.get(cid) or payload
-                r = _bm25_to_result(corpus.name, cid, score, payload, ["bm25"], max_score=max_score)
+                r = bm25_to_result_fn(corpus.name, cid, score, payload, ["bm25"], max_score=max_score)
                 r.score = weighted
                 r.explain = {
                     "bm25_score": float(score),
@@ -1368,6 +1374,7 @@ class _SearchMixin(_ServiceMixinHost):
         bm25_rank_by_id: dict[str, int] = {}
 
         cal_center, cal_slope = _service_override("_calibration_for", _calibration_for)(corpus.embed_model)
+        cosine_to_pct_fn = _service_override("_cosine_to_pct", _cosine_to_pct)
         max_vec_pct = 0.0
         max_vec_logit = -60.0
         vec_pct_by_id: dict[str, float] = {}
@@ -1380,7 +1387,7 @@ class _SearchMixin(_ServiceMixinHost):
             vec_cids.append(cid)
             cos_clamped = max(-1.0, min(1.0, float(hit.score)))
             vec_logit = cal_slope * (cos_clamped - cal_center)
-            vec_pct = _cosine_to_pct(hit.score, center=cal_center, slope=cal_slope)
+            vec_pct = cosine_to_pct_fn(hit.score, center=cal_center, slope=cal_slope)
             if vec_pct > max_vec_pct:
                 max_vec_pct = vec_pct
             if vec_logit > max_vec_logit:
@@ -1404,7 +1411,7 @@ class _SearchMixin(_ServiceMixinHost):
             not vector_failed
             and (
                 corpus.embed_backend != "stub"
-                or _is_calibrated_model(corpus.embed_model)
+                or _service_override("_is_calibrated_model", _is_calibrated_model)(corpus.embed_model)
             )
             and _service_override("_cosine_floor", _cosine_floor)(corpus.embed_model) > 0.0
             and not literal_query
@@ -1414,6 +1421,7 @@ class _SearchMixin(_ServiceMixinHost):
         # carry one of its literal codes; otherwise it is incidental overlap.
         # With the dense channel down, BM25 is the only evidence: keep it all.
         required_terms = 0 if vector_failed else min_should_match(len(unique_q), unique_q)
+        relevance_related_pct = _service_override("RELEVANCE_RELATED_PCT", RELEVANCE_RELATED_PCT)
         has_lexical_evidence = False
         has_joint_evidence = False
         bm25_eff_cov_by_id: dict[str, float] = {}
@@ -1435,7 +1443,7 @@ class _SearchMixin(_ServiceMixinHost):
                 continue
             if eff_cov >= BM25_LONG_QUERY_COVERAGE or has_exact_lit:
                 has_lexical_evidence = True
-            if meets_minimum and vec_pct_by_id.get(cid, 0.0) >= RELEVANCE_RELATED_PCT:
+            if meets_minimum and vec_pct_by_id.get(cid, 0.0) >= relevance_related_pct:
                 has_joint_evidence = True
             kept_bm25_rank += 1
             sources.setdefault(cid, []).append("bm25")
@@ -1452,7 +1460,7 @@ class _SearchMixin(_ServiceMixinHost):
             for cid in vec_cids:
                 if cid in bm25_score_by_id:
                     continue
-                if vec_pct_by_id.get(cid, 0.0) < RELEVANCE_RELATED_PCT:
+                if vec_pct_by_id.get(cid, 0.0) < relevance_related_pct:
                     continue
                 pl = payloads_by_id[cid]
                 n_exact, n_morph, eff_cov = _coverage_for(cid, pl)
@@ -1476,7 +1484,7 @@ class _SearchMixin(_ServiceMixinHost):
         # meets the lexical minimum. Strong lexical or semantic matches can
         # still stand alone, including paraphrases with no words in common.
         needs_support = gate_lexical and required_terms > 0 and not has_joint_evidence
-        dense_threshold = 50.0 if needs_support else RELEVANCE_RELATED_PCT
+        dense_threshold = 50.0 if needs_support else relevance_related_pct
         if (
             not vector_failed
             and _service_override("_cosine_floor", _cosine_floor)(corpus.embed_model) > 0.0
@@ -1511,6 +1519,7 @@ class _SearchMixin(_ServiceMixinHost):
         # `rrf[cid]` before applying recency decay so
         # `score == explain["rrf"] * explain["decay"]` holds.
         # A definition of the queried symbol outranks lines that only mention it.
+        hybrid_rrf_fn = _service_override("_hybrid_rrf_score", _hybrid_rrf_score)
         for cid, pl in payloads_by_id.items():
             # Under dense-gated NL fusion, proximity only scales the gated BM25
             # term, so skip tokenizing vector-only chunks.
@@ -1522,7 +1531,7 @@ class _SearchMixin(_ServiceMixinHost):
             lit_boost = _lit_boost_for(pl)
             vr_one = vector_rank_by_id.get(cid)
             br_one = bm25_rank_by_id.get(cid)
-            pre_decay = _hybrid_rrf_score(
+            pre_decay = hybrid_rrf_fn(
                 vec_pct=vec_pct_by_id.get(cid),
                 vec_logit=vec_logit_by_id.get(cid),
                 vec_rank=(vr_one - 1) if vr_one is not None else None,
@@ -1577,6 +1586,9 @@ class _SearchMixin(_ServiceMixinHost):
         # at BM25_DISPLAY_TOP (below 40%) and weaker BM25 hits taper toward
         # BM25_DISPLAY_FLOOR. The raw fused RRF score is unchanged for ranking.
 
+        bm25_floor = _service_override("BM25_DISPLAY_FLOOR", BM25_DISPLAY_FLOOR)
+        bm25_top = _service_override("BM25_DISPLAY_TOP", BM25_DISPLAY_TOP)
+        payload_to_result_fn = _service_override("_payload_to_result", _payload_to_result)
         out = []
         for cid, fused_score in fused:
             payload = payloads_by_id[cid]
@@ -1607,7 +1619,7 @@ class _SearchMixin(_ServiceMixinHost):
             bm_pct = None
             if max_bm25 > 0 and cid in bm25_score_by_id:
                 ratio = bm25_score_by_id[cid] / max_bm25
-                bm_pct = BM25_DISPLAY_FLOOR + (BM25_DISPLAY_TOP - BM25_DISPLAY_FLOOR) * ratio
+                bm_pct = bm25_floor + (bm25_top - bm25_floor) * ratio
             if cos_pct is not None:
                 pct = cos_pct
             elif bm_pct is not None:
@@ -1615,8 +1627,8 @@ class _SearchMixin(_ServiceMixinHost):
             else:
                 # Should not happen — fused candidate must come from at
                 # least one retriever. Defensive fallback at the floor.
-                pct = BM25_DISPLAY_FLOOR
-            r = _payload_to_result(
+                pct = bm25_floor
+            r = payload_to_result_fn(
                 payload,
                 fused_score,
                 pct,

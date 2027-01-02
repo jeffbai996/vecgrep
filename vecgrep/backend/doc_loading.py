@@ -118,10 +118,11 @@ def _expand(
                 failed.append(f"Could not read {path.name}")
 
         walked = False
+        ignored_walk_dirs = _service_override("_IGNORED_WALK_DIRS", _IGNORED_WALK_DIRS)
         for root, dirs, files in os.walk(p, onerror=incomplete):
             walked = True
             root_path = Path(root)
-            dirs[:] = sorted(d for d in dirs if d not in _IGNORED_WALK_DIRS and root_path / d != excluded)
+            dirs[:] = sorted(d for d in dirs if d not in ignored_walk_dirs and root_path / d != excluded)
             if inventory is not None:
                 current = walk_root / root_path.relative_to(p)
                 for name in files:
@@ -143,7 +144,7 @@ def _expand(
             # files in intentionally unvisited subtrees are checked by stat.
             if not walked or any(
                 path.is_relative_to(walk_root)
-                and not _IGNORED_WALK_DIRS.intersection(path.relative_to(walk_root).parts[:-1])
+                and not ignored_walk_dirs.intersection(path.relative_to(walk_root).parts[:-1])
                 and not any(d.is_symlink() for d in path.parents if d.is_relative_to(walk_root))
                 and not (excluded is not None and exclude_dir is not None and path.is_relative_to(exclude_dir))
                 for path in inventory.present

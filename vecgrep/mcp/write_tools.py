@@ -75,7 +75,7 @@ def _corpus_doc_dir(corpus: str, doc_id: str | None = None):
     per-corpus hardcoding. Falls back to the write dir when there are no sources
     (a brand-new write-only corpus)."""
     from pathlib import Path
-    wd = _write_dir(corpus)
+    wd = _server_attr("_write_dir", _write_dir)(corpus)
     if doc_id and (wd / f"{doc_id}.md").is_file():
         return wd
     try:
@@ -115,7 +115,7 @@ def _doc_body(corpus: str, doc_id: str) -> str | None:
     _P.validate_edit_id(doc_id)
     try:
         path = _server_attr("_direct_edit_target", _direct_edit_target)(_server_attr("_corpus_doc_dir", _corpus_doc_dir)(corpus, doc_id), doc_id)
-        text = _read_nofollow(path)
+        text = _server_attr("_read_nofollow", _read_nofollow)(path)
     except FileNotFoundError:
         return None
     # Strip a leading frontmatter block the same way parse_frontmatter detects
@@ -148,7 +148,7 @@ def _finalize_proposal(
     pr, corpus: str, status_action: str, prefix: dict[str, Any] | None = None, **extra: Any
 ) -> str:
     """Persist a pending proposal, fire the operator hook, and render its JSON reply."""
-    _pending_store().put(pr)
+    _server_attr("_pending_store", _pending_store)().put(pr)
     preview_chars = _server_attr('PROPOSE_PREVIEW_CHARS', PROPOSE_PREVIEW_CHARS)
     preview = (
         pr.rendered
@@ -197,7 +197,7 @@ def _run_propose(corpus: str, content: str | None, edit_id: str | None = None,
     # Enforce the wall at the TOOL boundary, BEFORE creating any directory or
     # pending proposal: the corpus must be agent-writable, and the content must
     # be within the size cap. A rejected proposal leaves nothing on disk.
-    allowed = _allowed_propose_corpora()
+    allowed = _server_attr("_allowed_propose_corpora", _allowed_propose_corpora)()
     if corpus not in allowed:
         return json.dumps({"error": (
             f"corpus {corpus!r} is not agent-writable (default-deny). "
@@ -208,7 +208,7 @@ def _run_propose(corpus: str, content: str | None, edit_id: str | None = None,
     def _load_existing_body(verb: str) -> tuple[str | None, str | None]:
         assert edit_id is not None
         try:
-            existing = _doc_body(corpus, edit_id)
+            existing = _server_attr("_doc_body", _doc_body)(corpus, edit_id)
         except AdapterError as exc:
             return None, json.dumps({"error": f"invalid frontmatter: {exc}"})
         except (OSError, ValueError) as exc:
@@ -240,7 +240,7 @@ def _run_propose(corpus: str, content: str | None, edit_id: str | None = None,
             return err
         assert body is not None
         try:
-            content = _apply_patch(body, old_str, new_str)
+            content = _server_attr("_apply_patch", _apply_patch)(body, old_str, new_str)
         except ValueError as e:
             return json.dumps({"error": str(e)})
     elif content is None:
@@ -271,7 +271,11 @@ def _run_propose(corpus: str, content: str | None, edit_id: str | None = None,
     # An EDIT validates its target against where the corpus's docs actually live
     # (a mirror corpus keeps them in its source dir, not the write dir); a NEW
     # write picks its next id from the write dir.
-    corpus_dir = _corpus_doc_dir(corpus, edit_id) if edit_id else _write_dir(corpus)
+    corpus_dir = (
+        _server_attr("_corpus_doc_dir", _corpus_doc_dir)(corpus, edit_id)
+        if edit_id
+        else _server_attr("_write_dir", _write_dir)(corpus)
+    )
     corpus_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         corpus_dir.chmod(0o700)
@@ -291,8 +295,14 @@ def _run_propose(corpus: str, content: str | None, edit_id: str | None = None,
     except _P.ProposalError as e:
         return json.dumps({"error": str(e)})
     from ..backend.write.change_diff import change_diff
-    previous = body if is_patch else (_doc_body(corpus, edit_id) or "") if edit_id else ""
-    return _finalize_proposal(
+    previous = (
+        body
+        if is_patch
+        else (_server_attr("_doc_body", _doc_body)(corpus, edit_id) or "")
+        if edit_id
+        else ""
+    )
+    return _server_attr("_finalize_proposal", _finalize_proposal)(
         pr,
         corpus,
         "write it",
@@ -313,20 +323,20 @@ def _run_propose_delete(corpus: str, delete_id: str,
     if denied:
         return denied
 
-    allowed = _allowed_propose_corpora()
+    allowed = _server_attr("_allowed_propose_corpora", _allowed_propose_corpora)()
     if corpus not in allowed:
         return json.dumps({"error": (
             f"corpus {corpus!r} is not agent-writable (default-deny). "
             f"Allowed: {sorted(allowed)}. An operator widens this with "
             f"VECGREP_PROPOSE_ALLOWED_CORPORA. This guard keeps an agent from "
             f"proposing a delete in a shared corpus.")})
-    corpus_dir = _corpus_doc_dir(corpus, delete_id)  # validate against real doc location
+    corpus_dir = _server_attr("_corpus_doc_dir", _corpus_doc_dir)(corpus, delete_id)  # validate against real doc location
     try:
         pr = _P.propose_delete(corpus, delete_id, corpus_dir,
                                meta={"origin": origin})
     except _P.ProposalError as e:
         return json.dumps({"error": str(e)})
-    return _finalize_proposal(pr, corpus, "delete it", is_delete=True)
+    return _server_attr("_finalize_proposal", _finalize_proposal)(pr, corpus, "delete it", is_delete=True)
 
 
 def _run_propose_merge(corpus: str, doc_ids: list, content: str,
@@ -339,7 +349,7 @@ def _run_propose_merge(corpus: str, doc_ids: list, content: str,
     if denied:
         return denied
 
-    allowed = _allowed_propose_corpora()
+    allowed = _server_attr("_allowed_propose_corpora", _allowed_propose_corpora)()
     if corpus not in allowed:
         return json.dumps({"error": (
             f"corpus {corpus!r} is not agent-writable (default-deny). "
@@ -354,7 +364,7 @@ def _run_propose_merge(corpus: str, doc_ids: list, content: str,
         return json.dumps({"error": (
             f"content is {n_bytes} bytes, over the {max_bytes}"
             f"-byte proposal cap.")})
-    corpus_dir = _corpus_doc_dir(corpus)
+    corpus_dir = _server_attr("_corpus_doc_dir", _corpus_doc_dir)(corpus)
     meta: dict[str, Any] = {"origin": "bot-suggested"}
     if tags:
         meta["tags"] = list(tags)
@@ -363,7 +373,7 @@ def _run_propose_merge(corpus: str, doc_ids: list, content: str,
                               meta=meta)
     except _P.ProposalError as e:
         return json.dumps({"error": str(e)})
-    return _finalize_proposal(pr, corpus, "merge", absorbs=pr.merge_absorbs)
+    return _server_attr("_finalize_proposal", _finalize_proposal)(pr, corpus, "merge", absorbs=pr.merge_absorbs)
 
 
 # ── Direct write: the ONE unconfirmed write surface ──────────────────────────
@@ -404,7 +414,7 @@ def _direct_write_rate_ok(corpus_dir) -> bool:
     cutoff = _t.time() - 3600
     recent = sum(1 for p in corpus_dir.glob("*.md")
                  if p.stat().st_mtime >= cutoff)
-    return recent < _direct_write_max_per_hour()
+    return recent < _server_attr("_direct_write_max_per_hour", _direct_write_max_per_hour)()
 
 
 def _run_direct_write(content: str, source_kind: str | None = None,
@@ -429,7 +439,7 @@ def _run_direct_write(content: str, source_kind: str | None = None,
     if denied:
         return denied
 
-    corpus = _direct_write_corpus()
+    corpus = _server_attr("_direct_write_corpus", _direct_write_corpus)()
     if not corpus:
         return json.dumps({"error": (
             "direct write is not enabled. An operator enables it for exactly one "
@@ -437,7 +447,7 @@ def _run_direct_write(content: str, source_kind: str | None = None,
             "instead — it works for any agent-writable corpus and lands after a "
             "human confirm.")})
 
-    conflict = _temp_corpus_conflict(corpus)
+    conflict = _server_attr("_temp_corpus_conflict", _temp_corpus_conflict)(corpus)
     if conflict:
         return conflict
 
@@ -458,12 +468,15 @@ def _run_direct_write(content: str, source_kind: str | None = None,
         return json.dumps({"error": "direct write needs non-empty content."})
 
     n_bytes = len(content.encode("utf-8"))
-    if n_bytes > _direct_write_max_bytes():
+    max_bytes = _server_attr("_direct_write_max_bytes", _direct_write_max_bytes)()
+    if n_bytes > max_bytes:
         return json.dumps({"error": (
-            f"content is {n_bytes} bytes, over the {_direct_write_max_bytes()}-byte "
+            f"content is {n_bytes} bytes, over the {max_bytes}-byte "
             f"direct-write cap. Split it, or use propose_write for a large entry.")})
 
-    return _commit_direct_write(corpus, content, title, source_kind, tags)
+    return _server_attr("_commit_direct_write", _commit_direct_write)(
+        corpus, content, title, source_kind, tags
+    )
 
 
 def _commit_direct_write(corpus: str, content: str, title: str | None,
@@ -474,10 +487,11 @@ def _commit_direct_write(corpus: str, content: str, title: str | None,
     svc = _get_svc()
     with svc.locks.write(corpus):
         svc._recover_corpus_locked(corpus)
-        corpus_dir = _write_dir(corpus)
-        if not _direct_write_rate_ok(corpus_dir):
+        corpus_dir = _server_attr("_write_dir", _write_dir)(corpus)
+        if not _server_attr("_direct_write_rate_ok", _direct_write_rate_ok)(corpus_dir):
+            max_per_hour = _server_attr("_direct_write_max_per_hour", _direct_write_max_per_hour)()
             return json.dumps({"error": (
-                f"rate cap reached ({_direct_write_max_per_hour()} direct writes/hour "
+                f"rate cap reached ({max_per_hour} direct writes/hour "
                 f"for {corpus!r}). This is runaway-loop protection; wait, or raise "
                 f"VECGREP_DIRECT_WRITE_MAX_PER_HOUR.")})
 
@@ -510,7 +524,7 @@ def _commit_direct_write(corpus: str, content: str, title: str | None,
         except _P.ProposalError as e:
             return json.dumps({"error": str(e)})
         target = corpus_dir / f"{doc_id}.md"
-        _atomic_write_private(target, rendered)
+        _server_attr("_atomic_write_private", _atomic_write_private)(target, rendered)
 
         # Embed immediately so the entry is searchable now -- the whole point is
         # "save this and be able to find it". Same incremental single-file index
@@ -553,7 +567,7 @@ def _temp_preflight(corpus: str | None) -> str | None:
         return json.dumps({"error": (
             "temp writes are not enabled. An operator enables them for one "
             "corpus with VECGREP_TEMP_CORPUS=<corpus>.")})
-    if corpus == _direct_write_corpus():
+    if corpus == _server_attr("_direct_write_corpus", _direct_write_corpus)():
         return json.dumps({"error": (
             f"corpus {corpus!r} is set as both the temp corpus and the direct "
             f"write corpus. Give VECGREP_TEMP_CORPUS its own corpus.")})
@@ -576,16 +590,17 @@ def _run_temp_write(content: str, expires: str | None,
     from ..backend.write.proposal import ProposalError
 
     corpus = _T.temp_corpus()
-    refused = _temp_preflight(corpus)
+    refused = _server_attr("_temp_preflight", _temp_preflight)(corpus)
     if refused:
         return refused
     assert corpus is not None
     if not content or not content.strip():
         return json.dumps({"error": "write_temp needs non-empty content."})
     n_bytes = len(content.encode("utf-8"))
-    if n_bytes > _direct_write_max_bytes():
+    max_bytes = _server_attr("_direct_write_max_bytes", _direct_write_max_bytes)()
+    if n_bytes > max_bytes:
         return json.dumps({"error": (
-            f"content is {n_bytes} bytes, over the {_direct_write_max_bytes()}-byte "
+            f"content is {n_bytes} bytes, over the {max_bytes}-byte "
             f"cap. Split it.")})
     try:
         at = _T.parse_expiry(expires)
@@ -595,8 +610,8 @@ def _run_temp_write(content: str, expires: str | None,
     extra = {"expires_at": at.isoformat()}
     if until and until.strip():
         extra["until"] = until.strip()
-    swept = _T.sweep_expired(_get_svc(), _write_dir(corpus))
-    result = json.loads(_commit_direct_write(
+    swept = _T.sweep_expired(_get_svc(), _server_attr("_write_dir", _write_dir)(corpus))
+    result = json.loads(_server_attr("_commit_direct_write", _commit_direct_write)(
         corpus, content, title, None, tags, extra_meta=extra))
     if "error" in result:
         return json.dumps(result)
@@ -615,7 +630,7 @@ def _run_temp_renew(doc_id: str, expires: str | None) -> str:
     from ..backend.write import temp as _T
 
     corpus = _T.temp_corpus()
-    refused = _temp_preflight(corpus)
+    refused = _server_attr("_temp_preflight", _temp_preflight)(corpus)
     if refused:
         return refused
     assert corpus is not None
@@ -633,7 +648,7 @@ def _run_temp_renew(doc_id: str, expires: str | None) -> str:
         svc._recover_corpus_locked(corpus)
         try:
             target = _server_attr("_direct_edit_target", _direct_edit_target)(_server_attr("_write_dir", _write_dir)(corpus), doc_id)
-            text = _read_nofollow(target)
+            text = _server_attr("_read_nofollow", _read_nofollow)(target)
         except (OSError, ValueError) as exc:
             if getattr(exc, "errno", None) == errno.ENOENT:
                 return json.dumps({"error": f"{doc_id!r} not found in the temp corpus."})
@@ -649,7 +664,7 @@ def _run_temp_renew(doc_id: str, expires: str | None) -> str:
             rendered = _P.render_doc(doc_id, _P._body_of(text), meta)
         except _P.ProposalError as e:
             return json.dumps({"error": str(e)})
-        _atomic_write_private(target, rendered)
+        _server_attr("_atomic_write_private", _atomic_write_private)(target, rendered)
         index_note = ""
         try:
             _index_corpus_file(svc, str(target), corpus)
@@ -686,7 +701,7 @@ def _run_direct_edit(doc_id: str, content: str | None = None,
     if denied:
         return denied
 
-    corpus = _direct_write_corpus()
+    corpus = _server_attr("_direct_write_corpus", _direct_write_corpus)()
     if not corpus:
         return json.dumps({"error": (
             "direct edit is not enabled. An operator enables it for exactly one "
@@ -694,7 +709,7 @@ def _run_direct_edit(doc_id: str, content: str | None = None,
             "instead — it works for any agent-writable corpus and lands after a "
             "human confirm.")})
 
-    conflict = _temp_corpus_conflict(corpus)
+    conflict = _server_attr("_temp_corpus_conflict", _temp_corpus_conflict)(corpus)
     if conflict:
         return conflict
 
@@ -716,7 +731,11 @@ def _run_direct_edit(doc_id: str, content: str | None = None,
         return json.dumps({"error": (
             "direct edit needs content (or old_str/new_str for a patch).")})
 
-    result=json.loads(_commit_direct_edit(corpus, doc_id, content, old_str, new_str, is_patch))
+    result = json.loads(
+        _server_attr("_commit_direct_edit", _commit_direct_edit)(
+            corpus, doc_id, content, old_str, new_str, is_patch
+        )
+    )
     if result.get('committed') and change_summary:result['change_summary']=change_summary.strip()
     return json.dumps(result)
 
@@ -735,7 +754,7 @@ def _commit_direct_edit(corpus: str, doc_id: str, content: str | None,
         # old lexical join accepted ../../ paths and followed symlinks.
         try:
             target = _server_attr("_direct_edit_target", _direct_edit_target)(_server_attr("_write_dir", _write_dir)(corpus), doc_id)
-            on_disk = _read_nofollow(target)
+            on_disk = _server_attr("_read_nofollow", _read_nofollow)(target)
         except (OSError, ValueError) as exc:
             import errno
             reason = "not found" if getattr(exc, "errno", None) == errno.ENOENT else str(exc)
@@ -765,7 +784,7 @@ def _commit_direct_edit(corpus: str, doc_id: str, content: str | None,
             if old_str is None or new_str is None:
                 return json.dumps({"error": "patch mode needs both old_str and new_str."})
             try:
-                new_body = _apply_patch(body, old_str, new_str)
+                new_body = _server_attr("_apply_patch", _apply_patch)(body, old_str, new_str)
             except ValueError as e:
                 return json.dumps({"error": str(e)})
         else:
@@ -774,9 +793,10 @@ def _commit_direct_edit(corpus: str, doc_id: str, content: str | None,
             new_body = content
 
         n_bytes = len(new_body.encode("utf-8"))
-        if n_bytes > _direct_write_max_bytes():
+        max_bytes = _server_attr("_direct_write_max_bytes", _direct_write_max_bytes)()
+        if n_bytes > max_bytes:
             return json.dumps({"error": (
-                f"result is {n_bytes} bytes, over the {_direct_write_max_bytes()}-byte "
+                f"result is {n_bytes} bytes, over the {max_bytes}-byte "
                 f"direct-write cap.")})
 
         # Preserve the existing frontmatter, swap only the body, and record that
@@ -796,8 +816,9 @@ def _commit_direct_edit(corpus: str, doc_id: str, content: str | None,
         # don't clobber each other's history.
         import time as _t
         bak = target.with_suffix(f".md.bak-{_t.time_ns()}")
-        _atomic_write_private(bak, on_disk)
-        _atomic_write_private(target, rendered)
+        atomic_write_fn = _server_attr("_atomic_write_private", _atomic_write_private)
+        atomic_write_fn(bak, on_disk)
+        atomic_write_fn(target, rendered)
 
         index_note = ""
         try:
@@ -887,13 +908,13 @@ def _retire_preflight() -> tuple[str | None, str | None]:
     denied = _call_require_remote_scope("propose")
     if denied:
         return None, denied
-    corpus = _direct_write_corpus()
+    corpus = _server_attr("_direct_write_corpus", _direct_write_corpus)()
     if not corpus:
         return None, json.dumps({"error": (
             "retire is not enabled. An operator enables it, with direct write "
             "and edit, for one corpus with VECGREP_DIRECT_WRITE_CORPUS=<corpus>. "
             "Use propose_delete instead.")})
-    conflict = _temp_corpus_conflict(corpus)
+    conflict = _server_attr("_temp_corpus_conflict", _temp_corpus_conflict)(corpus)
     if conflict:
         return None, conflict
     from ..backend.write.confirm import _writethrough_cmd
@@ -915,7 +936,7 @@ def _load_direct_doc(svc, corpus: str, doc_id: str):
     svc._recover_corpus_locked(corpus)
     try:
         target = _server_attr("_direct_edit_target", _direct_edit_target)(_server_attr("_write_dir", _write_dir)(corpus), doc_id)
-        text = _read_nofollow(target)
+        text = _server_attr("_read_nofollow", _read_nofollow)(target)
     except (OSError, ValueError) as exc:
         reason = "not found" if getattr(exc, "errno", None) == errno.ENOENT else str(exc)
         return json.dumps({"error": (
@@ -937,7 +958,9 @@ def _save_direct_doc(svc, corpus: str, target, doc_id: str, text: str,
     for the response when the index could not be refreshed."""
     from ..backend.write import proposal as _P
 
-    _atomic_write_private(target, _P.render_doc(doc_id, _P._body_of(text), meta))
+    _server_attr("_atomic_write_private", _atomic_write_private)(
+        target, _P.render_doc(doc_id, _P._body_of(text), meta)
+    )
     try:
         _index_corpus_file(svc, str(target), corpus)
     except Exception as e:  # noqa: BLE001 - the file on disk is the truth
@@ -952,14 +975,14 @@ def _run_retire(doc_id: str, reason: str | None,
     from ..backend.write import retire as _R
     from ..backend.write.proposal import ProposalError
 
-    corpus, refused = _retire_preflight()
+    corpus, refused = _server_attr("_retire_preflight", _retire_preflight)()
     if refused:
         return refused
     assert corpus is not None
     svc = _get_svc()
-    swept = _R.sweep_retired(svc, _write_dir(corpus))
+    swept = _R.sweep_retired(svc, _server_attr("_write_dir", _write_dir)(corpus))
     with svc.locks.write(corpus):
-        loaded = _load_direct_doc(svc, corpus, doc_id)
+        loaded = _server_attr("_load_direct_doc", _load_direct_doc)(svc, corpus, doc_id)
         if isinstance(loaded, str):
             return loaded
         target, text, meta = loaded
@@ -969,16 +992,19 @@ def _run_retire(doc_id: str, reason: str | None,
                 "retired_at": meta.get("retired_at"), "swept": len(swept),
                 "status": "already retired; nothing changed",
             })
-        if not _direct_write_rate_ok(target.parent):
+        if not _server_attr("_direct_write_rate_ok", _direct_write_rate_ok)(target.parent):
+            max_per_hour = _server_attr("_direct_write_max_per_hour", _direct_write_max_per_hour)()
             return json.dumps({"error": (
-                f"rate cap reached ({_direct_write_max_per_hour()} direct writes/hour "
+                f"rate cap reached ({max_per_hour} direct writes/hour "
                 f"into {corpus!r}). Nothing was retired. Raise it with "
                 f"VECGREP_DIRECT_WRITE_MAX_PER_HOUR.")})
         try:
             new_meta = _R.retire_meta(meta, reason, superseded_by)
         except ProposalError as e:
             return json.dumps({"error": str(e)})
-        note = _save_direct_doc(svc, corpus, target, doc_id, text, new_meta)
+        note = _server_attr("_save_direct_doc", _save_direct_doc)(
+            svc, corpus, target, doc_id, text, new_meta
+        )
     at = _R.retired_at_of(new_meta)
     assert at is not None
     return json.dumps({
@@ -995,20 +1021,21 @@ def _run_unretire(doc_id: str) -> str:
     be available."""
     from ..backend.write import retire as _R
 
-    corpus, refused = _retire_preflight()
+    corpus, refused = _server_attr("_retire_preflight", _retire_preflight)()
     if refused:
         return refused
     assert corpus is not None
     svc = _get_svc()
     with svc.locks.write(corpus):
-        loaded = _load_direct_doc(svc, corpus, doc_id)
+        loaded = _server_attr("_load_direct_doc", _load_direct_doc)(svc, corpus, doc_id)
         if isinstance(loaded, str):
             return loaded
         target, text, meta = loaded
         if meta.get("status") != _R.RETIRED:
             return json.dumps({"error": f"{doc_id} is not retired. (Nothing was changed.)"})
-        note = _save_direct_doc(svc, corpus, target, doc_id, text,
-                                _R.unretire_meta(meta))
+        note = _server_attr("_save_direct_doc", _save_direct_doc)(
+            svc, corpus, target, doc_id, text, _R.unretire_meta(meta)
+        )
     return json.dumps({
         "unretired": True, "doc_id": doc_id, "corpus": corpus,
         "status": f"active; search returns it again{note}",

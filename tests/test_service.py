@@ -1511,3 +1511,102 @@ def test_prefetch_skipped_for_remote_store_url_and_bm25_replace_is_atomic(
     finally:
         sqlite_bm25.close_all()
         svc.bm25 = orig_bm25
+
+
+def test_service_overrides_propagate_across_carved_backend_modules(
+    svc, make_doc, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from vecgrep.backend import service as service_mod
+
+    # 1. _MODEL_CALIBRATION override keeps _is_calibrated_model and _calibration_for in sync.
+    monkeypatch.setattr(
+        service_mod,
+        "_MODEL_CALIBRATION",
+        {**service_mod._MODEL_CALIBRATION, "custom-stub-v1": (0.42, 15.0)},
+    )
+    assert service_mod._is_calibrated_model("custom-stub-v1") is True
+    assert service_mod._is_calibrated_model("custom-stub-v1:fast") is True
+    assert service_mod._calibration_for("custom-stub-v1") == (0.42, 15.0)
+
+    # 2. CONTEXT_CHARS override drives both _chunk_context_fields and legacy _payload_to_result.
+    monkeypatch.setattr(service_mod, "CONTEXT_CHARS", 4)
+    ctx = service_mod._chunk_context_fields("0123456789ABCDEF", 6, 10)
+    assert ctx["context_before"] == "2345"
+    assert ctx["context_after"] == "ABCD"
+    legacy_res = service_mod._payload_to_result(
+        {
+            "source_text": "0123456789ABCDEF",
+            "text": "6789",
+            "chunk_start": 6,
+            "chunk_end": 10,
+            "corpus": "notes",
+            "source_id": "doc.md",
+            "chunk_index": 0,
+        },
+        score=0.5,
+        pct=50.0,
+        matched_by=["vector"],
+    )
+    assert legacy_res.context_before == "2345"
+    assert legacy_res.context_after == "ABCD"
+
+    # 3. time, logger, is_withheld, _hybrid_rrf_score, and BM25_DISPLAY_* overrides propagate.
+    fake_now = [1_700_000_123.0]
+    fake_clock = SimpleNamespace(
+        time=lambda: fake_now[0],
+        monotonic=lambda: fake_now[0],
+        sleep=lambda _s: None,
+    )
+    monkeypatch.setattr(service_mod, "time", fake_clock)
+    d1 = make_doc("alpha.md", "xylophone zebra quantum orchard notes")
+    svc.index(str(d1), "notes")
+    corpus = svc.registry.get("notes")
+    assert corpus.created_at == 1_700_000_123.0
+    assert corpus.updated_at == 1_700_000_123.0
+
+    # Logger override receives warning emitted from carved indexing/read/maintenance mixins.
+    warned: list[str] = []
+    fake_logger = SimpleNamespace(
+        warning=lambda msg, *a: warned.append(msg % a if a else msg),
+        info=lambda *_a, **_kw: None,
+        debug=lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(service_mod, "logger", fake_logger)
+    monkeypatch.setattr(
+        svc.explorer_store,
+        "drop",
+        lambda _name: (_ for _ in ()).throw(RuntimeError("drop boom")),
+    )
+    svc._drop_explorer_catalog("notes")
+    assert any("explorer catalog drop failed" in m for m in warned)
+
+    # _hybrid_rrf_score and BM25_DISPLAY_* overrides affect single-corpus hybrid search.
+    rrf_calls: list[dict] = []
+
+    def _spy_rrf(**kwargs):
+        rrf_calls.append(kwargs)
+        return 0.777
+
+    monkeypatch.setattr(service_mod, "_hybrid_rrf_score", _spy_rrf)
+    monkeypatch.setattr(service_mod, "BM25_DISPLAY_FLOOR", 11.0)
+    monkeypatch.setattr(service_mod, "BM25_DISPLAY_TOP", 33.0)
+    monkeypatch.setattr(svc.store, "search", lambda *_a, **_kw: [])
+    hits = svc.search("xylophone", "notes", mode="hybrid")
+    assert hits and rrf_calls
+    assert hits[0].similarity_pct == 33.0
+
+    # is_withheld override hides documents across service_read helpers.
+    monkeypatch.setattr(service_mod, "is_withheld", lambda *_a, **_kw: True)
+    assert svc.get_source("notes", str(d1)) is None
+    assert svc.browse("notes", source_path="*alpha*") == []
+    assert svc.summarize_corpus("notes")["chunks"] == 0
+
+    # time override drives explorer cache expiry in service_read and delete_source updated_at in service_maintenance.
+    monkeypatch.setattr(service_mod, "is_withheld", lambda *_a, **_kw: False)
+    fake_now[0] = 1_700_000_500.0
+    _ = svc._explorer_catalog_for("notes")
+    svc.delete_source("notes", str(d1))
+    assert svc.registry.get("notes").updated_at == 1_700_000_500.0
+

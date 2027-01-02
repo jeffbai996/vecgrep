@@ -117,8 +117,10 @@ def _offload_sync_tools(fmcp: Any, *, translate_errors: bool = False) -> None:
     import anyio
 
     register = fmcp.tool
+    gate_slots = _server_attr("MCP_GATE_SLOTS", MCP_GATE_SLOTS)
+    read_gate_slots = _server_attr("MCP_READ_GATE_SLOTS", MCP_READ_GATE_SLOTS)
     write_gate = anyio.Semaphore(
-        max(1, int(_os.environ.get("VECGREP_MCP_GATE_SLOTS", str(MCP_GATE_SLOTS))))
+        max(1, int(_os.environ.get("VECGREP_MCP_GATE_SLOTS", str(gate_slots))))
     )
     read_gate = anyio.Semaphore(
         max(
@@ -126,7 +128,7 @@ def _offload_sync_tools(fmcp: Any, *, translate_errors: bool = False) -> None:
             int(
                 _os.environ.get(
                     "VECGREP_MCP_READ_GATE_SLOTS",
-                    _os.environ.get("VECGREP_MCP_GATE_SLOTS", str(MCP_READ_GATE_SLOTS)),
+                    _os.environ.get("VECGREP_MCP_GATE_SLOTS", str(read_gate_slots)),
                 )
             ),
         )
@@ -140,7 +142,8 @@ def _offload_sync_tools(fmcp: Any, *, translate_errors: bool = False) -> None:
                 return decorate(fn)
 
             tool_name = kwargs.get("name") or getattr(fn, "__name__", "")
-            gate = read_gate if tool_name in _READ_ONLY_MCP_TOOLS else write_gate
+            read_only_tools = _server_attr("_READ_ONLY_MCP_TOOLS", _READ_ONLY_MCP_TOOLS)
+            gate = read_gate if tool_name in read_only_tools else write_gate
 
             @functools.wraps(fn)          # keeps __wrapped__, so the schema
             async def offloaded(**call):  # FastMCP derives from the signature
@@ -277,13 +280,13 @@ def build_oauth_root_routes(oauth_issuer_url: str) -> list:
     from pydantic import AnyHttpUrl
 
     from ..backend.auth.scopes import VALID_SCOPES
-    issuer = _oauth_issuer(oauth_issuer_url)
-    resource = _oauth_resource(oauth_issuer_url)
+    issuer = _server_attr("_oauth_issuer", _oauth_issuer)(oauth_issuer_url)
+    resource = _server_attr("_oauth_resource", _oauth_resource)(oauth_issuer_url)
     ro_resource = AnyHttpUrl(str(resource).rstrip("/") + "/ro")
     routes = create_auth_routes(
         provider=_call_shared_provider(oauth_issuer_url),
         issuer_url=issuer,
-        client_registration_options=_oauth_client_reg(),
+        client_registration_options=_server_attr("_oauth_client_reg", _oauth_client_reg)(),
     )
     routes += create_protected_resource_routes(
         resource_url=resource,
@@ -295,8 +298,12 @@ def build_oauth_root_routes(oauth_issuer_url: str) -> list:
         authorization_servers=[issuer],
         scopes_supported=["read"],
     )
+    guard_reg = _server_attr("_guard_oauth_registration", _guard_oauth_registration)
+    trace_oauth = _server_attr("_trace_oauth", _trace_oauth)
+    adv_loopback = _server_attr("advertise_loopback_resource", advertise_loopback_resource)
+    adv_public = _server_attr("advertise_public_clients", advertise_public_clients)
     return [
-        _guard_oauth_registration(_trace_oauth(advertise_loopback_resource(advertise_public_clients(r))))
+        guard_reg(trace_oauth(adv_loopback(adv_public(r))))
         for r in routes
     ]
 
@@ -570,10 +577,11 @@ class _JsonMetadataRewrite:
 
 def _rewrite_loopback_resource(scope: dict, meta: dict) -> bool:
     """Rewrite RFC 9728 `resource` to loopback origin for unproxied loopback requests."""
+    proxy_headers = _server_attr("_PROXY_TRANSIT_HEADERS", _PROXY_TRANSIT_HEADERS)
     if not (
-        _has_loopback_peer(scope)
-        and _has_loopback_server(scope)
-        and not (_mcp_request_headers(scope).keys() & _PROXY_TRANSIT_HEADERS)
+        _server_attr("_has_loopback_peer", _has_loopback_peer)(scope)
+        and _server_attr("_has_loopback_server", _has_loopback_server)(scope)
+        and not (_server_attr("_mcp_request_headers", _mcp_request_headers)(scope).keys() & proxy_headers)
     ):
         return False
     server_host, server_port = scope.get("server", (None, None))
@@ -790,9 +798,10 @@ def _is_direct_loopback_mcp(scope: dict) -> bool:
         return False
     if scope.get("type") != "http" or scope.get("path") != "/":
         return False
-    if not _has_loopback_peer(scope):
+    if not _server_attr("_has_loopback_peer", _has_loopback_peer)(scope):
         return False
-    return not bool(_mcp_request_headers(scope).keys() & _PROXY_TRANSIT_HEADERS)
+    proxy_headers = _server_attr("_PROXY_TRANSIT_HEADERS", _PROXY_TRANSIT_HEADERS)
+    return not bool(_server_attr("_mcp_request_headers", _mcp_request_headers)(scope).keys() & proxy_headers)
 
 
 def _claims_private_audience(scope: dict) -> bool:

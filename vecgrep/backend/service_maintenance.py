@@ -203,7 +203,7 @@ class _MaintenanceMixin(_ServiceMixinHost):
         corpus.source_hashes = source_hashes
         corpus.doc_count = len(sources)
         corpus.chunk_count = chunk_count
-        corpus.updated_at = time.time()
+        corpus.updated_at = _service_override("time", time).time()
         self.registry.upsert(corpus)
 
     def _recover_corpus_locked(self, corpus_name: str) -> bool:
@@ -378,11 +378,12 @@ class _MaintenanceMixin(_ServiceMixinHost):
                 break
 
         # Unacknowledged writes are still in flight; settle before counting.
-        deadline = time.time() + 900
-        while time.time() < deadline:
+        clock = _service_override("time", time)
+        deadline = clock.time() + 900
+        while clock.time() < deadline:
             if self.store.client.count(dst, exact=True).count >= expect:
                 return
-            time.sleep(2)
+            clock.sleep(2)
         raise CorpusError(
             f"copy {src!r} -> {dst!r} settled at "
             f"{self.store.client.count(dst, exact=True).count} of {expect} points"
@@ -510,7 +511,7 @@ class _MaintenanceMixin(_ServiceMixinHost):
         try:
             self._embed_cache.flush_touches()
         except Exception as exc:  # noqa: BLE001 -- Provider failures are propagated or reported here without stranding concurrent corpus work. bookkeeping only -- never block shutdown
-            logger.warning("embed cache flush on shutdown failed: %s", exc)
+            _service_override("logger", logger).warning("embed cache flush on shutdown failed: %s", exc)
 
     def cache_sweep(
         self,
@@ -687,7 +688,7 @@ class _MaintenanceMixin(_ServiceMixinHost):
                 self.explorer_store.delete_source(corpus.name, source_id)
             except Exception as exc:  # noqa: BLE001 -- Provider failures are propagated or reported here without stranding concurrent corpus work.
                 catalog_sync_ok = False
-                logger.warning(
+                _service_override("logger", logger).warning(
                     "explorer catalog delete failed for %s: %s",
                     corpus_name,
                     exc,
@@ -697,7 +698,7 @@ class _MaintenanceMixin(_ServiceMixinHost):
             self.mutations.advance_phase(corpus_name, "bm25_done")
             target.doc_count = len(target.sources)
             target.chunk_count = self.store.count(collection)
-            target.updated_at = time.time()
+            target.updated_at = _service_override("time", time).time()
             if self.ephemeral:
                 self.registry._corpora[target.name] = target
             else:
@@ -708,7 +709,7 @@ class _MaintenanceMixin(_ServiceMixinHost):
                         target.name, self._explorer_generation(target)
                     )
                 except Exception as exc:  # noqa: BLE001 -- Provider failures are propagated or reported here without stranding concurrent corpus work.
-                    logger.warning(
+                    _service_override("logger", logger).warning(
                         "explorer catalog commit failed for %s: %s",
                         corpus_name,
                         exc,
@@ -733,7 +734,7 @@ class _MaintenanceMixin(_ServiceMixinHost):
             "source_done": source_done,
             "sources_total": sources_total,
             "chunks_done": chunks_done,
-            "last_progress_at": time.time(),
+            "last_progress_at": _service_override("time", time).time(),
             "active": active,
         }
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1002,7 +1003,7 @@ class _MaintenanceMixin(_ServiceMixinHost):
                     # Commit registry health only after every source has completed.
                     current.chunk_count = self.store.count(_collection_for(current.name))
                     current.doc_count = len(current.sources)
-                    current.updated_at = time.time()
+                    current.updated_at = _service_override("time", time).time()
                     self.registry.upsert(current)
                     self._record_recovery_progress(
                         current,
@@ -1027,7 +1028,7 @@ class _MaintenanceMixin(_ServiceMixinHost):
                             active=False,
                         )
                     except Exception:  # noqa: BLE001 -- Never mask the original failure.
-                        logger.warning(
+                        _service_override("logger", logger).warning(
                             "failed to clear recovery progress for %s", corpus.name
                         )
 
@@ -1074,7 +1075,7 @@ class _MaintenanceMixin(_ServiceMixinHost):
                             action = "reindexed"
                         else:
                             c.chunk_count = live
-                            c.updated_at = time.time()
+                            c.updated_at = _service_override("time", time).time()
                             self.registry.upsert(c)
                             action = "recounted"
                         actions.append({"corpus": name, "kind": kind, "action": action})
@@ -1309,7 +1310,7 @@ class _MaintenanceMixin(_ServiceMixinHost):
             for _ in range(10):
                 if self.store.count(dest) == expected:
                     break
-                time.sleep(0.05)
+                _service_override("time", time).sleep(0.05)
         if self.store.count(dest) != expected:
             raise CorpusError("Migration copy is incomplete; staged content retained for recovery.")
         self._sync_corpus_from_store_locked(target, rebuild_bm25=True)
@@ -1420,7 +1421,7 @@ class _MaintenanceMixin(_ServiceMixinHost):
             # Construct Corpus before closing storage so malformed metadata fails
             # cleanly without leaving partially restored files on disk.
             meta["name"] = target_name
-            meta["updated_at"] = time.time()
+            meta["updated_at"] = _service_override("time", time).time()
             corpus = Corpus(**meta)
 
             # Close current store so we can write into its dir.

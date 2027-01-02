@@ -133,7 +133,10 @@ def _cross_corpus_search_logger(
     if (
         has_failures
         or _env_flag("VECGREP_SEARCH_TIMING_LOG")
-        or elapsed_ms >= _env_float("VECGREP_SLOW_SEARCH_MS", _DEFAULT_SLOW_SEARCH_MS)
+        or elapsed_ms >= _env_float(
+            "VECGREP_SLOW_SEARCH_MS",
+            _service_override("_DEFAULT_SLOW_SEARCH_MS", _DEFAULT_SLOW_SEARCH_MS),
+        )
     ):
         return _service_override("logger", logger).info
     return _service_override("logger", logger).debug
@@ -597,10 +600,13 @@ def _hybrid_rrf_score(
     retain full lexical and proximity weight.
     """
     rrf_k = _service_override("RRF_K", RRF_K)
+    rrf_nl_vec_floor = _service_override("RRF_NL_VECTOR_FLOOR", RRF_NL_VECTOR_FLOOR)
+    rrf_vec_floor = _service_override("RRF_VECTOR_FLOOR", RRF_VECTOR_FLOOR)
+    rrf_bm25_rel_floor = _service_override("RRF_BM25_REL_FLOOR", RRF_BM25_REL_FLOOR)
     raw = 0.0
     if vec_pct is not None and vec_rank is not None:
         p_vec = vec_pct / 100.0
-        v_floor = RRF_NL_VECTOR_FLOOR if gate_lexical else RRF_VECTOR_FLOOR
+        v_floor = rrf_nl_vec_floor if gate_lexical else rrf_vec_floor
         vec_strength = v_floor + (1.0 - v_floor) * p_vec
         raw += vec_strength / (rrf_k + vec_rank + 1)
 
@@ -608,25 +614,29 @@ def _hybrid_rrf_score(
         if ref_max_bm25 > 0.0:
             bm25_rel = max(0.0, min(1.0, bm25_score / ref_max_bm25))
             bm25_quality = eff_cov * (
-                RRF_BM25_REL_FLOOR + (1.0 - RRF_BM25_REL_FLOOR) * bm25_rel
+                rrf_bm25_rel_floor + (1.0 - rrf_bm25_rel_floor) * bm25_rel
             )
         else:
-            bm25_quality = RRF_BM25_REL_FLOOR * eff_cov
+            bm25_quality = rrf_bm25_rel_floor * eff_cov
 
         if gate_lexical:
+            lex_gate_floor = _service_override("LEXICAL_GATE_FLOOR", LEXICAL_GATE_FLOOR)
+            lex_gate_tau = _service_override("LEXICAL_GATE_TAU", LEXICAL_GATE_TAU)
+            lex_gate_logit_tau = _service_override("LEXICAL_GATE_LOGIT_TAU", LEXICAL_GATE_LOGIT_TAU)
+            nl_bm25_scale = _service_override("NL_BM25_SCALE", NL_BM25_SCALE)
             p_dense = (vec_pct / 100.0) if vec_pct is not None else 0.0
             gate = (
-                LEXICAL_GATE_FLOOR
-                + (1.0 - LEXICAL_GATE_FLOOR) * p_dense * p_dense
+                lex_gate_floor
+                + (1.0 - lex_gate_floor) * p_dense * p_dense
             )
             if (
                 vec_logit is not None
-                and LEXICAL_GATE_TAU > 0.0
-                and LEXICAL_GATE_LOGIT_TAU > 0.0
+                and lex_gate_tau > 0.0
+                and lex_gate_logit_tau > 0.0
             ):
                 gap_z = max(0.0, ref_max_logit - vec_logit)
-                gate *= math.exp(-gap_z / LEXICAL_GATE_LOGIT_TAU)
-            bm25_quality *= NL_BM25_SCALE * prox * gate
+                gate *= math.exp(-gap_z / lex_gate_logit_tau)
+            bm25_quality *= nl_bm25_scale * prox * gate
         raw += (bm25_w * bm25_quality) / (rrf_k + bm25_rank + 1)
 
     if not gate_lexical:
@@ -933,7 +943,7 @@ class SearchResult:
             return "exact"
         if pct >= 75.0:
             return "strong"
-        if pct >= RELEVANCE_RELATED_PCT:
+        if pct >= _service_override("RELEVANCE_RELATED_PCT", RELEVANCE_RELATED_PCT):
             return "related"
         return "weak"
 
@@ -946,7 +956,8 @@ _COLLECTION_PREFIX = "vecgrep__"
 
 
 def _collection_for(corpus_name: str) -> str:
-    return f"{_COLLECTION_PREFIX}{corpus_name}"
+    prefix = _service_override("_COLLECTION_PREFIX", _COLLECTION_PREFIX)
+    return f"{prefix}{corpus_name}"
 
 
 def _journal_corpus(corpus: Corpus | None) -> dict | None:
@@ -976,8 +987,9 @@ def _journal_corpus(corpus: Corpus | None) -> dict | None:
 
 def _corpus_from_collection(collection: str) -> str | None:
     """Inverse of _collection_for. None for a collection we don't own."""
-    if collection.startswith(_COLLECTION_PREFIX):
-        return collection[len(_COLLECTION_PREFIX):]
+    prefix = _service_override("_COLLECTION_PREFIX", _COLLECTION_PREFIX)
+    if collection.startswith(prefix):
+        return collection[len(prefix):]
     return None
 
 
@@ -1089,7 +1101,8 @@ def _is_calibrated_model(model: str | None) -> bool:
     """
     if not model:
         return False
-    return model in _MODEL_CALIBRATION or _calibration_base_name(model) in _MODEL_CALIBRATION
+    table = _service_override("_MODEL_CALIBRATION", _MODEL_CALIBRATION)
+    return model in table or _calibration_base_name(model) in table
 
 
 def _calibration_for(model: str | None) -> tuple[float, float]:
@@ -1189,7 +1202,9 @@ RERANK_CALIBRATION_SLOPE = 18.0
 
 def _rerank_to_pct(prob: float) -> float:
     """Sigmoid-calibrated cross-encoder score (0..1) → display percentage."""
-    x = RERANK_CALIBRATION_SLOPE * (prob - RERANK_CALIBRATION_CENTER)
+    slope = _service_override("RERANK_CALIBRATION_SLOPE", RERANK_CALIBRATION_SLOPE)
+    center = _service_override("RERANK_CALIBRATION_CENTER", RERANK_CALIBRATION_CENTER)
+    x = slope * (prob - center)
     if x > 60:
         return 100.0
     if x < -60:

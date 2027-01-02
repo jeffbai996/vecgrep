@@ -172,7 +172,7 @@ def _fanout_chunk_count(svc, args: dict, counts: list[int] | dict[str, int] | No
                     for c in corpora
                 )
     if counts is None:
-        counts = _corpus_chunk_counts(svc)
+        counts = _server_attr("_corpus_chunk_counts", _corpus_chunk_counts)(svc)
     if isinstance(counts, dict):
         if names:
             return sum(counts.get(str(n), 0) for n in names)
@@ -220,11 +220,16 @@ def _should_rerank(
     try:
         if args.get("corpora") == []:
             return False
+        min_points = _server_attr("RERANK_AUTO_MIN_POINTS", RERANK_AUTO_MIN_POINTS)
         name = args.get("corpus")
         if not name:
-            return _fanout_chunk_count(svc, args, counts=counts) >= RERANK_AUTO_MIN_POINTS
-        resolved = counts if counts is not None else _corpus_chunk_counts(svc, name)
-        return resolved.get(name, 0) >= RERANK_AUTO_MIN_POINTS
+            return _server_attr("_fanout_chunk_count", _fanout_chunk_count)(svc, args, counts=counts) >= min_points
+        resolved = (
+            counts
+            if counts is not None
+            else _server_attr("_corpus_chunk_counts", _corpus_chunk_counts)(svc, name)
+        )
+        return resolved.get(name, 0) >= min_points
     except Exception:  # noqa: BLE001 -- Tool and optional metadata failures are converted to their established protocol results.
         return False
 
@@ -256,8 +261,13 @@ def _should_budget(
         name = args.get("corpus")
         if not name:
             return False
-        resolved = counts if counts is not None else _corpus_chunk_counts(svc, name)
-        return resolved.get(name, 0) >= RERANK_AUTO_MIN_POINTS
+        min_points = _server_attr("RERANK_AUTO_MIN_POINTS", RERANK_AUTO_MIN_POINTS)
+        resolved = (
+            counts
+            if counts is not None
+            else _server_attr("_corpus_chunk_counts", _corpus_chunk_counts)(svc, name)
+        )
+        return resolved.get(name, 0) >= min_points
     except Exception:  # noqa: BLE001 -- Tool and optional metadata failures are converted to their established protocol results.
         return False
 
@@ -315,7 +325,7 @@ def _run_search(args: dict) -> str:
     need_budget_auto = args.get("budget") is None and bool(corpus_arg)
     if need_budget_auto or (need_rerank_auto and (corpus_arg or corpora_arg)):
         try:
-            counts = _corpus_chunk_counts(svc, corpus_arg)
+            counts = _server_attr("_corpus_chunk_counts", _corpus_chunk_counts)(svc, corpus_arg)
         except Exception:  # noqa: BLE001 -- fallback inside _should_* handles missing counts
             counts = None
     common = {
@@ -376,11 +386,11 @@ def _run_search(args: dict) -> str:
         }
         if args.get("profile") == "lookup":
             payload["evidence_status"] = _lookup_evidence_status(payload["full"] + payload["stubs"])
-        info = _build_search_info(
+        info = _server_attr("_build_search_info", _build_search_info)(
             args=args,
             common=common,
             results=[*full, *stubs],
-            vector_status=diag.get("vector_status") or _vector_status(common["mode"], warnings),
+            vector_status=diag.get("vector_status") or _server_attr("_vector_status", _vector_status)(common["mode"], warnings),
             diag=diag,
             ignored_parameters=["top_k"] if explicit_top_k else [],
         )
@@ -392,11 +402,11 @@ def _run_search(args: dict) -> str:
     )
     diag = getattr(outcome, "diagnostics", None) or {}
     hits = [_server_attr("_result_payload", _result_payload)(r) for r in outcome.results]
-    info = _build_search_info(
+    info = _server_attr("_build_search_info", _build_search_info)(
         args=args,
         common=common,
         results=outcome.results,
-        vector_status=diag.get("vector_status") or _vector_status(common["mode"], outcome.warnings),
+        vector_status=diag.get("vector_status") or _server_attr("_vector_status", _vector_status)(common["mode"], outcome.warnings),
         diag=diag,
         ignored_parameters=[],
     )
@@ -585,7 +595,7 @@ def _run_list_corpora(include_hidden: bool = False) -> str:
             "use_for": getattr(c, "use_for", []),
             "avoid_for": getattr(c, "avoid_for", []),
             # False means a search that omits `corpus` skips it: name it.
-            "in_default_search": _in_default_search(svc, c.name),
+            "in_default_search": _server_attr("_in_default_search", _in_default_search)(svc, c.name),
         }
         for c in getattr(svc, "corpus_summaries", svc.list_corpora)()
         if include_hidden or not svc.is_hidden_corpus(c.name)
@@ -683,15 +693,16 @@ def _run_batch_read(calls: list[dict[str, Any]] | Any) -> str:
         return json.dumps({
             "error": "batch_read 'calls' must be a list of 1 to 10 read-only tool calls."
         })
+    allowed_tools = _server_attr("BATCH_READ_TOOLS", BATCH_READ_TOOLS)
     for idx, item in enumerate(calls):
         if not isinstance(item, dict):
             return json.dumps({"error": f"calls[{idx}] must be an object."})
         tool_name = item.get("tool")
-        if tool_name not in BATCH_READ_TOOLS:
+        if tool_name not in allowed_tools:
             return json.dumps({
                 "error": (
                     f"calls[{idx}].tool {tool_name!r} is not allowed in batch_read. "
-                    f"Allowed read-only tools: {list(BATCH_READ_TOOLS)}."
+                    f"Allowed read-only tools: {list(allowed_tools)}."
                 )
             })
         raw_args = item.get("arguments")
