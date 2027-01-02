@@ -265,19 +265,25 @@ def _filter_matches(
     if f.startswith("corpus:"):
         return result.corpus == f[len("corpus:"):]
     if f.startswith("date:"):
-        day_start = _parse_filter_time(f[len("date:"):], now=now)
+        day_start = _service_override("_parse_filter_time", _parse_filter_time)(
+            f[len("date:"):], now=now
+        )
         if day_start is None:
             return _INVALID
         ts = result.doc_timestamp
         return ts is not None and day_start <= ts < day_start + _SECONDS_IN_DAY
     if f.startswith("after:"):
-        cut = _parse_filter_time(f[len("after:"):], now=now)
+        cut = _service_override("_parse_filter_time", _parse_filter_time)(
+            f[len("after:"):], now=now
+        )
         if cut is None:
             return _INVALID
         ts = result.doc_timestamp
         return ts is not None and ts >= cut
     if f.startswith("before:"):
-        cut = _parse_filter_time(f[len("before:"):], now=now)
+        cut = _service_override("_parse_filter_time", _parse_filter_time)(
+            f[len("before:"):], now=now
+        )
         if cut is None:
             return _INVALID
         ts = result.doc_timestamp
@@ -481,6 +487,8 @@ def _build_qdrant_filter(
             )
         )
 
+    parse_time = _service_override("_parse_filter_time", _parse_filter_time)
+
     for f in filters:
         if ":" not in f and "=" not in f:
             continue
@@ -491,7 +499,7 @@ def _build_qdrant_filter(
         if form.startswith(("source:", "source_path:", "corpus:")):
             continue
         if form.startswith("date:"):
-            day_start = _parse_filter_time(form[len("date:"):], now=now)
+            day_start = parse_time(form[len("date:"):], now=now)
             if day_start is not None:
                 target.append(
                     qm.FieldCondition(
@@ -502,7 +510,7 @@ def _build_qdrant_filter(
                     )
                 )
         elif form.startswith("after:"):
-            cut = _parse_filter_time(form[len("after:"):], now=now)
+            cut = parse_time(form[len("after:"):], now=now)
             if cut is not None:
                 target.append(
                     qm.FieldCondition(
@@ -511,7 +519,7 @@ def _build_qdrant_filter(
                     )
                 )
         elif form.startswith("before:"):
-            cut = _parse_filter_time(form[len("before:"):], now=now)
+            cut = parse_time(form[len("before:"):], now=now)
             if cut is not None:
                 target.append(
                     qm.FieldCondition(
@@ -683,6 +691,7 @@ def _compile_payload_filter(
     if not filters:
         return lambda _payload: True
 
+    parse_time = _service_override("_parse_filter_time", _parse_filter_time)
     checks: list[tuple[str, bool, Any]] = []
     for f in filters:
         if default_active and f == "meta.status=active":
@@ -697,17 +706,17 @@ def _compile_payload_filter(
         elif form.startswith("corpus:"):
             checks.append(("corpus", negated, form[len("corpus:"):]))
         elif form.startswith("date:"):
-            day_start = _parse_filter_time(form[len("date:"):], now=now)
+            day_start = parse_time(form[len("date:"):], now=now)
             if day_start is None:
                 return lambda _payload: False
             checks.append(("date", negated, (day_start, day_start + _SECONDS_IN_DAY)))
         elif form.startswith("after:"):
-            cut = _parse_filter_time(form[len("after:"):], now=now)
+            cut = parse_time(form[len("after:"):], now=now)
             if cut is None:
                 return lambda _payload: False
             checks.append(("after", negated, cut))
         elif form.startswith("before:"):
-            cut = _parse_filter_time(form[len("before:"):], now=now)
+            cut = parse_time(form[len("before:"):], now=now)
             if cut is None:
                 return lambda _payload: False
             checks.append(("before", negated, cut))

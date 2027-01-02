@@ -677,3 +677,55 @@ def test_server_overrides_propagate_across_carved_mcp_modules(
 
     assert asyncio.run(_run_pair()) == ["ok", "ok"]
 
+    # 5. _TRACE_SAFE_REQUEST_FIELDS / _TRACE_SAFE_RESPONSE_FIELDS overrides govern OAuth tracing.
+    import logging
+
+    monkeypatch.setattr(mcp_server, "_TRACE_SAFE_REQUEST_FIELDS", {"grant_type"})
+    monkeypatch.setattr(mcp_server, "_TRACE_SAFE_RESPONSE_FIELDS", {"error"})
+    form_redacted = mcp_server._sanitize_trace_body(
+        "client_id=abc&grant_type=authorization_code",
+        "application/x-www-form-urlencoded",
+    )
+    assert "grant_type=authorization_code" in form_redacted
+    assert "abc" not in form_redacted
+    json_req = json.loads(
+        mcp_server._sanitize_trace_body(
+            json.dumps({"client_id": "abc", "grant_type": "authorization_code"}),
+            "application/json",
+        )
+    )
+    assert json_req == {"client_id": "<redacted>", "grant_type": "authorization_code"}
+    json_resp = json.loads(
+        mcp_server._sanitize_trace_output(
+            json.dumps({"client_id": "abc", "error": "invalid_request"})
+        )
+    )
+    assert json_resp == {"client_id": "<redacted>", "error": "invalid_request"}
+
+    trace_records: list[str] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            trace_records.append(record.getMessage())
+
+    trace_logger = logging.getLogger("vecgrep.oauth.trace")
+    handler = _ListHandler()
+    trace_logger.addHandler(handler)
+    try:
+        mcp_server._trace_log(
+            "POST",
+            "/token",
+            "client_id=abc&grant_type=authorization_code",
+            {"content-type": "application/json"},
+            json.dumps({"client_id": "abc", "grant_type": "authorization_code"}),
+            400,
+            "",
+            json.dumps({"client_id": "abc", "error": "invalid_request"}),
+        )
+    finally:
+        trace_logger.removeHandler(handler)
+    assert len(trace_records) == 1
+    assert "abc" not in trace_records[0]
+    assert "grant_type=authorization_code" in trace_records[0]
+    assert "invalid_request" in trace_records[0]
+

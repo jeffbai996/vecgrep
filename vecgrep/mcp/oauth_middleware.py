@@ -422,14 +422,17 @@ def _sanitize_trace_body(body: str, content_type: str) -> str:
     media_type = content_type.split(";", 1)[0].strip().lower()
     if not body:
         return ""
+    safe_request_fields = _server_attr(
+        "_TRACE_SAFE_REQUEST_FIELDS", _TRACE_SAFE_REQUEST_FIELDS
+    )
     if media_type == "application/x-www-form-urlencoded":
-        return _sanitize_trace_pairs(body, _TRACE_SAFE_REQUEST_FIELDS)
+        return _sanitize_trace_pairs(body, safe_request_fields)
     if media_type == "application/json" or media_type.endswith("+json"):
         try:
             parsed = json.loads(body)
         except (TypeError, ValueError):
             return f"<{len(body.encode('utf-8', 'replace'))} bytes redacted>"
-        return json.dumps(_redact_mapping(parsed, _TRACE_SAFE_REQUEST_FIELDS))
+        return json.dumps(_redact_mapping(parsed, safe_request_fields))
     return f"<{len(body.encode('utf-8', 'replace'))} bytes redacted>"
 
 
@@ -440,7 +443,10 @@ def _sanitize_trace_output(body: str) -> str:
         parsed = json.loads(body)
     except (TypeError, ValueError):
         return f"<{len(body.encode('utf-8', 'replace'))} bytes redacted>"
-    return json.dumps(_redact_mapping(parsed, _TRACE_SAFE_RESPONSE_FIELDS))
+    safe_response_fields = _server_attr(
+        "_TRACE_SAFE_RESPONSE_FIELDS", _TRACE_SAFE_RESPONSE_FIELDS
+    )
+    return json.dumps(_redact_mapping(parsed, safe_response_fields))
 
 
 def _sanitize_trace_location(location: str) -> str:
@@ -463,11 +469,14 @@ def _trace_log(method, path, query, hdrs, body_in, status, loc, out):
     import logging
 
     content_type = hdrs.get("content-type", "")
+    safe_request_fields = _server_attr(
+        "_TRACE_SAFE_REQUEST_FIELDS", _TRACE_SAFE_REQUEST_FIELDS
+    )
     logging.getLogger("vecgrep.oauth.trace").warning(
         "oauth-trace %s %s q=%s hdrs=%s in=%s -> %s loc=%s out=%s",
         method,
         path,
-        _sanitize_trace_pairs(query, _TRACE_SAFE_REQUEST_FIELDS)[:400],
+        _sanitize_trace_pairs(query, safe_request_fields)[:400],
         hdrs,
         _sanitize_trace_body(body_in, content_type)[:800],
         status,

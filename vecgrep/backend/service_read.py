@@ -177,13 +177,14 @@ class _ReadExploreMixin(_ServiceMixinHost):
                 "browse needs at least one selector: channel, date, "
                 "since/until, or source_path"
             )
-        day_start = _parse_filter_time(date) if date else None
+        parse_time = _service_override("_parse_filter_time", _parse_filter_time)
+        day_start = parse_time(date) if date else None
         if date and day_start is None:
             raise ValueError(f"unparseable date: {date!r} (want YYYY-MM-DD)")
-        since_ts = _parse_filter_time(since) if since else None
+        since_ts = parse_time(since) if since else None
         if since and since_ts is None:
             raise ValueError(f"unparseable since: {since!r} (want YYYY-MM-DD)")
-        until_ts = _parse_filter_time(until) if until else None
+        until_ts = parse_time(until) if until else None
         if until and until_ts is None:
             raise ValueError(f"unparseable until: {until!r} (want YYYY-MM-DD)")
 
@@ -632,8 +633,9 @@ class _ReadExploreMixin(_ServiceMixinHost):
         is explicit in the output — never a silent truncation."""
         with self.locks.read(corpus_name, timeout=self._search_admission_timeout()):
             corpus = self.registry.get(corpus_name, include_sources=False)
-            after_cut = _parse_filter_time(after) if after else None
-            before_cut = _parse_filter_time(before) if before else None
+            parse_time = _service_override("_parse_filter_time", _parse_filter_time)
+            after_cut = parse_time(after) if after else None
+            before_cut = parse_time(before) if before else None
             invalid_window = bool(
                 (after and after_cut is None) or (before and before_cut is None)
             )

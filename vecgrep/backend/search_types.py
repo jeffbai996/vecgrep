@@ -169,8 +169,9 @@ SEARCH_MODES: frozenset[str] = frozenset(get_args(SearchMode))
 
 def _validate_search_mode(mode: str) -> None:
     """Raise on an unrecognized search mode rather than returning []."""
-    if mode not in SEARCH_MODES:
-        known = ", ".join(sorted(SEARCH_MODES))
+    search_modes = _service_override("SEARCH_MODES", SEARCH_MODES)
+    if mode not in search_modes:
+        known = ", ".join(sorted(search_modes))
         raise CorpusError(f"Unknown search mode: {mode!r} (known modes: {known})")
 
 

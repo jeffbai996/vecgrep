@@ -1610,3 +1610,56 @@ def test_service_overrides_propagate_across_carved_backend_modules(
     svc.delete_source("notes", str(d1))
     assert svc.registry.get("notes").updated_at == 1_700_000_500.0
 
+    # 4. _parse_filter_time override propagates across query_filters and service_read.
+    d2 = make_doc("beta.md", "beta doc content")
+    svc.index(str(d2), "notes")
+    parse_calls: list[str] = []
+
+    def _custom_parse_time(value: str, now: float | None = None) -> float | None:
+        parse_calls.append(value)
+        if value == "custom-epoch":
+            return 1_700_000_000.0
+        return None
+
+    monkeypatch.setattr(service_mod, "_parse_filter_time", _custom_parse_time)
+    qdrant_filter, _ = service_mod._build_qdrant_filter(["after:custom-epoch"])
+    assert qdrant_filter is not None and qdrant_filter.must
+    assert qdrant_filter.must[0].range.gte == 1_700_000_000.0
+    compiled = service_mod._compile_payload_filter(["after:custom-epoch"])
+    assert compiled({"doc_timestamp": 1_700_000_000.0}) is True
+    assert compiled({"doc_timestamp": 1_699_999_999.0}) is False
+    stub = service_mod._payload_to_filter_stub({"doc_timestamp": 1_700_000_000.0})
+    assert service_mod._passes_filters(stub, ["after:custom-epoch"]) is True
+    assert len(svc.browse("notes", since="custom-epoch")) == 1
+    assert svc.browse("notes", until="custom-epoch") == []
+    assert svc.summarize_corpus("notes", after="custom-epoch")["chunks"] >= 1
+    assert svc.summarize_corpus("notes", before="custom-epoch")["chunks"] == 0
+    assert parse_calls.count("custom-epoch") >= 7
+
+    # 5. SEARCH_MODES override propagates to _validate_search_mode.
+    monkeypatch.setattr(service_mod, "SEARCH_MODES", frozenset({"custom_mode"}))
+    service_mod._validate_search_mode("custom_mode")
+    with pytest.raises(service_mod.CorpusError, match="custom_mode"):
+        service_mod._validate_search_mode("hybrid")
+
+    # 6. _PATCH_UNSAFE_META_KEYS override propagates to _compute_metadata_patch.
+    base_pl = {
+        "text": "same",
+        "search_text": "same",
+        "chunk_index": 0,
+        "chunk_start": 0,
+        "chunk_end": 4,
+        "context_before": "",
+        "context_after": "",
+        "line_start": 1,
+        "line_end": 1,
+        "doc_timestamp": 100.0,
+        "metadata": {"tag": "old"},
+    }
+    updated_pl = {**base_pl, "metadata": {"tag": "new"}}
+    assert service_mod._compute_metadata_patch(base_pl, updated_pl) is not None
+    monkeypatch.setattr(
+        service_mod, "_PATCH_UNSAFE_META_KEYS", frozenset({"status", "expires_at", "tag"})
+    )
+    assert service_mod._compute_metadata_patch(base_pl, updated_pl) is None
+

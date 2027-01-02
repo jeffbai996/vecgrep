@@ -283,6 +283,9 @@ def _compute_metadata_patch(
         return None
     if set(old_meta) != set(new_meta):
         return None
+    unsafe_meta_keys = _service_override(
+        "_PATCH_UNSAFE_META_KEYS", _PATCH_UNSAFE_META_KEYS
+    )
     old_diff: dict[str, Any] = {}
     new_diff: dict[str, Any] = {}
     for key, new_val in new_meta.items():
@@ -291,7 +294,7 @@ def _compute_metadata_patch(
             continue
         if (
             not isinstance(key, str)
-            or key in _PATCH_UNSAFE_META_KEYS
+            or key in unsafe_meta_keys
             or not _PATCH_META_KEY_RE.fullmatch(key)
             or not _is_patchable_scalar(old_val)
             or not _is_patchable_scalar(new_val)
