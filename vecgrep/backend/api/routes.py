@@ -187,16 +187,18 @@ def _update_corpus_setting(method_name: str, name: str, value: float | None) -> 
 
 @router.delete("/corpora/{name}")
 def delete_corpus(name: str) -> dict:
+    svc = _service()
     with _map_route_errors():
-        _service().delete_corpus(name)
+        svc.delete_corpus(name)
     return {"deleted": name}
 
 
 @router.get("/corpora/{name}/filters")
 def corpus_filters(name: str) -> dict:
     """Describe the filter expressions available for this corpus."""
+    svc = _service()
     with _map_route_errors():
-        return _service().filterable_fields(name)
+        return svc.filterable_fields(name)
 
 
 @router.post("/corpora/{name}/decay", response_model=CorpusOut)
@@ -228,8 +230,9 @@ def set_corpus_context(name: str, req: CorpusContextRequest) -> CorpusOut:
 
 @router.delete("/corpora/{name}/source/{id:path}")
 def delete_source(name: str, id: str) -> dict:
+    svc = _service()
     with _map_route_errors():
-        _service().delete_source(name, id)
+        svc.delete_source(name, id)
     return {"deleted": id}
 
 
@@ -386,8 +389,9 @@ def timeline(req: TimelineRequest) -> list[TimelineGroup]:
     source file, transcript slices parsed into (speaker, time, text) events."""
     if req.mode not in ("hybrid", "vector", "bm25"):
         raise HTTPException(status_code=400, detail=f"Unknown search mode: {req.mode}")
+    svc = _service()
     with _map_route_errors():
-        groups = _service().timeline(
+        groups = svc.timeline(
             req.query,
             req.corpus,
             top_k=req.top_k,
@@ -404,8 +408,9 @@ def incident(req: IncidentRequest) -> dict | None:
     """Structured incident reconstruction with primary and related evidence."""
     if req.mode not in ("hybrid", "vector", "bm25"):
         raise HTTPException(status_code=400, detail=f"Unknown search mode: {req.mode}")
+    svc = _service()
     with _map_route_errors():
-        return _service().incident(
+        return svc.incident(
             req.query,
             req.corpus,
             mode=req.mode,
@@ -416,8 +421,9 @@ def incident(req: IncidentRequest) -> dict | None:
 @router.post("/browse")
 def browse(req: BrowseRequest) -> list[dict]:
     """Location-first reading by channel, date/range, or source path."""
+    svc = _service()
     with _map_route_errors(value_error_status=400):
-        return _service().browse(
+        return svc.browse(
             req.corpus,
             channel=req.channel,
             date=req.date,
@@ -438,8 +444,9 @@ def explore_corpus(
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict:
     """List logical folders and source documents without touching chunks."""
+    svc = _service()
     with _map_route_errors(value_error_status=400):
-        return _service().explore(
+        return svc.explore(
             corpus,
             path=path,
             query=q,
@@ -456,8 +463,9 @@ def explorer_source(
     max_chars: int = Query(default=100_000, ge=1_000, le=200_000),
 ) -> dict:
     """Read one explorer document and include its logical catalog home."""
+    svc = _service()
     with _map_route_errors(value_error_status=400):
-        source = _service().explorer_source(
+        source = svc.explorer_source(
             corpus, source_id, max_chars=max_chars
         )
     if source is None:
@@ -506,8 +514,9 @@ def oauth_revoke_client(req: dict) -> dict:
 @router.get("/related/{corpus}/{chunk_id}")
 def related(corpus: str, chunk_id: str, top_k: int = Query(default=8, ge=1, le=100)) -> dict:
     """Nearest neighbours of an existing chunk (query-by-example)."""
+    svc = _service()
     with _map_route_errors():
-        results = _service().related(chunk_id, corpus, top_k=top_k)
+        results = svc.related(chunk_id, corpus, top_k=top_k)
     return {"hits": [_hit_out(r).model_dump() for r in results]}
 
 
@@ -517,8 +526,9 @@ def compare(req: CompareRequest) -> dict:
     b_before?, top_k?, mode?}. Same window grammar as after:/before: filters."""
     if req.mode not in ("hybrid", "vector", "bm25"):
         raise HTTPException(status_code=400, detail=f"Unknown search mode: {req.mode}")
+    svc = _service()
     try:
-        out = _service().compare(
+        out = svc.compare(
             req.query, req.corpus,
             a_after=req.a_after, a_before=req.a_before,
             b_after=req.b_after, b_before=req.b_before,
@@ -671,16 +681,18 @@ def instance_health() -> dict:
 @router.get("/stats/{corpus}")
 def corpus_stats(corpus: str) -> dict:
     """Corpus health snapshot (counts, date coverage, gaps, source sizes)."""
+    svc = _service()
     with _map_route_errors():
-        return _service().corpus_stats(corpus)
+        return svc.corpus_stats(corpus)
 
 
 @router.get("/summarize/{corpus}")
 def summarize_corpus(corpus: str, after: str = "", before: str = "",
                      sample: int = Query(default=40, ge=0, le=500)) -> dict:
     """Rollup: speakers, span, top sources, sampled chunks (explicit flag)."""
+    svc = _service()
     with _map_route_errors():
-        return _service().summarize_corpus(
+        return svc.summarize_corpus(
             corpus, after=after or None, before=before or None, sample=sample)
 
 
@@ -701,8 +713,9 @@ def get_chunk(corpus: str, chunk_id: str, window: str = str(_DEFAULT_CHUNK_WINDO
         if win < 0:
             raise HTTPException(status_code=400, detail="window must be >= 0")
         win = min(win, _MAX_CHUNK_WINDOW)
+    svc = _service()
     with _map_route_errors():
-        data = _service().get_chunk_window(corpus, chunk_id, win)
+        data = svc.get_chunk_window(corpus, chunk_id, win)
     if data is None:
         raise HTTPException(status_code=404, detail=f"chunk {chunk_id} not found in {corpus}")
     return ChunkWindow(**data)

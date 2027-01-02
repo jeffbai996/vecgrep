@@ -1239,12 +1239,14 @@ class VecgrepService:
         record = self.mutations.read(corpus_name)
         collection = _collection_for(corpus_name)
 
-        def _purge_empty_corpus(*, finish_mutation: bool = True) -> None:
+        def _purge_empty_corpus(
+            *, delete_registry: bool = True, finish_mutation: bool = True
+        ) -> None:
             self.store.drop_collection(collection)
             self.bm25.drop(corpus_name)
             self.bm25.clear_dirty(corpus_name)
             self._drop_explorer_catalog(corpus_name)
-            if self.registry.has(corpus_name):
+            if delete_registry and self.registry.has(corpus_name):
                 self.registry.delete(corpus_name)
             self.registry.clear_dirty(corpus_name)
             if finish_mutation:
@@ -1269,7 +1271,7 @@ class VecgrepService:
                 return True
             live_count = self.store.count(collection)
             if live_count == 0 and not self.registry.has(corpus_name):
-                _purge_empty_corpus(finish_mutation=False)
+                _purge_empty_corpus(delete_registry=False, finish_mutation=False)
                 return True
             known_fields = {f.name for f in fields(Corpus)}
             corpus = (

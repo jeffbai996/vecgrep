@@ -1156,6 +1156,40 @@ def test_recover_corpus_locked_does_not_drop_collection_on_transient_count_error
     assert persistent_svc.bm25.exists("keep")
 
 
+def test_recover_corpus_locked_no_journal_empty_cleanup_does_not_delete_concurrent_restore(
+    persistent_svc, monkeypatch
+):
+    from vecgrep.backend.store.corpora import Corpus
+
+    restored = Corpus(
+        name="restored",
+        embed_backend="stub",
+        embed_model="stub-1",
+        dim=16,
+        doc_count=1,
+        chunk_count=2,
+    )
+    persistent_svc.registry._mark_dirty(restored)
+    assert not persistent_svc.registry.has("restored")
+    assert persistent_svc.mutations.read("restored") is None
+
+    orig_drop = persistent_svc.store.drop_collection
+
+    def drop_and_concurrently_register(collection_name: str) -> None:
+        orig_drop(collection_name)
+        persistent_svc.registry.upsert(restored)
+
+    monkeypatch.setattr(
+        persistent_svc.store, "drop_collection", drop_and_concurrently_register
+    )
+    with persistent_svc.locks.write("restored"):
+        assert persistent_svc._recover_corpus_locked("restored") is True
+
+    assert persistent_svc.registry.has("restored") is True
+    assert persistent_svc.registry.get("restored").doc_count == 1
+    assert not persistent_svc.registry.is_dirty("restored")
+
+
 def test_migrate_corpus_preserves_sources_hashes_and_settings(
     persistent_svc, make_doc, monkeypatch
 ):

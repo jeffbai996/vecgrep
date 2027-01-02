@@ -730,3 +730,45 @@ def test_route_and_schema_validation_bounds_and_status_codes(monkeypatch):
     assert client.get("/api/summarize/c?sample=501", headers=h).status_code == 422
     assert client.post("/api/compare", json={"query": "q", "corpus": "c", "mode": "bogus"}, headers=h).status_code == 400
     assert client.delete("/api/corpora/c/source/a%2Fb%20c.md", headers=h).status_code == 200
+
+
+def test_service_init_error_returns_500_without_leaking_registry_path(
+    vg_home, monkeypatch
+):
+    from fastapi.testclient import TestClient
+
+    from vecgrep.backend import config as cfg_mod
+    from vecgrep.backend.main import create_app
+
+    vg_home.mkdir(parents=True, exist_ok=True)
+    (vg_home / "corpora.json").write_text("{broken-json", encoding="utf-8")
+    monkeypatch.setattr(routes, "_SERVICE", None)
+    monkeypatch.setenv("VECGREP_API_TOKEN", "test-tok")
+    monkeypatch.setattr(cfg_mod, "_settings", None)
+
+    client = TestClient(
+        create_app(), base_url="http://127.0.0.1", raise_server_exceptions=False
+    )
+    h = {"Authorization": "Bearer test-tok"}
+    requests = [
+        ("DELETE", "/api/corpora/notes", None),
+        ("GET", "/api/corpora/notes/filters", None),
+        ("DELETE", "/api/corpora/notes/source/doc.md", None),
+        ("POST", "/api/timeline", {"query": "q", "corpus": "notes"}),
+        ("POST", "/api/incident", {"query": "q", "corpus": "notes"}),
+        ("POST", "/api/browse", {"corpus": "notes", "channel": "general"}),
+        ("GET", "/api/explorer/notes", None),
+        ("GET", "/api/explorer/notes/source?source_id=doc.md", None),
+        ("GET", "/api/related/notes/chunk-1", None),
+        ("POST", "/api/compare", {"query": "q", "corpus": "notes"}),
+        ("GET", "/api/stats/notes", None),
+        ("GET", "/api/summarize/notes", None),
+        ("GET", "/api/chunk/notes/chunk-1", None),
+    ]
+    for method, url, payload in requests:
+        resp = client.request(method, url, json=payload, headers=h)
+        assert resp.status_code == 500, (
+            f"{method} {url} returned {resp.status_code}: {resp.text}"
+        )
+        assert str(vg_home) not in resp.text, f"{method} {url} leaked registry path"
+        assert "corpora.json" not in resp.text, f"{method} {url} leaked registry filename"
