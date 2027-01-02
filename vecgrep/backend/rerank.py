@@ -848,46 +848,36 @@ class _WorkerClient:
                 self.ready.clear()
             return ready
 
+    def _should_skip_start_locked(self) -> bool:
+        process = self._process
+        if self.ready.is_set() and process is not None and process.is_alive():
+            self.attempt_done.set()
+            return True
+        if self._starting or self._retiring:
+            return True
+        if process is not None and process.is_alive():
+            # A failed retirement still owns this model process.
+            self.attempt_done.set()
+            return True
+        if (
+            self._failed_at is not None
+            and time.monotonic() - self._failed_at
+            < RERANK_WORKER_FAILURE_COOLDOWN_S
+        ):
+            self.attempt_done.set()
+            return True
+        return False
+
     def ensure_started(self) -> threading.Event:
         stale_connection = None
         with self._state_lock:
-            process = self._process
-            if self.ready.is_set() and process is not None and process.is_alive():
-                self.attempt_done.set()
-                return self.attempt_done
-            if self._starting or self._retiring:
-                return self.attempt_done
-            if process is not None and process.is_alive():
-                # A failed retirement still owns this model process.
-                self.attempt_done.set()
-                return self.attempt_done
-            if (
-                self._failed_at is not None
-                and time.monotonic() - self._failed_at
-                < RERANK_WORKER_FAILURE_COOLDOWN_S
-            ):
-                self.attempt_done.set()
+            if self._should_skip_start_locked():
                 return self.attempt_done
         pressure = _worker_pressure_active()
         with self._state_lock:
             # The pressure-file read happens outside the lock. Recheck the
             # state so two cold callers cannot both decide to spawn.
-            process = self._process
-            if self.ready.is_set() and process is not None and process.is_alive():
-                self.attempt_done.set()
-                return self.attempt_done
-            if self._starting or self._retiring:
-                return self.attempt_done
-            if process is not None and process.is_alive():
-                # A failed retirement still owns this model process.
-                self.attempt_done.set()
-                return self.attempt_done
-            if (
-                self._failed_at is not None
-                and time.monotonic() - self._failed_at
-                < RERANK_WORKER_FAILURE_COOLDOWN_S
-            ):
-                self.attempt_done.set()
+            if self._should_skip_start_locked():
                 return self.attempt_done
             if pressure:
                 if not self._pressure_logged:
@@ -1248,53 +1238,6 @@ def _score_key(model_name: str, query: str, text: str) -> str:
     digest.update(text.encode("utf-8", "replace"))
     digest.update(b"\x00")
     return digest.hexdigest()
-
-
-def _score_cache_get(key: str) -> float | None:
-    if RERANK_SCORE_CACHE_SIZE <= 0:
-        return None
-    with _score_lock:
-        value = _score_cache.get(key)
-        if value is not None:
-            _score_cache.move_to_end(key)
-        return value
-
-
-def _score_cache_put(key: str, value: float) -> None:
-    if RERANK_SCORE_CACHE_SIZE <= 0:
-        return
-    with _score_lock:
-        _score_cache[key] = value
-        _score_cache.move_to_end(key)
-        while len(_score_cache) > RERANK_SCORE_CACHE_SIZE:
-            _score_cache.popitem(last=False)
-
-
-def _score_cache_get_many(keys: list[str]) -> list[float | None]:
-    if RERANK_SCORE_CACHE_SIZE <= 0:
-        return [None] * len(keys)
-    with _score_lock:
-        out: list[float | None] = []
-        cache = _score_cache
-        for key in keys:
-            value = cache.get(key)
-            if value is not None:
-                cache.move_to_end(key)
-            out.append(value)
-        return out
-
-
-def _score_cache_put_many(items: list[tuple[str, float]]) -> None:
-    max_size = RERANK_SCORE_CACHE_SIZE
-    if max_size <= 0 or not items:
-        return
-    with _score_lock:
-        cache = _score_cache
-        for key, value in items:
-            cache[key] = value
-            cache.move_to_end(key)
-        while len(cache) > max_size:
-            cache.popitem(last=False)
 
 
 def clear_score_cache() -> None:

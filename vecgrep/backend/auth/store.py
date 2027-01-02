@@ -161,7 +161,6 @@ class TokenStore:
         self._codes: dict[str, AuthorizationCode] = {}
         self._clients: dict[str, OAuthClientInformationFull] = {}
         self._path = path
-        self._loaded_mtime: float = 0.0
         self._loaded_stat: tuple[int, int, int] | None = None
         self._default_resource = default_resource
         if google_registry_path is None and path:
@@ -217,7 +216,6 @@ class TokenStore:
         self._families.clear()
         self._retired_legacy.clear()
         self._loaded_stat = None
-        self._loaded_mtime = 0.0
 
     def _disk_stat(self) -> tuple[int, int, int] | None:
         if not self._path:
@@ -270,7 +268,6 @@ class TokenStore:
                 self._clear_state_unlocked()
                 return
             self._loaded_stat = (st.st_mtime_ns, st.st_ino, st.st_size)
-            self._loaded_mtime = st.st_mtime
             self._access, self._refresh, self._clients = access, refresh, clients
             self._families, self._retired_legacy = families, retired
             changed = False
@@ -406,7 +403,6 @@ class TokenStore:
         try:
             st = os.stat(self._path)
             self._loaded_stat = (st.st_mtime_ns, st.st_ino, st.st_size)
-            self._loaded_mtime = st.st_mtime
         except OSError:
             pass
 

@@ -919,8 +919,6 @@ class SearchResult:
     _asm_words: list[str] | None = field(default=None, init=False, repr=False, compare=False)
     _asm_shingles: frozenset[str] | None = field(
         default=None, init=False, repr=False, compare=False)
-    _asm_word_counts: dict[str, int] | None = field(
-        default=None, init=False, repr=False, compare=False)
     _asm_char_counts: dict[str, int] | None = field(
         default=None, init=False, repr=False, compare=False)
 
@@ -1240,6 +1238,18 @@ class VecgrepService:
     def _recover_corpus_locked(self, corpus_name: str) -> bool:
         record = self.mutations.read(corpus_name)
         collection = _collection_for(corpus_name)
+
+        def _purge_empty_corpus(*, finish_mutation: bool = True) -> None:
+            self.store.drop_collection(collection)
+            self.bm25.drop(corpus_name)
+            self.bm25.clear_dirty(corpus_name)
+            self._drop_explorer_catalog(corpus_name)
+            if self.registry.has(corpus_name):
+                self.registry.delete(corpus_name)
+            self.registry.clear_dirty(corpus_name)
+            if finish_mutation:
+                self.mutations.finish(corpus_name)
+
         if record is None:
             if self.registry.is_deferred(corpus_name):
                 return False
@@ -1259,11 +1269,7 @@ class VecgrepService:
                 return True
             live_count = self.store.count(collection)
             if live_count == 0 and not self.registry.has(corpus_name):
-                self.store.drop_collection(collection)
-                self.bm25.drop(corpus_name)
-                self.bm25.clear_dirty(corpus_name)
-                self._drop_explorer_catalog(corpus_name)
-                self.registry.clear_dirty(corpus_name)
+                _purge_empty_corpus(finish_mutation=False)
                 return True
             known_fields = {f.name for f in fields(Corpus)}
             corpus = (
@@ -1291,14 +1297,7 @@ class VecgrepService:
             return True
 
         if operation == "delete_corpus":
-            self.store.drop_collection(collection)
-            self.bm25.drop(corpus_name)
-            self.bm25.clear_dirty(corpus_name)
-            self._drop_explorer_catalog(corpus_name)
-            if self.registry.has(corpus_name):
-                self.registry.delete(corpus_name)
-            self.registry.clear_dirty(corpus_name)
-            self.mutations.finish(corpus_name)
+            _purge_empty_corpus()
             return True
 
         if operation not in {"index_source", "delete_source"}:
@@ -1357,14 +1356,7 @@ class VecgrepService:
 
         live_count = self.store.count(collection)
         if metadata is None and live_count == 0:
-            self.store.drop_collection(collection)
-            self.bm25.drop(corpus_name)
-            self.bm25.clear_dirty(corpus_name)
-            self._drop_explorer_catalog(corpus_name)
-            if self.registry.has(corpus_name):
-                self.registry.delete(corpus_name)
-            self.registry.clear_dirty(corpus_name)
-            self.mutations.finish(corpus_name)
+            _purge_empty_corpus()
             return True
         if metadata is None:
             raise CorpusError(
@@ -3738,26 +3730,6 @@ class VecgrepService:
                 return text
         return ""
 
-    def _source_texts_for(
-        self, corpus_name: str, source_ids: list[str]
-    ) -> dict[str, str]:
-        """_source_text_for over many sources in one round trip."""
-        if not source_ids:
-            return {}
-        collection = _collection_for(corpus_name)
-        wanted = list(dict.fromkeys(source_ids))
-        by_carrier = {_chunk_id(corpus_name, s, 0): s for s in wanted}
-        found = self.store.get_many_by_id(collection, list(by_carrier))
-        out: dict[str, str] = {}
-        for pid, payload in found.items():
-            text = (payload or {}).get("source_text", "") or ""
-            if text:
-                out[by_carrier[pid]] = text
-        for sid in wanted:
-            if sid not in out:
-                out[sid] = self._source_text_for(corpus_name, sid)
-        return out
-
     def _payload_for_result(self, r: SearchResult) -> dict | None:
         """Stored payload for a result's chunk. Carries the precomputed
         context fields; source_text only when the chunk is its carrier."""
@@ -3777,8 +3749,6 @@ class VecgrepService:
         on the count check below, which the caller then re-verifies before
         anything is dropped.
         """
-        from qdrant_client.http import models as qm
-
         offset: object = None
         batch_idx = 0
         while True:
@@ -4128,34 +4098,8 @@ class VecgrepService:
             for f in (user_filters or [])
         )
         queued = time.monotonic()
-        needs_recovery = False
-        with self.locks.read(corpus.name, timeout=timeout):
-            if self._has_pending_recovery(corpus.name):
-                needs_recovery = True
-            else:
-                waited = time.monotonic() - queued
-                if timer is not None:
-                    timer.add("admit", waited)
-                if waited >= SLOW_ADMISSION_S:
-                    logger.warning(
-                        "corpus %s took %.1fs to admit a search", corpus.name, waited
-                    )
-                corpus = self.registry.get(corpus.name, include_sources=needs_sources)
-                return self._search_one_locked(
-                    corpus,
-                    query,
-                    top_k,
-                    mode,
-                    explain,
-                    query_vectors,
-                    timer,
-                    user_filters=user_filters,
-                    effective_filters=effective_filters,
-                )
 
-        if needs_recovery:
-            self._recover_if_pending(corpus.name)
-        with self.locks.read(corpus.name, timeout=timeout):
+        def _finish_locked() -> list[SearchResult]:
             waited = time.monotonic() - queued
             if timer is not None:
                 # Time spent queued behind an indexer's write lock: the gap
@@ -4167,9 +4111,9 @@ class VecgrepService:
                 )
             # A migration/delete may have completed while query assembly was
             # selecting corpora. Re-resolve metadata inside admission.
-            corpus = self.registry.get(corpus.name, include_sources=needs_sources)
+            resolved = self.registry.get(corpus.name, include_sources=needs_sources)
             return self._search_one_locked(
-                corpus,
+                resolved,
                 query,
                 top_k,
                 mode,
@@ -4179,6 +4123,14 @@ class VecgrepService:
                 user_filters=user_filters,
                 effective_filters=effective_filters,
             )
+
+        with self.locks.read(corpus.name, timeout=timeout):
+            if not self._has_pending_recovery(corpus.name):
+                return _finish_locked()
+
+        self._recover_if_pending(corpus.name)
+        with self.locks.read(corpus.name, timeout=timeout):
+            return _finish_locked()
 
     def _search_one_locked(
         self,
@@ -5922,7 +5874,6 @@ class VecgrepService:
         return self._promote_corpus(record)
 
     def _promote_corpus(self, record: dict) -> Corpus:
-        from qdrant_client.http import models as qm
         name, temp_name = record["corpus"], record["temp_name"]
         target = Corpus(**record["corpus_target"])
         source, dest = _collection_for(temp_name), _collection_for(name)
@@ -5988,7 +5939,6 @@ class VecgrepService:
             qdrant/                collection storage (dir tree)
             bm25.pkl               inverted index pickle (if present)
         """
-        import json
         import tarfile
         import tempfile
 
@@ -6038,7 +5988,6 @@ class VecgrepService:
 
     def import_corpus(self, archive: Path, rename: str | None = None) -> Corpus:
         """Restore a corpus from a tarball produced by export_corpus()."""
-        import json
         import tarfile
         import tempfile
 
@@ -7611,26 +7560,6 @@ def _payload_to_filter_stub(payload: dict) -> SearchResult:
         source_id=payload.get("source_id", "") or "",
         corpus=payload.get("corpus", "") or "",
         metadata=payload.get("metadata", {}) or {},
-        chunk_id="",
-        matched_by=[],
-        doc_timestamp=float(doc_ts) if doc_ts is not None else None,
-    )
-
-
-def _hit_to_filter_stub(h: StoredHit) -> SearchResult:
-    """Minimal SearchResult for vector post-filtering without `calibrated_pct` or `uuid5`."""
-    doc_ts = h.doc_timestamp
-    return SearchResult(
-        score=0.0,
-        similarity_pct=0.0,
-        chunk="",
-        chunk_start=0,
-        chunk_end=0,
-        context_before="",
-        context_after="",
-        source_id=h.source_id,
-        corpus=h.corpus,
-        metadata=h.metadata or {},
         chunk_id="",
         matched_by=[],
         doc_timestamp=float(doc_ts) if doc_ts is not None else None,

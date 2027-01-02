@@ -19,7 +19,8 @@ from .base import (
     AdapterError,
     Document,
     load_json_file,
-    try_load_json_file,
+    matches_json_export,
+    unique_export_source_id,
 )
 from .registry import register_adapter
 
@@ -108,15 +109,7 @@ class ChatGPTExportAdapter(Adapter):
 
     @classmethod
     def matches(cls, source: str) -> bool:
-        if source.startswith(("http://", "https://")):
-            return False
-        p = Path(source)
-        if not p.is_file() or p.suffix.lower() != ".json":
-            return False
-        obj = try_load_json_file(p)
-        if obj is None:
-            return False
-        return _looks_like_chatgpt_export(obj)
+        return matches_json_export(source, _looks_like_chatgpt_export)
 
     def load(self, source: str) -> Iterator[Document]:
         p = Path(source)
@@ -149,24 +142,9 @@ class ChatGPTExportAdapter(Adapter):
             if not lines:
                 continue
 
-            raw_id = conv.get("id")
-            raw_title = conv.get("title")
-            title = str(raw_title) if raw_title else (str(raw_id) if raw_id else "untitled")
-            if raw_id:
-                base_cid = str(raw_id)
-            elif raw_title:
-                base_cid = str(raw_title)
-            else:
-                base_cid = f"untitled-{idx}"
-            source_id = f"{resolved}#{base_cid}"
-            if source_id in seen_source_ids:
-                suffix = idx
-                candidate = f"{resolved}#{base_cid}-{suffix}"
-                while candidate in seen_source_ids:
-                    suffix += 1
-                    candidate = f"{resolved}#{base_cid}-{suffix}"
-                source_id = candidate
-            seen_source_ids.add(source_id)
+            title, source_id = unique_export_source_id(
+                resolved, conv.get("id"), conv.get("title"), idx, seen_source_ids
+            )
 
             create_time = conv.get("create_time")
             yield Document(

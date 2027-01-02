@@ -443,6 +443,23 @@ def summarize(corpus: str, after: str | None, before: str | None,
         raise click.ClickException(str(e))
 
 
+def _result_to_cli_dict(r) -> dict[str, Any]:
+    return {
+        "similarity_pct": r.similarity_pct,
+        "chunk": r.chunk,
+        "context_before": r.context_before,
+        "context_after": r.context_after,
+        "source_id": r.source_id,
+        "corpus": r.corpus,
+        "metadata": r.metadata,
+        "matched_by": r.matched_by,
+        "relevance_pct": r.relevance_pct,
+        "relevance_label": r.relevance_label,
+        "source_label": r.source_label,
+        "explain": r.explain or {},
+    }
+
+
 def _run_budget_search(
     query: str,
     corpora: tuple[str, ...],
@@ -488,23 +505,7 @@ def _run_budget_search(
             )
         except (CorpusError, EmbedBackendError) as e:
             raise click.ClickException(str(e))
-        hits = [
-            {
-                "similarity_pct": r.similarity_pct,
-                "chunk": r.chunk,
-                "context_before": r.context_before,
-                "context_after": r.context_after,
-                "source_id": r.source_id,
-                "corpus": r.corpus,
-                "metadata": r.metadata,
-                "matched_by": r.matched_by,
-                "relevance_pct": r.relevance_pct,
-                "relevance_label": r.relevance_label,
-                "source_label": r.source_label,
-                "explain": r.explain or {},
-            }
-            for r in full
-        ]
+        hits = [_result_to_cli_dict(r) for r in full]
         stubs = [
             {
                 "chunk_id": s.chunk_id,
@@ -761,23 +762,7 @@ def search(
                 raise click.ClickException(str(e))
             raise
         _print_search_warnings([asdict(w) for w in outcome.warnings])
-        return [
-            {
-                "similarity_pct": r.similarity_pct,
-                "chunk": r.chunk,
-                "context_before": r.context_before,
-                "context_after": r.context_after,
-                "source_id": r.source_id,
-                "corpus": r.corpus,
-                "metadata": r.metadata,
-                "matched_by": r.matched_by,
-                "relevance_pct": r.relevance_pct,
-                "relevance_label": r.relevance_label,
-                "source_label": r.source_label,
-                "explain": r.explain or {},
-            }
-            for r in outcome.results
-        ]
+        return [_result_to_cli_dict(r) for r in outcome.results]
 
     if not watch:
         _print_results(run_once(), json_out)
@@ -978,6 +963,19 @@ def corpora_delete(name: str, yes: bool) -> None:
     click.echo(f"deleted: {name}")
 
 
+def _update_corpus_setting(
+    api_path: str, payload: dict[str, Any], field: str, local_setter, default=None
+):
+    if _api_alive():
+        return _post(api_path, payload).get(field, default)
+    svc = VecgrepService()
+    try:
+        corpus = local_setter(svc)
+    except CorpusError as e:
+        raise click.ClickException(str(e))
+    return getattr(corpus, field)
+
+
 @corpora.command("decay")
 @click.argument("name")
 @click.option(
@@ -992,16 +990,12 @@ def corpora_delete(name: str, yes: bool) -> None:
 def corpora_decay(name: str, half_life: float | None, off: bool) -> None:
     """Set or clear a corpus's recency-decay half-life (no re-index needed)."""
     value = None if off else half_life
-    if _api_alive():
-        c = _post(f"/api/corpora/{name}/decay", {"half_life_days": value})
-        hl = c.get("decay_half_life_days")
-    else:
-        svc = VecgrepService()
-        try:
-            corpus = svc.set_decay(name, value)
-        except CorpusError as e:
-            raise click.ClickException(str(e))
-        hl = corpus.decay_half_life_days
+    hl = _update_corpus_setting(
+        f"/api/corpora/{name}/decay",
+        {"half_life_days": value},
+        "decay_half_life_days",
+        lambda svc: svc.set_decay(name, value),
+    )
     if hl:
         click.echo(f"{name}: recency decay half-life = {hl:g} days")
     else:
@@ -1018,16 +1012,13 @@ def corpora_decay(name: str, half_life: float | None, off: bool) -> None:
 )
 def corpora_weight(name: str, factor: float | None) -> None:
     """Set or reset a corpus's cross-corpus rank weight (no re-index needed)."""
-    if _api_alive():
-        c = _post(f"/api/corpora/{name}/weight", {"weight": factor})
-        w = c.get("rank_weight", 1.0)
-    else:
-        svc = VecgrepService()
-        try:
-            corpus = svc.set_rank_weight(name, factor)
-        except CorpusError as e:
-            raise click.ClickException(str(e))
-        w = corpus.rank_weight
+    w = _update_corpus_setting(
+        f"/api/corpora/{name}/weight",
+        {"weight": factor},
+        "rank_weight",
+        lambda svc: svc.set_rank_weight(name, factor),
+        default=1.0,
+    )
     click.echo(f"{name}: cross-corpus rank weight = {w:g}")
 
 
@@ -1037,16 +1028,12 @@ def corpora_weight(name: str, factor: float | None) -> None:
               help="BM25 fusion weight for this corpus (0 = vector-only ranking). Omit to use the default.")
 def corpora_bm25_weight(name: str, factor: float | None) -> None:
     """Pin or reset a corpus's BM25 fusion weight (no re-index needed)."""
-    if _api_alive():
-        c = _post(f"/api/corpora/{name}/bm25-weight", {"weight": factor})
-        w = c.get("bm25_weight")
-    else:
-        svc = VecgrepService()
-        try:
-            corpus = svc.set_bm25_weight(name, factor)
-        except CorpusError as e:
-            raise click.ClickException(str(e))
-        w = corpus.bm25_weight
+    w = _update_corpus_setting(
+        f"/api/corpora/{name}/bm25-weight",
+        {"weight": factor},
+        "bm25_weight",
+        lambda svc: svc.set_bm25_weight(name, factor),
+    )
     click.echo(f"{name}: bm25 weight = {'default' if w is None else format(w, 'g')}")
 
 
@@ -1378,8 +1365,6 @@ def bm25_rebuild(corpus: str) -> None:
     pre-tokenized text, so an old sidecar cannot match tokens the new
     tokenizer produces (e.g. CJK bigrams, added 2026-08).
     """
-    from ..backend.service import VecgrepService
-
     svc = VecgrepService()
     t0 = time.time()
     n = svc.rebuild_bm25(corpus)
@@ -1397,7 +1382,6 @@ def temp_sweep() -> None:
 
     Search already hides expired docs; this reclaims their files and index
     entries. Touches no other corpus."""
-    from ..backend.service import VecgrepService
     from ..backend.write.temp import sweep_expired, temp_corpus
 
     corpus = temp_corpus()
@@ -1420,7 +1404,6 @@ def retired_sweep() -> None:
 
     Search already hides retired docs; this removes them from the index and
     keeps each file as a .bak. Touches only VECGREP_DIRECT_WRITE_CORPUS."""
-    from ..backend.service import VecgrepService
     from ..backend.write.retire import retire_corpus, sweep_retired
 
     corpus = retire_corpus()
@@ -1511,8 +1494,6 @@ def cache_sweep(
     Run with --dry-run first; follow with `vecgrep cache compact` to give the
     space back to the filesystem.
     """
-    from ..backend.service import VecgrepService
-
     svc = VecgrepService()
     rep = svc.cache_sweep(
         dry_run=dry_run,
@@ -1574,8 +1555,6 @@ def _relative_age(ts: float) -> str:
     """
     if not ts or ts <= 0:
         return "never"
-    import time
-
     delta = time.time() - ts
     if delta < 0:
         return "now"

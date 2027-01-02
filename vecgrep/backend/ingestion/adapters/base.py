@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -64,6 +64,39 @@ def load_json_file(p: Path, source: str) -> object:
         return json.loads(p.read_text(encoding="utf-8-sig", errors="replace"))
     except (OSError, json.JSONDecodeError) as e:
         raise AdapterError(f"Could not parse {source}: {e}") from e
+
+
+def matches_json_export(source: str, predicate: Callable[[object], bool]) -> bool:
+    """Shared matches() check for local .json chat-export adapters."""
+    if source.startswith(("http://", "https://")):
+        return False
+    p = Path(source)
+    if not p.is_file() or p.suffix.lower() != ".json":
+        return False
+    obj = try_load_json_file(p)
+    return obj is not None and predicate(obj)
+
+
+def unique_export_source_id(
+    resolved: str,
+    raw_id: object,
+    raw_title: object,
+    idx: int,
+    seen: set[str],
+) -> tuple[str, str]:
+    """Derive (title, unique source_id) for one conversation in an export file."""
+    title = str(raw_title) if raw_title else (str(raw_id) if raw_id else "untitled")
+    base_cid = str(raw_id) if raw_id else (str(raw_title) if raw_title else f"untitled-{idx}")
+    source_id = f"{resolved}#{base_cid}"
+    if source_id in seen:
+        suffix = idx
+        candidate = f"{resolved}#{base_cid}-{suffix}"
+        while candidate in seen:
+            suffix += 1
+            candidate = f"{resolved}#{base_cid}-{suffix}"
+        source_id = candidate
+    seen.add(source_id)
+    return title, source_id
 
 
 @dataclass

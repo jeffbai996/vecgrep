@@ -276,30 +276,6 @@ def _meta_sql_clause(
     return (f"({pos_expr} = 0)" if negated else f"({pos_expr} = 1)"), params
 
 
-def _sql_filter_clauses(
-    source_ids: set[str] | list[str] | None = None,
-    filter_clauses: list[Any] | None = None,
-    clauses_list: list[Any] | None = None,
-    *,
-    default_active: bool = False,
-    now: float | None = None,
-    use_meta_table: bool = False,
-    skip_default_active: bool = False,
-    **kwargs: Any,
-) -> tuple[list[str], list[Any]]:
-    clauses, params, _ = _compile_sql_filter_clauses(
-        source_ids=source_ids,
-        filter_clauses=filter_clauses,
-        clauses_list=clauses_list,
-        default_active=default_active,
-        now=now,
-        use_meta_table=use_meta_table,
-        skip_default_active=skip_default_active,
-        **kwargs,
-    )
-    return clauses, params
-
-
 def _compile_sql_filter_clauses(
     source_ids: set[str] | list[str] | None = None,
     filter_clauses: list[Any] | None = None,

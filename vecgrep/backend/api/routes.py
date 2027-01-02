@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hmac
 import logging
 import threading
@@ -144,68 +145,73 @@ def list_corpora(include_hidden: bool = False) -> list[CorpusOut]:
             if include_hidden or not svc.is_hidden_corpus(c.name)]
 
 
-@router.delete("/corpora/{name}")
-def delete_corpus(name: str) -> dict:
-    svc = _service()
+def _corpus_error_status(exc: CorpusError) -> int:
+    return 404 if str(exc).startswith("No such corpus:") else 400
+
+
+@contextlib.contextmanager
+def _map_route_errors(
+    *,
+    value_error_status: int | None = None,
+    include_reranker: bool = False,
+):
     try:
-        svc.delete_corpus(name)
+        yield
+    except ValueError as e:
+        if value_error_status is None:
+            raise
+        raise HTTPException(status_code=value_error_status, detail=str(e))
     except CorpusError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except _SEARCH_UNAVAILABLE_ERRORS as exc:
-        raise HTTPException(status_code=503, detail={"error": "search_unavailable", "reason": str(exc)})
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "search_unavailable", "reason": str(exc)},
+        )
+    except RerankerError as e:
+        if not include_reranker:
+            raise
+        raise HTTPException(status_code=503, detail=str(e))
+
+
+def _update_corpus_setting(method_name: str, name: str, value: float | None) -> CorpusOut:
+    svc = _service()
+    try:
+        corpus = getattr(svc, method_name)(name, value)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except CorpusError as e:
+        raise HTTPException(status_code=_corpus_error_status(e), detail=str(e))
+    return CorpusOut(**asdict(svc.discovery_corpus(corpus.name)))
+
+
+@router.delete("/corpora/{name}")
+def delete_corpus(name: str) -> dict:
+    with _map_route_errors():
+        _service().delete_corpus(name)
     return {"deleted": name}
 
 
 @router.get("/corpora/{name}/filters")
 def corpus_filters(name: str) -> dict:
     """Describe the filter expressions available for this corpus."""
-    svc = _service()
-    try:
-        return svc.filterable_fields(name)
-    except CorpusError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except _SEARCH_UNAVAILABLE_ERRORS as exc:
-        raise HTTPException(status_code=503, detail={"error": "search_unavailable", "reason": str(exc)})
-
-
-def _corpus_error_status(exc: CorpusError) -> int:
-    return 404 if str(exc).startswith("No such corpus:") else 400
+    with _map_route_errors():
+        return _service().filterable_fields(name)
 
 
 @router.post("/corpora/{name}/decay", response_model=CorpusOut)
 def set_decay(name: str, req: DecayRequest) -> CorpusOut:
-    svc = _service()
-    try:
-        corpus = svc.set_decay(name, req.half_life_days)
-    except ValueError as e:
-        raise HTTPException(status_code=422, detail=str(e))
-    except CorpusError as e:
-        raise HTTPException(status_code=_corpus_error_status(e), detail=str(e))
-    return CorpusOut(**asdict(svc.discovery_corpus(corpus.name)))
+    return _update_corpus_setting("set_decay", name, req.half_life_days)
 
 
 @router.post("/corpora/{name}/weight", response_model=CorpusOut)
 def set_rank_weight(name: str, req: WeightRequest) -> CorpusOut:
-    svc = _service()
-    try:
-        corpus = svc.set_rank_weight(name, req.weight)
-    except ValueError as e:
-        raise HTTPException(status_code=422, detail=str(e))
-    except CorpusError as e:
-        raise HTTPException(status_code=_corpus_error_status(e), detail=str(e))
-    return CorpusOut(**asdict(svc.discovery_corpus(corpus.name)))
+    return _update_corpus_setting("set_rank_weight", name, req.weight)
 
 
 @router.post("/corpora/{name}/bm25-weight", response_model=CorpusOut)
 def set_bm25_weight(name: str, req: Bm25WeightRequest) -> CorpusOut:
-    svc = _service()
-    try:
-        corpus = svc.set_bm25_weight(name, req.weight)
-    except ValueError as e:
-        raise HTTPException(status_code=422, detail=str(e))
-    except CorpusError as e:
-        raise HTTPException(status_code=_corpus_error_status(e), detail=str(e))
-    return CorpusOut(**asdict(svc.discovery_corpus(corpus.name)))
+    return _update_corpus_setting("set_bm25_weight", name, req.weight)
 
 
 @router.post("/corpora/{name}/context", response_model=CorpusOut)
@@ -222,13 +228,8 @@ def set_corpus_context(name: str, req: CorpusContextRequest) -> CorpusOut:
 
 @router.delete("/corpora/{name}/source/{id:path}")
 def delete_source(name: str, id: str) -> dict:
-    svc = _service()
-    try:
-        svc.delete_source(name, id)
-    except CorpusError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except _SEARCH_UNAVAILABLE_ERRORS as exc:
-        raise HTTPException(status_code=503, detail={"error": "search_unavailable", "reason": str(exc)})
+    with _map_route_errors():
+        _service().delete_source(name, id)
     return {"deleted": id}
 
 
@@ -309,7 +310,7 @@ def search(req: SearchRequest) -> SearchResponse:
     }
     if req.rerank_pool is not None:
         common["rerank_pool"] = req.rerank_pool
-    try:
+    with _map_route_errors(include_reranker=True):
         if req.budget:
             # Breadth mode: full head + one-line stub tail. Expand a stub via
             # GET /api/chunk/{corpus}/{chunk_id}.
@@ -367,12 +368,6 @@ def search(req: SearchRequest) -> SearchResponse:
             corpus_names=req.corpora,
             **common,
         )
-    except CorpusError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except _SEARCH_UNAVAILABLE_ERRORS as exc:
-        raise HTTPException(status_code=503, detail={"error": "search_unavailable", "reason": str(exc)})
-    except RerankerError as e:
-        raise HTTPException(status_code=503, detail=str(e))
     return SearchResponse(
         took_ms=took(),
         hits=[_hit_out(r) for r in outcome.results],
@@ -389,11 +384,10 @@ def search(req: SearchRequest) -> SearchResponse:
 def timeline(req: TimelineRequest) -> list[TimelineGroup]:
     """'What happened?' mode: contiguous chronological slices grouped by
     source file, transcript slices parsed into (speaker, time, text) events."""
-    svc = _service()
     if req.mode not in ("hybrid", "vector", "bm25"):
         raise HTTPException(status_code=400, detail=f"Unknown search mode: {req.mode}")
-    try:
-        groups = svc.timeline(
+    with _map_route_errors():
+        groups = _service().timeline(
             req.query,
             req.corpus,
             top_k=req.top_k,
@@ -402,10 +396,6 @@ def timeline(req: TimelineRequest) -> list[TimelineGroup]:
             mode=req.mode,
             filters=req.filters or None,
         )
-    except CorpusError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except _SEARCH_UNAVAILABLE_ERRORS as exc:
-        raise HTTPException(status_code=503, detail={"error": "search_unavailable", "reason": str(exc)})
     return [TimelineGroup(**g) for g in groups]
 
 
@@ -414,23 +404,19 @@ def incident(req: IncidentRequest) -> dict | None:
     """Structured incident reconstruction with primary and related evidence."""
     if req.mode not in ("hybrid", "vector", "bm25"):
         raise HTTPException(status_code=400, detail=f"Unknown search mode: {req.mode}")
-    try:
+    with _map_route_errors():
         return _service().incident(
             req.query,
             req.corpus,
             mode=req.mode,
             filters=req.filters or None,
         )
-    except CorpusError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except _SEARCH_UNAVAILABLE_ERRORS as exc:
-        raise HTTPException(status_code=503, detail={"error": "search_unavailable", "reason": str(exc)})
 
 
 @router.post("/browse")
 def browse(req: BrowseRequest) -> list[dict]:
     """Location-first reading by channel, date/range, or source path."""
-    try:
+    with _map_route_errors(value_error_status=400):
         return _service().browse(
             req.corpus,
             channel=req.channel,
@@ -440,12 +426,6 @@ def browse(req: BrowseRequest) -> list[dict]:
             until=req.until,
             tail=req.tail,
         )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except CorpusError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except _SEARCH_UNAVAILABLE_ERRORS as exc:
-        raise HTTPException(status_code=503, detail={"error": "search_unavailable", "reason": str(exc)})
 
 
 @router.get("/explorer/{corpus}")
@@ -458,7 +438,7 @@ def explore_corpus(
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict:
     """List logical folders and source documents without touching chunks."""
-    try:
+    with _map_route_errors(value_error_status=400):
         return _service().explore(
             corpus,
             path=path,
@@ -467,12 +447,6 @@ def explore_corpus(
             offset=offset,
             limit=limit,
         )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except CorpusError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except _SEARCH_UNAVAILABLE_ERRORS as exc:
-        raise HTTPException(status_code=503, detail={"error": "search_unavailable", "reason": str(exc)})
 
 
 @router.get("/explorer/{corpus}/source")
@@ -482,16 +456,10 @@ def explorer_source(
     max_chars: int = Query(default=100_000, ge=1_000, le=200_000),
 ) -> dict:
     """Read one explorer document and include its logical catalog home."""
-    try:
+    with _map_route_errors(value_error_status=400):
         source = _service().explorer_source(
             corpus, source_id, max_chars=max_chars
         )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except CorpusError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except _SEARCH_UNAVAILABLE_ERRORS as exc:
-        raise HTTPException(status_code=503, detail={"error": "search_unavailable", "reason": str(exc)})
     if source is None:
         raise HTTPException(status_code=404, detail="source not found")
     return source
@@ -538,13 +506,8 @@ def oauth_revoke_client(req: dict) -> dict:
 @router.get("/related/{corpus}/{chunk_id}")
 def related(corpus: str, chunk_id: str, top_k: int = Query(default=8, ge=1, le=100)) -> dict:
     """Nearest neighbours of an existing chunk (query-by-example)."""
-    svc = _service()
-    try:
-        results = svc.related(chunk_id, corpus, top_k=top_k)
-    except CorpusError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except _SEARCH_UNAVAILABLE_ERRORS as exc:
-        raise HTTPException(status_code=503, detail={"error": "search_unavailable", "reason": str(exc)})
+    with _map_route_errors():
+        results = _service().related(chunk_id, corpus, top_k=top_k)
     return {"hits": [_hit_out(r).model_dump() for r in results]}
 
 
@@ -708,25 +671,17 @@ def instance_health() -> dict:
 @router.get("/stats/{corpus}")
 def corpus_stats(corpus: str) -> dict:
     """Corpus health snapshot (counts, date coverage, gaps, source sizes)."""
-    try:
+    with _map_route_errors():
         return _service().corpus_stats(corpus)
-    except CorpusError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except _SEARCH_UNAVAILABLE_ERRORS as exc:
-        raise HTTPException(status_code=503, detail={"error": "search_unavailable", "reason": str(exc)})
 
 
 @router.get("/summarize/{corpus}")
 def summarize_corpus(corpus: str, after: str = "", before: str = "",
                      sample: int = Query(default=40, ge=0, le=500)) -> dict:
     """Rollup: speakers, span, top sources, sampled chunks (explicit flag)."""
-    try:
+    with _map_route_errors():
         return _service().summarize_corpus(
             corpus, after=after or None, before=before or None, sample=sample)
-    except CorpusError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except _SEARCH_UNAVAILABLE_ERRORS as exc:
-        raise HTTPException(status_code=503, detail={"error": "search_unavailable", "reason": str(exc)})
 
 
 @router.get("/chunk/{corpus}/{chunk_id}", response_model=ChunkWindow)
@@ -746,13 +701,8 @@ def get_chunk(corpus: str, chunk_id: str, window: str = str(_DEFAULT_CHUNK_WINDO
         if win < 0:
             raise HTTPException(status_code=400, detail="window must be >= 0")
         win = min(win, _MAX_CHUNK_WINDOW)
-    svc = _service()
-    try:
-        data = svc.get_chunk_window(corpus, chunk_id, win)
-    except CorpusError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except _SEARCH_UNAVAILABLE_ERRORS as exc:
-        raise HTTPException(status_code=503, detail={"error": "search_unavailable", "reason": str(exc)})
+    with _map_route_errors():
+        data = _service().get_chunk_window(corpus, chunk_id, win)
     if data is None:
         raise HTTPException(status_code=404, detail=f"chunk {chunk_id} not found in {corpus}")
     return ChunkWindow(**data)

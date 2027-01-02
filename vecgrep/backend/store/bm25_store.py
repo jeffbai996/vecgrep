@@ -32,7 +32,6 @@ from rank_bm25 import BM25Okapi
 # pattern was `[A-Za-z]+|\d+` and every CJK character was silently dropped.
 _CJK = "\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af"
 _TOKEN = re.compile(rf"[A-Za-z]+|\d+|[{_CJK}]+", re.UNICODE)
-_CJK_RUN = re.compile(rf"^[{_CJK}]+$")
 _CAMEL_SPLIT = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 # Minimum query-term coverage required for a doc to be a BM25 candidate.

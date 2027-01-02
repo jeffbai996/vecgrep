@@ -40,7 +40,6 @@ import contextvars
 import ipaddress
 import json
 from collections.abc import Callable
-from dataclasses import asdict
 from typing import Any, Literal
 from urllib.parse import parse_qsl
 
@@ -126,6 +125,7 @@ def _server_icons() -> list:
 
 from ..backend.config import get_settings as _get_settings
 from ..backend.service import VecgrepService
+from ..backend.write.confirm import _index_corpus_file
 from ..backend.write.temp import time_left as _time_left
 from .search_policy import (
     DEFAULT_RESPONSE_TOKEN_CEILING as _DEFAULT_RESPONSE_TOKEN_CEILING,
@@ -420,7 +420,7 @@ def _fanout_chunk_count(svc, args: dict, counts: list[int] | dict[str, int] | No
                         total += counts.get(str(name), 0)
                 return total
         return sum(counts.values())
-    elif isinstance(counts, (list, tuple)):
+    if isinstance(counts, (list, tuple)):
         return sum(counts)
     return 0
 
@@ -1092,6 +1092,29 @@ def _apply_patch(body: str, old_str: str, new_str: str) -> str:
     return body.replace(old_str, new_str, 1)
 
 
+def _finalize_proposal(
+    pr, corpus: str, status_action: str, prefix: dict[str, Any] | None = None, **extra: Any
+) -> str:
+    """Persist a pending proposal, fire the operator hook, and render its JSON reply."""
+    _pending_store().put(pr)
+    preview = (
+        pr.rendered
+        if len(pr.rendered) <= PROPOSE_PREVIEW_CHARS
+        else pr.rendered[:PROPOSE_PREVIEW_CHARS] + "\n... (truncated)"
+    )
+    result: dict[str, Any] = {
+        **(prefix or {}),
+        "proposal_id": pr.proposal_id,
+        "doc_id": pr.doc_id,
+        **extra,
+        "corpus": corpus,
+        "status": f"pending — a human must run `vecgrep confirm {pr.proposal_id}` to {status_action}",
+        "preview": preview,
+    }
+    _fire_propose_hook(pr)
+    return json.dumps(result)
+
+
 def _run_propose(corpus: str, content: str | None, edit_id: str | None = None,
                  source_kind: str | None = None, tags: list[str] | None = None,
                  origin: str = "bot-suggested",
@@ -1129,6 +1152,20 @@ def _run_propose(corpus: str, content: str | None, edit_id: str | None = None,
             f"VECGREP_PROPOSE_ALLOWED_CORPORA. This guard keeps an agent from "
             f"landing a proposal in a shared corpus.")})
 
+    def _load_existing_body(verb: str) -> tuple[str | None, str | None]:
+        assert edit_id is not None
+        try:
+            existing = _doc_body(corpus, edit_id)
+        except AdapterError as exc:
+            return None, json.dumps({"error": f"invalid frontmatter: {exc}"})
+        except (OSError, ValueError) as exc:
+            return None, json.dumps({"error": str(exc)})
+        if existing is None:
+            return None, json.dumps({"error": (
+                f"doc {edit_id!r} not found in corpus {corpus!r} — can't {verb} "
+                f"a doc that doesn't exist.")})
+        return existing, None
+
     # Patch mode: old_str/new_str (edit only, mutually exclusive with content).
     # Resolve `content` to the patched body here, then fall through to the exact
     # same proposal path a full edit takes — no forked approval logic.
@@ -1145,16 +1182,10 @@ def _run_propose(corpus: str, content: str | None, edit_id: str | None = None,
         if old_str is None or new_str is None:
             return json.dumps({"error": "patch mode needs both old_str and "
                                         "new_str."})
-        try:
-            body = _doc_body(corpus, edit_id)
-        except AdapterError as exc:
-            return json.dumps({"error": f"invalid frontmatter: {exc}"})
-        except (OSError, ValueError) as exc:
-            return json.dumps({"error": str(exc)})
-        if body is None:
-            return json.dumps({"error": (
-                f"doc {edit_id!r} not found in corpus {corpus!r} — can't patch "
-                f"a doc that doesn't exist.")})
+        body, err = _load_existing_body("patch")
+        if err:
+            return err
+        assert body is not None
         try:
             content = _apply_patch(body, old_str, new_str)
         except ValueError as e:
@@ -1170,16 +1201,10 @@ def _run_propose(corpus: str, content: str | None, edit_id: str | None = None,
             return json.dumps({"error": "a meta-only edit (tags/source_kind "
                                         "without content) requires an edit "
                                         "target (doc_id)."})
-        try:
-            body = _doc_body(corpus, edit_id)
-        except AdapterError as exc:
-            return json.dumps({"error": f"invalid frontmatter: {exc}"})
-        except (OSError, ValueError) as exc:
-            return json.dumps({"error": str(exc)})
-        if body is None:
-            return json.dumps({"error": (
-                f"doc {edit_id!r} not found in corpus {corpus!r} — can't retag "
-                f"a doc that doesn't exist.")})
+        body, err = _load_existing_body("retag")
+        if err:
+            return err
+        assert body is not None
         content = body
         meta_only = True
 
@@ -1211,21 +1236,15 @@ def _run_propose(corpus: str, content: str | None, edit_id: str | None = None,
         pr = _P.propose(corpus, content, corpus_dir, meta=meta, edit_id=edit_id)
     except _P.ProposalError as e:
         return json.dumps({"error": str(e)})
-    _pending_store().put(pr)
     from ..backend.write.change_diff import change_diff
     previous = body if is_patch else (_doc_body(corpus, edit_id) or "") if edit_id else ""
-    result = {
-        **change_diff(previous, content),
-        "line_number_scope": "body",
-        "proposal_id": pr.proposal_id, "doc_id": pr.doc_id,
-        "is_edit": pr.is_edit, "corpus": corpus,
-        "status": "pending — a human must run `vecgrep confirm "
-                  f"{pr.proposal_id}` to write it",
-        "preview": (pr.rendered if len(pr.rendered) <= PROPOSE_PREVIEW_CHARS
-                    else pr.rendered[:PROPOSE_PREVIEW_CHARS] + "\n... (truncated)"),
-    }
-    _fire_propose_hook(pr)
-    return json.dumps(result)
+    return _finalize_proposal(
+        pr,
+        corpus,
+        "write it",
+        prefix={**change_diff(previous, content), "line_number_scope": "body"},
+        is_edit=pr.is_edit,
+    )
 
 
 def _run_propose_delete(corpus: str, delete_id: str,
@@ -1253,17 +1272,7 @@ def _run_propose_delete(corpus: str, delete_id: str,
                                meta={"origin": origin})
     except _P.ProposalError as e:
         return json.dumps({"error": str(e)})
-    _pending_store().put(pr)
-    result = {
-        "proposal_id": pr.proposal_id, "doc_id": pr.doc_id,
-        "is_delete": True, "corpus": corpus,
-        "status": "pending — a human must run `vecgrep confirm "
-                  f"{pr.proposal_id}` to delete it",
-        "preview": (pr.rendered if len(pr.rendered) <= PROPOSE_PREVIEW_CHARS
-                    else pr.rendered[:PROPOSE_PREVIEW_CHARS] + "\n... (truncated)"),
-    }
-    _fire_propose_hook(pr)
-    return json.dumps(result)
+    return _finalize_proposal(pr, corpus, "delete it", is_delete=True)
 
 
 def _run_propose_merge(corpus: str, doc_ids: list, content: str,
@@ -1299,17 +1308,7 @@ def _run_propose_merge(corpus: str, doc_ids: list, content: str,
                               meta=meta)
     except _P.ProposalError as e:
         return json.dumps({"error": str(e)})
-    _pending_store().put(pr)
-    result = {
-        "proposal_id": pr.proposal_id, "doc_id": pr.doc_id,
-        "absorbs": pr.merge_absorbs, "corpus": corpus,
-        "status": "pending — a human must run `vecgrep confirm "
-                  f"{pr.proposal_id}` to merge",
-        "preview": (pr.rendered if len(pr.rendered) <= PROPOSE_PREVIEW_CHARS
-                    else pr.rendered[:PROPOSE_PREVIEW_CHARS] + "\n... (truncated)"),
-    }
-    _fire_propose_hook(pr)
-    return json.dumps(result)
+    return _finalize_proposal(pr, corpus, "merge", absorbs=pr.merge_absorbs)
 
 
 # ── Direct write: the ONE unconfirmed write surface ──────────────────────────
@@ -1875,21 +1874,6 @@ def _load_direct_doc(svc, corpus: str, doc_id: str):
         return json.dumps({"error": (
             f"{doc_id} is tier: protected, which only a human may change.")})
     return target, text, meta
-
-
-def _index_corpus_file(svc, target_path: str, corpus: str) -> None:
-    """Re-index one file while preserving the corpus's configured chunker."""
-    registry = getattr(svc, "registry", None)
-    chunker: str | None = None
-    if registry is not None and registry.has(corpus):
-        try:
-            chunker = registry.get(corpus, include_sources=False).chunker
-        except TypeError:
-            chunker = registry.get(corpus).chunker
-    if chunker:
-        svc.index(target_path, corpus, chunker_name=chunker)
-    else:
-        svc.index(target_path, corpus)
 
 
 def _save_direct_doc(svc, corpus: str, target, doc_id: str, text: str,
@@ -3002,7 +2986,7 @@ def advertise_loopback_resource(route):
     from starlette.routing import Route
     if not isinstance(route, Route) or not route.path.startswith("/.well-known/oauth-protected-resource"):
         return route
-    return Route(route.path, endpoint=_LoopbackResourceMetadata(route.endpoint),
+    return Route(route.path, endpoint=_JsonMetadataRewrite(route.endpoint, _rewrite_loopback_resource),
                  methods=list(route.methods or ["GET", "OPTIONS"]))
 
 
@@ -3017,7 +3001,7 @@ def advertise_public_clients(route):
     from starlette.routing import Route
     if not isinstance(route, Route) or route.path != "/.well-known/oauth-authorization-server":
         return route
-    return Route(route.path, endpoint=_PublicClientMetadata(route.endpoint),
+    return Route(route.path, endpoint=_JsonMetadataRewrite(route.endpoint, _rewrite_public_clients),
                  methods=list(route.methods or ["GET", "OPTIONS"]))
 
 
@@ -3084,7 +3068,7 @@ def _redact_mapping(value, safe_fields: set[str]):
 
 
 def _sanitize_trace_pairs(raw: str, safe_fields: set[str]) -> str:
-    from urllib.parse import parse_qsl, urlencode
+    from urllib.parse import urlencode
 
     try:
         pairs = parse_qsl(raw, keep_blank_values=True, max_num_fields=100)
@@ -3219,59 +3203,14 @@ class _OAuthTraceASGI:
                    b"".join(out).decode("utf-8", "replace"))
 
 
-class _LoopbackResourceMetadata:
-    """Rewrite the `resource` field of RFC 9728 protected-resource metadata to
-    the literal loopback origin, but only for a request that passes the same
-    unproxied-loopback-peer check the bearer-token bypass uses elsewhere in
-    this file. See advertise_loopback_resource() for why."""
+class _JsonMetadataRewrite:
+    """ASGI wrapper that rewrites a JSON metadata response body in place."""
 
-    def __init__(self, inner):
+    def __init__(self, inner, rewrite: Callable[[dict, dict], bool]):
         self._inner = inner
+        self._rewrite = rewrite
 
     async def __call__(self, scope, receive, send):
-        import json as _json
-
-        start: dict[str, Any] | None = None
-        chunks: list[bytes] = []
-
-        async def capture(message):
-            nonlocal start
-            if message["type"] == "http.response.start":
-                start = message
-            elif message["type"] == "http.response.body":
-                chunks.append(message.get("body", b""))
-
-        await self._inner(scope, receive, capture)
-        if start is None:
-            return
-        body = b"".join(chunks)
-        if (
-            _has_loopback_peer(scope)
-            and _has_loopback_server(scope)
-            and not (_mcp_request_headers(scope).keys() & _PROXY_TRANSIT_HEADERS)
-        ):
-            try:
-                meta = _json.loads(body)
-                server_host, server_port = scope.get("server", (None, None))
-                if server_host:
-                    resource_path = str(meta.get("resource", "")).split("://", 1)[-1]
-                    resource_path = "/" + resource_path.split("/", 1)[1] if "/" in resource_path else "/mcp"
-                    meta["resource"] = f"http://{server_host}:{server_port}{resource_path}"
-                    body = _json.dumps(meta).encode()
-            except Exception:  # noqa: BLE001, S110 -- Tool and optional metadata failures are converted to their established protocol results.
-                pass
-        headers = [(k, v) for k, v in start.get("headers", []) if k.lower() != b"content-length"]
-        headers.append((b"content-length", str(len(body)).encode()))
-        await send({"type": "http.response.start", "status": start["status"], "headers": headers})
-        await send({"type": "http.response.body", "body": body})
-
-
-class _PublicClientMetadata:
-    def __init__(self, inner):
-        self._inner = inner
-
-    async def __call__(self, scope, receive, send):
-        import json as _json
         start: dict[str, Any] | None = None
         chunks: list[bytes] = []
 
@@ -3287,17 +3226,39 @@ class _PublicClientMetadata:
             return
         body = b"".join(chunks)
         try:
-            meta = _json.loads(body)
-            methods = list(meta.get("token_endpoint_auth_methods_supported") or [])
-            if "none" not in methods:
-                meta["token_endpoint_auth_methods_supported"] = ["none", *methods]
-            body = _json.dumps(meta).encode()
+            meta = json.loads(body)
+            if isinstance(meta, dict) and self._rewrite(scope, meta):
+                body = json.dumps(meta).encode()
         except Exception:  # noqa: BLE001, S110 -- Tool and optional metadata failures are converted to their established protocol results.
             pass
         headers = [(k, v) for k, v in start.get("headers", []) if k.lower() != b"content-length"]
         headers.append((b"content-length", str(len(body)).encode()))
         await send({"type": "http.response.start", "status": start["status"], "headers": headers})
         await send({"type": "http.response.body", "body": body})
+
+
+def _rewrite_loopback_resource(scope: dict, meta: dict) -> bool:
+    """Rewrite RFC 9728 `resource` to loopback origin for unproxied loopback requests."""
+    if not (
+        _has_loopback_peer(scope)
+        and _has_loopback_server(scope)
+        and not (_mcp_request_headers(scope).keys() & _PROXY_TRANSIT_HEADERS)
+    ):
+        return False
+    server_host, server_port = scope.get("server", (None, None))
+    if not server_host:
+        return False
+    resource_path = str(meta.get("resource", "")).split("://", 1)[-1]
+    resource_path = "/" + resource_path.split("/", 1)[1] if "/" in resource_path else "/mcp"
+    meta["resource"] = f"http://{server_host}:{server_port}{resource_path}"
+    return True
+
+
+def _rewrite_public_clients(_scope: dict, meta: dict) -> bool:
+    methods = list(meta.get("token_endpoint_auth_methods_supported") or [])
+    if "none" not in methods:
+        meta["token_endpoint_auth_methods_supported"] = ["none", *methods]
+    return True
 
 
 class _RegistrationRateLimiter:

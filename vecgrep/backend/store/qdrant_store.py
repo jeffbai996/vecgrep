@@ -328,6 +328,59 @@ class QdrantStore:
                 return 0
             raise
 
+    @staticmethod
+    def _source_filter(source_id: str) -> qm.Filter:
+        return qm.Filter(
+            must=[
+                qm.FieldCondition(
+                    key="source_id", match=qm.MatchValue(value=source_id)
+                )
+            ]
+        )
+
+    @staticmethod
+    def _point_to_record(point) -> dict:
+        vector = point.vector
+        if isinstance(vector, dict):
+            raise RuntimeError("named-vector collections are unsupported")  # noqa: TRY004 -- Unsupported backend snapshot shape retains the RuntimeError contract.
+        return {
+            "id": str(point.id),
+            "vector": list(vector or []),
+            "payload": dict(point.payload or {}),
+        }
+
+    def _scroll_points(
+        self,
+        name: str,
+        *,
+        limit: int = 1000,
+        with_payload: object = True,
+        with_vectors: bool = False,
+        scroll_filter: qm.Filter | None = None,
+    ) -> Iterator:
+        if not self._has_collection(name):
+            return
+        offset = None
+        while True:
+            kwargs: dict = {
+                "collection_name": name,
+                "offset": offset,
+                "limit": limit,
+                "with_payload": with_payload,
+                "with_vectors": with_vectors,
+            }
+            if scroll_filter is not None:
+                kwargs["scroll_filter"] = scroll_filter
+            try:
+                points, offset = self.client.scroll(**kwargs)
+            except Exception as exc:
+                if self._is_missing_collection_error(exc):
+                    self._invalidate_collection(name)
+                raise
+            yield from points
+            if offset is None:
+                return
+
     def source_counts(self, name: str) -> dict[str, int]:
         """Return the live point count for each source in one collection scan.
 
@@ -336,30 +389,13 @@ class QdrantStore:
         upsert.  Counting each source with an unindexed filter would turn a
         large recovery into thousands of full collection scans.
         """
-        if not self._has_collection(name):
-            return {}
         counts: Counter[str] = Counter()
-        offset = None
         selector = qm.PayloadSelectorInclude(include=["source_id"])
-        while True:
-            try:
-                points, offset = self.client.scroll(
-                    collection_name=name,
-                    offset=offset,
-                    limit=1000,
-                    with_payload=selector,
-                    with_vectors=False,
-                )
-            except Exception as exc:
-                if self._is_missing_collection_error(exc):
-                    self._invalidate_collection(name)
-                raise
-            for point in points:
-                source_id = (point.payload or {}).get("source_id")
-                if isinstance(source_id, str):
-                    counts[source_id] += 1
-            if offset is None:
-                return dict(counts)
+        for point in self._scroll_points(name, with_payload=selector):
+            source_id = (point.payload or {}).get("source_id")
+            if isinstance(source_id, str):
+                counts[source_id] += 1
+        return dict(counts)
 
     def iter_payloads(
         self,
@@ -375,32 +411,14 @@ class QdrantStore:
         exclude fields not needed by the derivative; this matters when a large
         source document is deliberately duplicated on every point.
         """
-        if not self._has_collection(name):
-            return
-        offset = None
         if include_payload_fields:
-            selector = qm.PayloadSelectorInclude(include=sorted(include_payload_fields))
+            selector: object = qm.PayloadSelectorInclude(include=sorted(include_payload_fields))
         elif exclude_payload_fields:
             selector = qm.PayloadSelectorExclude(exclude=sorted(exclude_payload_fields))
         else:
             selector = True
-        while True:
-            try:
-                points, offset = self.client.scroll(
-                    collection_name=name,
-                    offset=offset,
-                    limit=1000,
-                    with_payload=selector,
-                    with_vectors=False,
-                )
-            except Exception as exc:
-                if self._is_missing_collection_error(exc):
-                    self._invalidate_collection(name)
-                raise
-            for point in points:
-                yield str(point.id), dict(point.payload or {})
-            if offset is None:
-                return
+        for point in self._scroll_points(name, with_payload=selector):
+            yield str(point.id), dict(point.payload or {})
 
     def source_payloads(
         self,
@@ -410,45 +428,19 @@ class QdrantStore:
         exclude_fields: Sequence[str] = (),
     ) -> list[dict]:
         """Return point ids and payloads for one source without fetching vectors."""
-        if not self._has_collection(name):
-            return []
         selector: bool | qm.PayloadSelectorExclude = (
             qm.PayloadSelectorExclude(exclude=list(exclude_fields))
             if exclude_fields
             else True
         )
-        records: list[dict] = []
-        offset = None
-        query_filter = qm.Filter(
-            must=[
-                qm.FieldCondition(
-                    key="source_id", match=qm.MatchValue(value=source_id)
-                )
-            ]
-        )
-        while True:
-            try:
-                points, offset = self.client.scroll(
-                    collection_name=name,
-                    scroll_filter=query_filter,
-                    offset=offset,
-                    limit=1000,
-                    with_payload=selector,
-                    with_vectors=False,
-                )
-            except Exception as exc:
-                if self._is_missing_collection_error(exc):
-                    self._invalidate_collection(name)
-                raise
-            for point in points:
-                records.append(
-                    {
-                        "id": str(point.id),
-                        "payload": dict(point.payload or {}),
-                    }
-                )
-            if offset is None:
-                return records
+        return [
+            {"id": str(point.id), "payload": dict(point.payload or {})}
+            for point in self._scroll_points(
+                name,
+                with_payload=selector,
+                scroll_filter=self._source_filter(source_id),
+            )
+        ]
 
     def get_records(self, name: str, point_ids: Sequence[str]) -> list[dict]:
         """Fetch full point records (id, vector, payload) for specific point ids."""
@@ -468,17 +460,7 @@ class QdrantStore:
                 if self._is_missing_collection_error(exc):
                     self._invalidate_collection(name)
                 raise
-            for point in points:
-                vector = point.vector
-                if isinstance(vector, dict):
-                    raise RuntimeError("named-vector collections are unsupported")  # noqa: TRY004 -- Unsupported backend snapshot shape retains the RuntimeError contract.
-                records.append(
-                    {
-                        "id": str(point.id),
-                        "vector": list(vector or []),
-                        "payload": dict(point.payload or {}),
-                    }
-                )
+            records.extend(self._point_to_record(point) for point in points)
         return records
 
     def patch_payload(
@@ -529,44 +511,16 @@ class QdrantStore:
         records before the first batch lets recovery restore the complete old
         version if the writer dies before Qdrant reports the stage complete.
         """
-        if not self._has_collection(name):
-            return []
-        records: list[dict] = []
-        offset = None
-        query_filter = qm.Filter(
-            must=[
-                qm.FieldCondition(
-                    key="source_id", match=qm.MatchValue(value=source_id)
-                )
-            ]
-        )
-        while True:
-            try:
-                points, offset = self.client.scroll(
-                    collection_name=name,
-                    scroll_filter=query_filter,
-                    offset=offset,
-                    limit=256,
-                    with_payload=True,
-                    with_vectors=True,
-                )
-            except Exception as exc:
-                if self._is_missing_collection_error(exc):
-                    self._invalidate_collection(name)
-                raise
-            for point in points:
-                vector = point.vector
-                if isinstance(vector, dict):
-                    raise RuntimeError("named-vector collections are unsupported")  # noqa: TRY004 -- Unsupported backend snapshot shape retains the RuntimeError contract.
-                records.append(
-                    {
-                        "id": str(point.id),
-                        "vector": list(vector or []),
-                        "payload": dict(point.payload or {}),
-                    }
-                )
-            if offset is None:
-                return records
+        return [
+            self._point_to_record(point)
+            for point in self._scroll_points(
+                name,
+                limit=256,
+                with_payload=True,
+                with_vectors=True,
+                scroll_filter=self._source_filter(source_id),
+            )
+        ]
 
     def restore_source(self, collection: str, source_id: str, records: list[dict]) -> None:
         """Replace one source with a previously captured point snapshot."""
@@ -676,25 +630,33 @@ class QdrantStore:
             )
         return hits
 
-    def get_vector(self, collection: str, point_id: str) -> list[float] | None:
-        """Stored embedding vector for one point — powers query-by-example
-        (`related`) without re-embedding. None if the point is missing."""
+    def _retrieve_one(
+        self, collection: str, point_id: str, *, with_payload: bool, with_vectors: bool
+    ):
         if not self._has_collection(collection):
             return None
         try:
             points = self.client.retrieve(
                 collection_name=collection,
                 ids=[point_id],
-                with_payload=False,
-                with_vectors=True,
+                with_payload=with_payload,
+                with_vectors=with_vectors,
             )
         except Exception as exc:  # noqa: BLE001 -- The storage adapter retains its existing missing-item and optional-index error contract.
             if self._is_missing_collection_error(exc):
                 self._invalidate_collection(collection)
             return None
-        if not points or points[0].vector is None:
+        return points[0] if points else None
+
+    def get_vector(self, collection: str, point_id: str) -> list[float] | None:
+        """Stored embedding vector for one point — powers query-by-example
+        (`related`) without re-embedding. None if the point is missing."""
+        point = self._retrieve_one(
+            collection, point_id, with_payload=False, with_vectors=True
+        )
+        if point is None or point.vector is None:
             return None
-        v = points[0].vector
+        v = point.vector
         # Named-vector collections return a dict; we use a single unnamed one.
         if isinstance(v, list):
             return [float(x) for x in v if isinstance(x, (int, float))]
@@ -702,22 +664,10 @@ class QdrantStore:
 
     def get_by_id(self, collection: str, point_id: str) -> dict | None:
         """Fetch a single point's payload by id. Returns None if missing."""
-        if not self._has_collection(collection):
-            return None
-        try:
-            points = self.client.retrieve(
-                collection_name=collection,
-                ids=[point_id],
-                with_payload=True,
-                with_vectors=False,
-            )
-        except Exception as exc:  # noqa: BLE001 -- The storage adapter retains its existing missing-item and optional-index error contract.
-            if self._is_missing_collection_error(exc):
-                self._invalidate_collection(collection)
-            return None
-        if not points:
-            return None
-        return points[0].payload or {}
+        point = self._retrieve_one(
+            collection, point_id, with_payload=True, with_vectors=False
+        )
+        return None if point is None else (point.payload or {})
 
     def get_many_by_id(
         self, collection: str, point_ids: list[str], fields: Sequence[str] | None = None
@@ -858,9 +808,7 @@ class QdrantStore:
             self.client.delete(
                 collection_name=collection,
                 points_selector=qm.FilterSelector(
-                    filter=qm.Filter(
-                        must=[qm.FieldCondition(key="source_id", match=qm.MatchValue(value=source_id))]
-                    )
+                    filter=self._source_filter(source_id)
                 ),
                 wait=True,
             )

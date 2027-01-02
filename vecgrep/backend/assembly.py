@@ -222,14 +222,6 @@ def _shingles(
     return cached
 
 
-def _word_counts(r: SearchResult) -> dict[str, int]:
-    cached = r._asm_word_counts
-    if cached is None:
-        cached = Counter(_words(r))
-        r._asm_word_counts = cached
-    return cached
-
-
 def _count_chars(text: str) -> dict[str, int]:
     if _count_elements is not None:
         counts: dict[str, int] = {}
@@ -319,7 +311,6 @@ class TextScoreCache(Generic[_Score]):
                 self._scores.popitem(last=False)
 
 
-_similarity_scores = TextScoreCache[float]()
 # (exact_ratio_or_None, quick_ratio_upper_bound) keyed by sha256(a) + sha256(b).
 # When exact_ratio is not None, quick_ratio_upper_bound is the exact multiset
 # quick_ratio. When exact_ratio is None, quick_ratio_upper_bound is a valid
@@ -327,20 +318,6 @@ _similarity_scores = TextScoreCache[float]()
 _pair_text_scores = TextScoreCache[tuple[float | None, float]]()
 # Symmetric boolean shingle-overlap keyed by min(da, db) + max(da, db).
 _shingle_overlaps = TextScoreCache[bool]()
-
-
-def _cached_matching_ratio(a: str, b: str, counts: dict[str, int]) -> float:
-    # The exact ratio depends only on the two normalized texts. Order matters
-    # for tie breaking and autojunk. Keep no text across searches.
-    key = (
-        hashlib.sha256(a.encode("utf-8", "surrogatepass")).digest()
-        + hashlib.sha256(b.encode("utf-8", "surrogatepass")).digest()
-    )
-    ratio = _similarity_scores.get(key)
-    if ratio is None:
-        ratio = _matching_ratio(a, b, counts)
-        _similarity_scores.put(key, ratio)
-    return ratio
 
 
 def _matching_ratio(a: str, b: str, counts: dict[str, int]) -> float:
@@ -443,10 +420,7 @@ def _text_similarity(
     # A complete prefix attains the length bound. The earliest longest
     # match aligns on both sides, even with autojunk.
     if la != lb:
-        if la < lb:
-            short, long, prefix, text = a, b, na, nb
-        else:
-            short, long, prefix, text = b, a, nb, na
+        prefix, text = (na, nb) if la < lb else (nb, na)
         if text.startswith(prefix):
             return length_ratio
     da = a._asm_digest if a._asm_digest is not None else _digest(a, na, digests)
